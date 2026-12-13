@@ -1,69 +1,107 @@
 {
   "building_scores": {
-    "Castle": -3.0,
-    "Hospita": 2.0,
-    "Wall": 4.5,
-    "Cavalry Barracks": 3.0,
-    "Farm": 1.5,
-    "Lumber Mill": -1.5,
-    "Academy": 6.5,
-    "Spearmen Barracks": 7.5,
+    "Castle": -3.5,
+    "Hospita": 4.5,
+    "Wall": 11.0,
+    "Cavalry Barracks": 6.5,
+    "Farm": 0.0,
+    "Lumber Mill": -3.0,
+    "Academy": 2.0,
+    "Spearmen Barracks": 44.0,
     "Bowmen Barracks": 7.5,
-    "Shieldmen Barracks": 7.5,
-    "Hospital": 6.5,
+    "Shieldmen Barracks": 3.0,
+    "Hospital": 3.5,
     "Training Ground": 6.0,
     "Dragon Cave": 6.0,
-    "Warehouse": 2.5,
+    "Warehouse": -3.5,
     "Sawmill": 2.5,
-    "Quarry": 29.0,
+    "Quarry": 51.5,
     "Iron Mine": 2.5,
-    "TemporaryBuildersLeft": 7.5,
-    "Temporary BuildersLeft": 7.5,
-    "ShieldmenBarracks": -1.5,
-    "Training Grounds": 4.5,
-    "Temporary Builders Left": 5.0,
-    "BowmenBarracks": -1.5
+    "TemporaryBuildersLeft": 20.0,
+    "Temporary BuildersLeft": 12.5,
+    "ShieldmenBarracks": -3.0,
+    "Training Grounds": 10.0,
+    "Temporary Builders Left": 40.0,
+    "BowmenBarracks": -4.5,
+    "Academ": 10.0,
+    "Timenee": 7.5,
+    "SpearmenBarracks": -3.0,
+    "Time nee": 12.5,
+    "Spearm": 7.5,
+    "Shining City": 2.5,
+    "Quick Use SpeedupsView details>>": 2.5,
+    "Training": 2.5,
+    "Lumber": 2.5,
+    "CavalryBarracks": -1.5
   },
   "prerequisites": {
     "Castle": [
-      "Quarry",
+      "Spearm",
       "Wall",
       "Cavalry Barracks",
-      "Quarry"
+      "Lumber"
     ],
     "Lumber Mill": [
       "Quarry",
       "TemporaryBuildersLeft"
     ],
     "Warehouse": [
-      "Quarry",
-      "Temporary BuildersLeft"
+      "Spearmen Barracks",
+      "Temporary Builders Left"
     ],
     "ShieldmenBarracks": [
-      "Quarry",
-      "Temporary BuildersLeft"
+      "Spearmen Barracks",
+      "Temporary Builders Left"
     ],
     "Training Grounds": [
-      "Quarry",
+      "Spearmen Barracks",
       "Temporary Builders Left"
     ],
     "Cavalry Barracks": [
-      "Quarry",
+      "Spearmen Barracks",
       "Temporary Builders Left"
     ],
     "BowmenBarracks": [
-      "Quarry",
-      "Temporary BuildersLeft"
+      "Spearmen Barracks",
+      "TemporaryBuildersLeft"
     ],
     "Academy": [
+      "Spearmen Barracks",
+      "Temporary BuildersLeft"
+    ],
+    "Wall": [
+      "Academ",
+      "Training Grounds",
+      "Timenee"
+    ],
+    "SpearmenBarracks": [
+      "Wall",
       "Quarry",
-      "TemporaryBuildersLeft"
+      "Time nee",
+      "Spearm"
+    ],
+    "Shieldmen Barracks": [
+      "Spearmen Barracks",
+      "Temporary Builders Left"
+    ],
+    "Hospital": [
+      "Spearmen Barracks",
+      "Temporary Builders Left"
+    ],
+    "Farm": [
+      "Wall",
+      "Castle",
+      "Time nee"
+    ],
+    "CavalryBarracks": [
+      "Spearmen Barracks",
+      "Temporary Builders Left"
     ]
   },
   "stats": {
-    "upgrades_started": 4,
+    "upgrades_started": 6,
     "troops_trained": 0,
-    "cycles": 12,
+    "cycles": 16,
     "research_started": 0,
     "healing_cycles": 0,
     "resources_farmed": 0,
