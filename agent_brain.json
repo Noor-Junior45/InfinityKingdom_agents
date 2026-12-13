@@ -1,97 +1,20 @@
 {
   "building_scores": {
-    "Castle": -4.0,
-    "Wall": 10.0,
-    "Academy": 10.0,
-    "Spearmen Barracks": -3.0,
-    "Cavalry Barracks": 0.0,
-    "Bowmen Barracks": -5.0,
-    "Shieldmen Barracks": -3.0,
-    "Hospital": 4.5,
-    "Training Ground": 1.0,
+    "Castle": 10.0,
+    "Wall": 8.5,
+    "Academy": 8.0,
+    "Spearmen Barracks": 7.5,
+    "Cavalry Barracks": 7.5,
+    "Bowmen Barracks": 7.5,
+    "Shieldmen Barracks": 7.5,
+    "Hospital": 6.5,
+    "Training Ground": 6.0,
     "Dragon Cave": 6.0,
-    "Warehouse": 2.5,
-    "Farm": -1.5,
+    "Warehouse": 4.0,
+    "Farm": 2.5,
     "Sawmill": 2.5,
-    "Quarry": 10.0,
+    "Quarry": 2.5,
     "Iron Mine": 2.5
-  },
-  "prerequisites": {
-    "Castle": [
-      "Spearm",
-      "Wall",
-      "Cavalry Barracks",
-      "Cavalry"
-    ],
-    "Lumber Mill": [
-      "Quarry",
-      "TemporaryBuildersLeft"
-    ],
-    "Warehouse": [
-      "Spearmen Barracks",
-      "Temporary Builders Left"
-    ],
-    "ShieldmenBarracks": [
-      "Spearmen Barracks",
-      "Temporary Builders Left"
-    ],
-    "Training Grounds": [
-      "Spearmen Barracks",
-      "Temporary Builders Left"
-    ],
-    "Cavalry Barracks": [
-      "Spearmen Barracks",
-      "Temporary Builders Left"
-    ],
-    "BowmenBarracks": [
-      "Spearmen Barracks",
-      "Temporary Builders Left"
-    ],
-    "Academy": [
-      "Spearmen Barracks",
-      "TemporaryBuildersLeft"
-    ],
-    "Wall": [
-      "Academ",
-      "Training Grounds",
-      "Timenee"
-    ],
-    "SpearmenBarracks": [
-      "Wall",
-      "Quarry",
-      "Time nee",
-      "Spearm"
-    ],
-    "Shieldmen Barracks": [
-      "Spearmen Barracks",
-      "Temporary Builders Left"
-    ],
-    "Hospital": [
-      "Spearmen Barracks",
-      "TemporaryBuildersLeft"
-    ],
-    "Farm": [
-      "Wall",
-      "Castle",
-      "Time nee"
-    ],
-    "CavalryBarracks": [
-      "Spearmen Barracks",
-      "Temporary Builders Left"
-    ],
-    "TrainingGrounds": [
-      "Spearmen Barracks",
-      "Temporary Builders Left"
-    ]
-  },
-  "stats": {
-    "upgrades_started": 7,
-    "troops_trained": 0,
-    "cycles": 19,
-    "research_started": 0,
-    "healing_cycles": 0,
-    "resources_farmed": 0,
-    "gnomes_hunted": 0
   },
   "task_scores": {
     "Alliance Help": 10.0,
@@ -100,7 +23,17 @@
     "Academy Research": 8.5,
     "Heal Wounded": 8.0,
     "Resource Gathering": 7.5,
-    "Gnome Hunting": 7.0,
-    "Wall": 6.0
+    "Gnome Hunting": 7.0
+  },
+  "prerequisites": {},
+  "cooldowns": {},
+  "stats": {
+    "upgrades_started": 0,
+    "troops_trained": 0,
+    "research_started": 0,
+    "healing_cycles": 0,
+    "resources_farmed": 0,
+    "gnomes_hunted": 0,
+    "cycles": 1
   }
 }

@@ -1,3 +1,4 @@
+import argparse
 import logging
 import os
 import random
@@ -10,10 +11,9 @@ from ppadb.client import Client as AdbClient
 from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import (
-    BUILDING_WHITELIST,
-    clamp_score,
     load_brain,
     normalize_building_name,
+    reset_brain,
     save_brain,
 )
 
@@ -22,6 +22,7 @@ GAME_PACKAGE = "com.gtarcade.ioe.global"
 BASE_WIDTH = 1920
 BASE_HEIGHT = 1080
 LOG_FILE = "ik_agent.log"
+BLOCKED_COOLDOWN_SECONDS = 30 * 60  # 30 minutes
 
 # Normalized UI Regions (x_min, x_max, y_min, y_max) relative to 1920x1080
 REGIONS = {
@@ -39,6 +40,7 @@ REGIONS = {
 def setup_logging() -> logging.Logger:
     logger = logging.getLogger("IKAgent")
     logger.setLevel(logging.INFO)
+    logger.propagate = False
     if not logger.handlers:
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
         fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
@@ -102,7 +104,6 @@ class IKAutomationAgent:
         return int(norm_x * self.screen_w), int(norm_y * self.screen_h)
 
     def ensure_game_foreground(self) -> bool:
-        """Checks mCurrentFocus and launches Infinity Kingdom if it is not in the foreground."""
         focus_out = self.device.shell("dumpsys window | grep mCurrentFocus")
         if GAME_PACKAGE in focus_out:
             return True
@@ -123,11 +124,12 @@ class IKAutomationAgent:
         raw_png = self.device.screencap()
         img_array = np.frombuffer(raw_png, np.uint8)
         screen = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+        if screen is None:
+            return None, []
         ocr_items = self.run_ocr(screen)
         return screen, ocr_items
 
     def run_ocr(self, screen: np.ndarray) -> list[tuple[str, str, int, int]]:
-        """Returns [(clean_text, raw_text, cx, cy), ...] with timers stripped in clean_text."""
         result, _ = self.ocr(screen)
         items = []
         if result:
@@ -190,8 +192,13 @@ class IKAutomationAgent:
     def find_all_matches(
         self, screen: np.ndarray, template_path: str, threshold: float = 0.82
     ) -> list[tuple[int, int]]:
+        if screen is None:
+            return []
         template = self._get_template(template_path)
         if template is None:
+            return []
+        if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
+            logger.warning(f"Skipping {template_path}: template larger than screen frame.")
             return []
 
         res = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
@@ -216,7 +223,6 @@ class IKAutomationAgent:
         target_words: list[str],
         region_key: str | None = None,
     ) -> bool:
-        """Word-boundary OCR matching so 'Train' never falsely triggers on 'Training Ground'."""
         bounds = self.scale_region(region_key) if region_key else None
         patterns = [re.compile(rf"\b{re.escape(w)}\b", re.IGNORECASE) for w in target_words]
 
@@ -261,14 +267,16 @@ class IKAutomationAgent:
             return candidates[0][1]
         return None
 
-    def learn_from_popup(
+    def extract_prereq_deltas(
         self,
         popup_ocr: list[tuple[str, str, int, int]],
         blocked_building: str,
         boosted_this_cycle: set[str],
-    ) -> None:
+    ) -> tuple[dict[str, float], list[str]]:
+        """Extracts valid whitelist prerequisites from Upgrade Condition popup without double-boosting."""
         x1, x2, y1, y2 = self.scale_region("popup_prereq_box")
         prereqs: list[str] = []
+        building_deltas: dict[str, float] = {}
 
         for clean, _, cx, cy in popup_ocr:
             if x1 <= cx <= x2 and y1 <= cy <= y2:
@@ -276,34 +284,37 @@ class IKAutomationAgent:
                 if canonical and canonical != blocked_building:
                     if canonical not in prereqs:
                         prereqs.append(canonical)
-                    # Never add +2.5 to a prerequisite more than once per cycle
                     if canonical not in boosted_this_cycle:
-                        old_score = self.brain["building_scores"].get(canonical, 0.0)
-                        new_score = clamp_score(old_score + 2.5)
-                        self.brain["building_scores"][canonical] = new_score
+                        building_deltas[canonical] = 2.5
                         boosted_this_cycle.add(canonical)
                         logger.info(
                             f"[LEARNED] '{blocked_building}' requires '{canonical}' -> "
-                            f"Boosted '{canonical}' priority to {new_score}"
+                            f"Boosting '{canonical}' priority by +2.5"
                         )
+        return building_deltas, prereqs
 
-        if prereqs:
-            self.brain["prerequisites"][blocked_building] = prereqs
-
-    def _verify_upgrade_started(
+    def _evaluate_upgrade_tap(
         self,
         before_ocr: list[tuple[str, str, int, int]],
         before_btn_count: int,
         target_y: int,
-    ) -> tuple[bool, np.ndarray, list[tuple[str, str, int, int]]]:
-        """Confirms upgrade succeeded via a new HH:MM:SS timer or disappeared Upgrade button."""
+    ) -> tuple[str, np.ndarray, list[tuple[str, str, int, int]]]:
+        """
+        Returns outcome status ('verified', 'blocked_popup', or 'no_effect'),
+        plus fresh (after_screen, after_ocr) for immediate reuse.
+        """
         after_screen, after_ocr = self.capture_state()
         after_btns = self.find_all_matches(after_screen, "templates/upgrade_btn.png")
 
-        # If Upgrade Condition pop-up opened, it definitely did not start
-        if self.find_all_matches(after_screen, "templates/close_btn.png"):
-            return False, after_screen, after_ocr
+        # 1. Check if an "Upgrade Condition" popup appeared
+        has_close_btn = len(self.find_all_matches(after_screen, "templates/close_btn.png")) > 0
+        has_condition_text = any(
+            re.search(r"\bcondition\b", clean, re.IGNORECASE) for clean, _, _, _ in after_ocr
+        )
+        if has_close_btn or has_condition_text:
+            return "blocked_popup", after_screen, after_ocr
 
+        # 2. Check if upgrade started (new HH:MM:SS timer or target row's Upgrade button disappeared)
         before_timers = self.extract_timers_seconds(before_ocr)
         after_timers = self.extract_timers_seconds(after_ocr)
         new_timer_appeared = len(after_timers) > len(before_timers)
@@ -312,10 +323,13 @@ class IKAutomationAgent:
         row_btn_still_there = any(abs(by - target_y) < y_tol for _, by in after_btns)
         btn_disappeared = (len(after_btns) < before_btn_count) and not row_btn_still_there
 
-        return (new_timer_appeared or btn_disappeared), after_screen, after_ocr
+        if new_timer_appeared or btn_disappeared:
+            return "verified", after_screen, after_ocr
+
+        # 3. Tap produced neither a popup nor a started upgrade
+        return "no_effect", after_screen, after_ocr
 
     def recover_to_city(self) -> None:
-        """Recovery routine when no known template is detected for 3 consecutive cycles."""
         logger.warning("No known templates detected for 3 cycles. Running 'return to city' recovery...")
         for _ in range(4):
             screen, ocr_items = self.capture_state()
@@ -360,44 +374,68 @@ class IKAutomationAgent:
         upgrades_this_cycle = 0
 
         for page in range(4):
-            screen, ocr_items = self.capture_state()
-            timers = self.extract_timers_seconds(ocr_items)
-            if timers:
-                page_min = min(timers)
-                if shortest_timer is None or page_min < shortest_timer:
-                    shortest_timer = page_min
+            attempted_on_page: set[str] = set()
 
-            upgrade_buttons = self.find_all_matches(screen, "templates/upgrade_btn.png")
-            scored_targets: list[tuple[float, str, int, int]] = []
+            # Re-capture fresh screen & recompute targets after every single tap on this page
+            while True:
+                screen, ocr_items = self.capture_state()
+                timers = self.extract_timers_seconds(ocr_items)
+                if timers:
+                    page_min = min(timers)
+                    if shortest_timer is None or page_min < shortest_timer:
+                        shortest_timer = page_min
 
-            for ux, uy in upgrade_buttons:
-                b_name = self.identify_building_for_button(ocr_items, uy)
-                if not b_name:
-                    logger.debug(f"Ignored unrecognized building row at y={uy}")
-                    continue
-                score = self.brain["building_scores"].get(b_name, 0.0)
-                scored_targets.append((score, b_name, ux, uy))
+                upgrade_buttons = self.find_all_matches(screen, "templates/upgrade_btn.png")
+                if not upgrade_buttons:
+                    break
 
-            scored_targets.sort(key=lambda item: item[0], reverse=True)
+                now = time.time()
+                self.brain = load_brain()
+                cooldowns = self.brain.get("cooldowns", {})
 
-            for score, b_name, ux, uy in scored_targets:
-                if score <= -3.0 and random.random() > 0.15:
-                    logger.info(f"[SKIP] '{b_name}' (score: {score})")
-                    continue
+                scored_targets: list[tuple[float, str, int, int]] = []
+                for ux, uy in upgrade_buttons:
+                    b_name = self.identify_building_for_button(ocr_items, uy)
+                    if not b_name or b_name in attempted_on_page:
+                        continue
+
+                    cd_until = cooldowns.get(b_name, 0.0)
+                    if now < cd_until:
+                        remaining_min = int((cd_until - now) / 60) + 1
+                        logger.info(f"[COOLDOWN] Skipping '{b_name}' ({remaining_min}m remaining).")
+                        attempted_on_page.add(b_name)
+                        continue
+
+                    score = self.brain["building_scores"].get(b_name, 0.0)
+                    if score <= -3.0 and random.random() > 0.15:
+                        logger.info(f"[SKIP] '{b_name}' (score: {score})")
+                        attempted_on_page.add(b_name)
+                        continue
+
+                    scored_targets.append((score, b_name, ux, uy))
+
+                if not scored_targets:
+                    break
+
+                # Pick highest-priority candidate from fresh coordinates
+                scored_targets.sort(key=lambda item: item[0], reverse=True)
+                score, b_name, ux, uy = scored_targets[0]
+                attempted_on_page.add(b_name)
 
                 logger.info(f"[ACTION] Trying '{b_name}' (priority: {score}) at ({ux}, {uy})...")
                 self.tap_point(ux, uy)
                 time.sleep(1.5)
 
-                verified, after_screen, after_ocr = self._verify_upgrade_started(
+                outcome, after_screen, after_ocr = self._evaluate_upgrade_tap(
                     ocr_items, len(upgrade_buttons), uy
                 )
 
-                if verified:
-                    new_score = clamp_score(score + 1.5)
-                    self.brain["building_scores"][b_name] = new_score
-                    self.brain["stats"]["upgrades_started"] += 1
-                    save_brain(self.brain)
+                if outcome == "verified":
+                    self.brain = save_brain(
+                        building_deltas={b_name: 1.5},
+                        stat_deltas={"upgrades_started": 1},
+                    )
+                    new_score = self.brain["building_scores"].get(b_name, score)
                     logger.info(f"[REWARD] Verified upgrade for '{b_name}'! New score: {new_score}")
                     time.sleep(0.8)
                     help_screen, _ = self.capture_state()
@@ -406,14 +444,29 @@ class IKAutomationAgent:
                     upgrades_this_cycle += 1
                     if upgrades_this_cycle >= 2:
                         break
-                else:
-                    new_score = clamp_score(score - 1.5)
-                    self.brain["building_scores"][b_name] = new_score
-                    self.learn_from_popup(after_ocr, b_name, boosted_this_cycle)
-                    save_brain(self.brain)
-                    logger.info(f"[PENALTY] Upgrade unverified/blocked for '{b_name}'. Score -> {new_score}")
+
+                elif outcome == "blocked_popup":
+                    # Do NOT subtract score when blocked by Upgrade Condition; set 30-min cooldown & boost prereqs
+                    prereq_deltas, prereq_list = self.extract_prereq_deltas(
+                        after_ocr, b_name, boosted_this_cycle
+                    )
+                    self.brain = save_brain(
+                        building_deltas=prereq_deltas,
+                        prerequisites_update={b_name: prereq_list} if prereq_list else None,
+                        cooldowns_update={b_name: time.time() + BLOCKED_COOLDOWN_SECONDS},
+                    )
+                    logger.info(
+                        f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m (score unchanged: {score})."
+                    )
                     self.find_and_tap(after_screen, "templates/close_btn.png")
                     time.sleep(1.0)
+
+                else:
+                    # Tap had no effect and opened no popup -> penalize -1.5
+                    self.brain = save_brain(building_deltas={b_name: -1.5})
+                    new_score = self.brain["building_scores"].get(b_name, score)
+                    logger.info(f"[PENALTY] Tap had no effect on '{b_name}'. Score -> {new_score}")
+                    time.sleep(0.8)
 
             if upgrades_this_cycle >= 2:
                 break
@@ -435,11 +488,10 @@ class IKAutomationAgent:
             return
 
         time.sleep(1.5)
-        screen, ocr_items = self.capture_state()
+        screen, _ = self.capture_state()
         self.find_and_tap(screen, "templates/train_tab.png")
         time.sleep(1.0)
 
-        # Collect completed troops (bounded to max_iterations=5)
         for _ in range(5):
             screen, ocr_items = self.capture_state()
             if self.find_and_tap(screen, "templates/complete_btn.png") or self.tap_text_ocr(
@@ -450,29 +502,25 @@ class IKAutomationAgent:
             else:
                 break
 
-        # Start idle training queues (bounded to max_iterations=5, exact word-boundary 'Train')
         for _ in range(5):
             screen, ocr_items = self.capture_state()
             if self.find_and_tap(screen, "templates/train_btn.png") or self.tap_text_ocr(
                 ocr_items, ["Train"], "right_action_btns"
             ):
-                self.brain["stats"]["troops_trained"] += 1
-                save_brain(self.brain)
+                self.brain = save_brain(stat_deltas={"troops_trained": 1})
                 logger.info("Started new troop training queue!")
                 time.sleep(1.2)
             else:
                 break
 
-        # Hospital Healing Tab
         screen, ocr_items = self.capture_state()
         if self.find_and_tap(screen, "templates/heal_tab.png") or self.tap_text_ocr(
             ocr_items, ["Heal"], "heal_tab_left"
         ):
             time.sleep(1.2)
-            heal_screen, heal_ocr = self.capture_state()
+            _, heal_ocr = self.capture_state()
             if self.tap_text_ocr(heal_ocr, ["Heal", "Collect", "Complete"], "right_action_btns"):
-                self.brain["stats"]["healing_cycles"] += 1
-                save_brain(self.brain)
+                self.brain = save_brain(stat_deltas={"healing_cycles": 1})
                 logger.info("Healed/Collected wounded troops!")
                 time.sleep(1.0)
                 help_screen, _ = self.capture_state()
@@ -496,8 +544,7 @@ class IKAutomationAgent:
         if self.find_and_tap(screen, "templates/research_btn.png") or self.tap_text_ocr(
             ocr_items, ["Research"], "right_action_btns"
         ):
-            self.brain["stats"]["research_started"] += 1
-            save_brain(self.brain)
+            self.brain = save_brain(stat_deltas={"research_started": 1})
             logger.info("[RESEARCH] Started new Academy technology research!")
             time.sleep(1.0)
             help_screen, _ = self.capture_state()
@@ -513,9 +560,7 @@ class IKAutomationAgent:
     def _locate_and_tap_world_target(
         self, target_keywords: list[str], action_word: str
     ) -> bool:
-        """Uses OCR/template detection in the map center instead of a blind tap."""
-        map_screen, map_ocr = self.capture_state()
-        # First try tapping the target label/level tag in the center viewport
+        _, map_ocr = self.capture_state()
         if not self.tap_text_ocr(map_ocr, target_keywords, "world_map_center"):
             logger.info(f"[WORLD] Target {target_keywords} not detected in map viewport; skipping.")
             return False
@@ -535,10 +580,12 @@ class IKAutomationAgent:
             return False
 
         time.sleep(1.2)
-        march_screen, march_ocr = self.capture_state()
+        _, march_ocr = self.capture_state()
         return self.tap_text_ocr(march_ocr, ["March", "Deploy", "Send"])
 
-    def farm_world_and_gnomes(self, city_screen: np.ndarray, city_ocr: list[tuple[str, str, int, int]]) -> None:
+    def farm_world_and_gnomes(
+        self, city_screen: np.ndarray, city_ocr: list[tuple[str, str, int, int]]
+    ) -> None:
         logger.info("--- 5. Checking World Map (Resource Farming & Gnome Hunting) ---")
         entered_world = self.find_and_tap(city_screen, "templates/world_btn.png") or self.tap_text_ocr(
             city_ocr, ["World"], "world_city_toggle"
@@ -554,7 +601,7 @@ class IKAutomationAgent:
 
         if self.find_and_tap(world_screen, "templates/search_btn.png"):
             time.sleep(1.2)
-            search_screen, search_ocr = self.capture_state()
+            _, search_ocr = self.capture_state()
             do_gnome_hunt = random.random() < 0.35
 
             if do_gnome_hunt and self.tap_text_ocr(search_ocr, ["Gnome", "Gnomes"], "world_search_panel"):
@@ -564,8 +611,7 @@ class IKAutomationAgent:
                 if self.tap_text_ocr(btn_ocr, ["Search"], "world_search_panel"):
                     time.sleep(2.0)
                     if self._locate_and_tap_world_target(["Gnome", "Lv"], "Attack"):
-                        self.brain["stats"]["gnomes_hunted"] += 1
-                        save_brain(self.brain)
+                        self.brain = save_brain(stat_deltas={"gnomes_hunted": 1})
                         logger.info("[GNOME HUNT] Dispatched march to attack Gnome!")
                         time.sleep(1.0)
             else:
@@ -578,12 +624,10 @@ class IKAutomationAgent:
                         time.sleep(2.0)
                         node_keywords = [resource_choice, "Farm", "Sawmill", "Quarry", "Mine", "Lv"]
                         if self._locate_and_tap_world_target(node_keywords, "Gather"):
-                            self.brain["stats"]["resources_farmed"] += 1
-                            save_brain(self.brain)
+                            self.brain = save_brain(stat_deltas={"resources_farmed": 1})
                             logger.info(f"[FARMING] Dispatched march to gather {resource_choice}!")
                             time.sleep(1.0)
 
-        # Return cleanly to City view
         time.sleep(1.0)
         return_screen, return_ocr = self.capture_state()
         if self.find_and_tap(return_screen, "templates/close_btn.png"):
@@ -601,9 +645,7 @@ class IKAutomationAgent:
                     continue
 
                 self.any_template_matched_this_cycle = False
-                self.brain = load_brain()  # Reload latest updates from teach_agent.py if any
-                self.brain["stats"]["cycles"] += 1
-                save_brain(self.brain)
+                self.brain = save_brain(stat_deltas={"cycles": 1})
 
                 city_screen, city_ocr = self.capture_state()
                 self.clear_popups(city_screen, city_ocr)
@@ -611,7 +653,7 @@ class IKAutomationAgent:
                 city_screen, city_ocr = self.capture_state()
                 self.check_city_claims(city_screen, city_ocr)
 
-                city_screen, city_ocr = self.capture_state()
+                city_screen, _ = self.capture_state()
                 next_builder_timer = self.check_buildings(city_screen)
 
                 city_screen, _ = self.capture_state()
@@ -655,5 +697,17 @@ class IKAutomationAgent:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Infinity Kingdom Autonomous RL/OCR Bot")
+    parser.add_argument(
+        "--reset-brain",
+        action="store_true",
+        help="Reset agent_brain.json from agent_brain.default.json before starting.",
+    )
+    args = parser.parse_args()
+
+    if args.reset_brain:
+        reset_brain()
+        logger.info("Reset agent_brain.json to default priorities.")
+
     agent = IKAutomationAgent()
     agent.run()

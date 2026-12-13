@@ -8,7 +8,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Logs, PID & lock files
+# Runtime brain state, logs, PID & lock files
+agent_brain.json
 *.log
 *.pid
 *.lock

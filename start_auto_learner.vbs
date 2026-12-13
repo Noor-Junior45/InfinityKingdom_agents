@@ -1,3 +1,8 @@
+Set fso = CreateObject("Scripting.FileSystemObject")
 Set WshShell = CreateObject("WScript.Shell")
-WshShell.CurrentDirectory = "C:\Users\mdhas\Downloads\ik-agent"
-WshShell.Run """C:\Users\mdhas\Downloads\ik-agent\venv\Scripts\pythonw.exe"" teach_agent.py", 0, False
+
+scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
+WshShell.CurrentDirectory = scriptDir
+pythonwPath = fso.BuildPath(scriptDir, "venv\Scripts\pythonw.exe")
+
+WshShell.Run """" & pythonwPath & """ teach_agent.py", 0, False

@@ -1,21 +1,24 @@
 import logging
 import os
 import re
-import subprocess
 import sys
 import time
 import cv2
 import numpy as np
+import psutil
 from ppadb.client import Client as AdbClient
 from rapidocr_onnxruntime import RapidOCR
 
-from brain_lock import clamp_score, load_brain, normalize_building_name, save_brain
+from brain_lock import (
+    normalize_building_name,
+    normalize_task_name,
+    save_brain,
+)
 
 GAME_PACKAGE = "com.gtarcade.ioe.global"
 LOG_FILE = "teach_agent.log"
 PID_LOCK_FILE = "teach_agent.pid"
 
-# Dedicated logger so RapidOCR doesn't duplicate log entries
 logger = logging.getLogger("TeachAgent")
 logger.setLevel(logging.INFO)
 logger.propagate = False
@@ -26,20 +29,14 @@ if not logger.handlers:
 
 
 def enforce_single_instance() -> None:
-    """Prevents multiple background copies of teach_agent.py from running at once."""
+    """Cross-platform single-instance check using psutil.pid_exists."""
     if os.path.exists(PID_LOCK_FILE):
         try:
             with open(PID_LOCK_FILE, "r", encoding="utf-8") as f:
                 old_pid = int(f.read().strip())
-            res = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {old_pid}"],
-                capture_output=True,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if str(old_pid) in res.stdout:
-                sys.exit(0)  # Already running silently in background; exit duplicate!
-        except Exception:
+            if old_pid != os.getpid() and psutil.pid_exists(old_pid):
+                sys.exit(0)
+        except (ValueError, OSError):
             pass
 
     with open(PID_LOCK_FILE, "w", encoding="utf-8") as f:
@@ -85,8 +82,7 @@ def get_screen_and_touch_bounds(device):
     return width, height, max_x, max_y
 
 
-def analyze_human_tap(device, px: int, py: int) -> None:
-    # Only record when Infinity Kingdom is actually the active foreground window
+def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None:
     if GAME_PACKAGE not in device.shell("dumpsys window | grep mCurrentFocus"):
         return
 
@@ -107,19 +103,22 @@ def analyze_human_tap(device, px: int, py: int) -> None:
             cy = int(sum(pt[1] for pt in box) / 4)
             items.append((text.strip(), cx, cy))
 
-    brain = load_brain()
+    x_tol_btn = int(0.073 * width)
+    y_tol_btn = int(0.056 * height)
+    x_col_max = int(0.47 * width)
+    y_tol_row = int(0.078 * height)
 
     tapped_upgrade = any(
         re.search(r"\bupgrade\b", t, re.IGNORECASE)
-        and abs(cx - px) < 140
-        and abs(cy - py) < 60
+        and abs(cx - px) < x_tol_btn
+        and abs(cy - py) < y_tol_btn
         for t, cx, cy in items
     )
 
     if tapped_upgrade:
         candidates = []
         for t, cx, cy in items:
-            if cx < 900 and abs(cy - py) < 85:
+            if cx < x_col_max and abs(cy - py) < y_tol_row:
                 canonical = normalize_building_name(t)
                 if canonical:
                     candidates.append((abs(cy - py), canonical))
@@ -127,21 +126,20 @@ def analyze_human_tap(device, px: int, py: int) -> None:
         if candidates:
             candidates.sort(key=lambda x: x[0])
             building_name = candidates[0][1]
-            old_score = brain["building_scores"].get(building_name, 0.0)
-            new_score = clamp_score(old_score + 2.5)
-            brain["building_scores"][building_name] = new_score
-            save_brain(brain)
+            updated = save_brain(building_deltas={building_name: 2.5})
+            new_score = updated["building_scores"].get(building_name, 0.0)
             logger.info(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
             return
 
+    # Only learn tasks from the fixed TASK_WHITELIST
     nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
-    if nearest and (abs(nearest[0][1] - px) + abs(nearest[0][2] - py)) < 150:
-        label = nearest[0][0]
-        if len(label) >= 3 and not label.isdigit():
-            old_task_score = brain["task_scores"].get(label, 0.0)
-            brain["task_scores"][label] = round(old_task_score + 1.0, 2)
-            save_brain(brain)
-            logger.info(f"[LEARNED TASK] '{label}' at ({px}, {py}) -> Score: {brain['task_scores'][label]}")
+    max_dist = int(0.08 * width)
+    if nearest and (abs(nearest[0][1] - px) + abs(nearest[0][2] - py)) < max_dist:
+        canonical_task = normalize_task_name(nearest[0][0])
+        if canonical_task:
+            updated = save_brain(task_deltas={canonical_task: 1.0})
+            new_score = updated["task_scores"].get(canonical_task, 0.0)
+            logger.info(f"[LEARNED TASK] '{canonical_task}' at ({px}, {py}) -> Score: {new_score}")
 
 
 if __name__ == "__main__":
@@ -177,7 +175,7 @@ if __name__ == "__main__":
                                     last_tap_time = now
                                     px = int((raw_x / max_x) * width)
                                     py = int((raw_y / max_y) * height)
-                                    analyze_human_tap(device, px, py)
+                                    analyze_human_tap(device, px, py, width, height)
                                 raw_x, raw_y = None, None
                 finally:
                     connection.close()
