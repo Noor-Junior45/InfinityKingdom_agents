@@ -1,0 +1,81 @@
+{
+  "building_scores": {
+    "Castle": -3.0,
+    "Hospita": 2.0,
+    "Wall": 4.5,
+    "Cavalry Barracks": 3.0,
+    "Farm": 1.5,
+    "Lumber Mill": -1.5,
+    "Academy": 6.5,
+    "Spearmen Barracks": 7.5,
+    "Bowmen Barracks": 7.5,
+    "Shieldmen Barracks": 7.5,
+    "Hospital": 6.5,
+    "Training Ground": 6.0,
+    "Dragon Cave": 6.0,
+    "Warehouse": 2.5,
+    "Sawmill": 2.5,
+    "Quarry": 29.0,
+    "Iron Mine": 2.5,
+    "TemporaryBuildersLeft": 7.5,
+    "Temporary BuildersLeft": 7.5,
+    "ShieldmenBarracks": -1.5,
+    "Training Grounds": 4.5,
+    "Temporary Builders Left": 5.0,
+    "BowmenBarracks": -1.5
+  },
+  "prerequisites": {
+    "Castle": [
+      "Quarry",
+      "Wall",
+      "Cavalry Barracks",
+      "Quarry"
+    ],
+    "Lumber Mill": [
+      "Quarry",
+      "TemporaryBuildersLeft"
+    ],
+    "Warehouse": [
+      "Quarry",
+      "Temporary BuildersLeft"
+    ],
+    "ShieldmenBarracks": [
+      "Quarry",
+      "Temporary BuildersLeft"
+    ],
+    "Training Grounds": [
+      "Quarry",
+      "Temporary Builders Left"
+    ],
+    "Cavalry Barracks": [
+      "Quarry",
+      "Temporary Builders Left"
+    ],
+    "BowmenBarracks": [
+      "Quarry",
+      "Temporary BuildersLeft"
+    ],
+    "Academy": [
+      "Quarry",
+      "TemporaryBuildersLeft"
+    ]
+  },
+  "stats": {
+    "upgrades_started": 4,
+    "troops_trained": 0,
+    "cycles": 12,
+    "research_started": 0,
+    "healing_cycles": 0,
+    "resources_farmed": 0,
+    "gnomes_hunted": 0
+  },
+  "task_scores": {
+    "Alliance Help": 10.0,
+    "Collect Troops": 9.5,
+    "Train Troops": 9.0,
+    "Academy Research": 8.5,
+    "Heal Wounded": 8.0,
+    "Resource Gathering": 7.5,
+    "Gnome Hunting": 7.0
+  }
+}

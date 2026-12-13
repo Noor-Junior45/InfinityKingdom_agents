@@ -1,0 +1,20 @@
+{
+  "blocked_slots": {
+    "page_0_btn_0": 1,
+    "page_0_btn_1": 1,
+    "page_1_btn_0": 1,
+    "page_1_btn_1": 1,
+    "page_1_btn_2": 1,
+    "page_1_btn_3": 1,
+    "page_2_btn_0": 1,
+    "page_2_btn_1": 1,
+    "page_2_btn_2": 1,
+    "page_2_btn_3": 1,
+    "page_3_btn_0": 1,
+    "page_3_btn_1": 1,
+    "page_3_btn_2": 1,
+    "page_3_btn_3": 1
+  },
+  "successful_upgrades": 0,
+  "troops_trained": 0
+}
