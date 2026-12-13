@@ -1,5 +1,5 @@
 ; Inno Setup Installer Script for Infinity Kingdom Agent (IK-Agent)
-; Produces ONE single standalone Windows installer: IK-Agent-Setup.exe
+; Produces ONE single standalone Windows installer: IK-Agent-Setup-x64.exe
 ; Installs per-user under %LocalAppData%\Programs\IK-Agent (no Admin UAC prompt,
 ; zero Python setup, automatic Desktop & Start Menu shortcuts, clean Uninstall).
 
@@ -30,7 +30,7 @@ CloseApplications=yes
 CloseApplicationsFilter=*.exe
 RestartApplications=no
 OutputDir=..\dist
-OutputBaseFilename=IK-Agent-Setup
+OutputBaseFilename=IK-Agent-Setup-x64
 SetupIconFile=..\assets\ik_agent.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 Compression=lzma2/ultra64

@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ============================================================
-echo   Building Single Windows Installer (IK-Agent-Setup.exe)
+echo   Building Single Windows Installer (IK-Agent-Setup-x64.exe)
 echo ============================================================
 echo.
 
@@ -52,7 +52,7 @@ if "%ISCC_EXE%"=="" if exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" set 
 
 if not "%ISCC_EXE%"=="" (
     echo.
-    echo Building single Windows installer (dist\IK-Agent-Setup.exe)...
+    echo Building single Windows installer (dist\IK-Agent-Setup-x64.exe)...
     "%ISCC_EXE%" installer\IK-Agent-Setup.iss
     if errorlevel 1 (
         echo [ERROR] Inno Setup build failed.
@@ -62,13 +62,13 @@ if not "%ISCC_EXE%"=="" (
     echo.
     echo ============================================================
     echo   Build complete!
-    echo   Single Installer : dist\IK-Agent-Setup.exe
+    echo   Single Installer : dist\IK-Agent-Setup-x64.exe
     echo ============================================================
 ) else (
     echo.
     echo [INFO] Inno Setup 6 was not found locally.
     echo        Built standalone folder at: dist\IK-Agent\IK-Agent.exe
-    echo        Push a git tag to let GitHub Actions build dist\IK-Agent-Setup.exe automatically!
+    echo        Push a git tag to let GitHub Actions build dist\IK-Agent-Setup-x64.exe automatically!
 )
 
 echo.

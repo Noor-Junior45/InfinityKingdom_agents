@@ -4,7 +4,7 @@
   <p><strong>1-Click Autonomous Farming, Live Progress Tracker &amp; Self-Learning AI Bot for Infinity Kingdom on BlueStacks</strong></p>
 
   <p>
-    <a href="https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup.exe">
+    <a href="https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup-x64.exe">
       <img src="https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Setup%20(.exe)-Windows%2010%20%2F%2011%20(64--bit)-16A34A?style=for-the-badge&logo=windows" alt="Download IK-Agent for Windows" />
     </a>
   </p>
@@ -26,7 +26,7 @@
 8. [Manual Terminal Commands (Power Users & Developers)](#8-manual-terminal-commands-power-users--developers)
 9. [Troubleshooting Common Issues](#9-troubleshooting-common-issues)
 10. [Project Structure](#10-project-structure)
-11. [Disclaimer](#11-disclaimer)
+11. [Code Signing Policy, Privacy & License](#11-code-signing-policy-privacy--license)
 
 ---
 
@@ -137,11 +137,11 @@ IK-Agent reads Infinity Kingdom at a fixed `1920 × 1080` layout so template mat
 Choose **Option A** (easiest — zero coding, no Python required) or **Option B** (running directly from source code).
 
 #### Option A: 1-Click Windows Installer (Recommended for Everyone)
-1. Click the green download button below to download **`IK-Agent-Setup.exe`** directly:
+1. Click the green download button below to download **`IK-Agent-Setup-x64.exe`** directly:
 
-   [![Download IK-Agent for Windows](https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Setup%20(.exe)-Windows%2010%20%2F%2011%20(64--bit)-16A34A?style=for-the-badge&logo=windows)](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup.exe)
+   [![Download IK-Agent for Windows](https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Setup%20(.exe)-Windows%2010%20%2F%2011%20(64--bit)-16A34A?style=for-the-badge&logo=windows)](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup-x64.exe)
 
-2. Double-click **`IK-Agent-Setup.exe`** and click **Next → Install → Finish**.
+2. Double-click **`IK-Agent-Setup-x64.exe`** and click **Next → Install → Finish**.
    > **Note:** Because IK-Agent is open-source and unsigned, Windows SmartScreen may say *"Windows protected your PC"*. Click **More info → Run anyway** to proceed.
 3. Open **Infinity Kingdom Agent** from your new Desktop shortcut.
    *(Need older versions or SHA-256 hashes? Visit [All Releases](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases).)*
@@ -335,7 +335,7 @@ python3 -m unittest test_app.py -v
 ```
 
 ### 7. Build & Publish a New Windows Desktop Installer Release
-Push a version tag and GitHub Actions (`.github/workflows/release-windows.yml`) automatically runs tests, compiles **`IK-Agent-Setup.exe`** + portable `.zip`, and updates the direct download link at the top of this README:
+Push a version tag and GitHub Actions (`.github/workflows/release-windows.yml`) automatically runs tests, compiles **`IK-Agent-Setup-x64.exe`**, and updates the direct download link at the top of this README:
 ```powershell
 git tag v1.0.1
 git push origin v1.0.1
@@ -355,8 +355,9 @@ taskkill /F /IM python.exe /IM pythonw.exe
 | :--- | :--- | :--- |
 | **`No BlueStacks ADB device found!`** | BlueStacks isn't running, ADB is turned off, or the port doesn't match. | Open BlueStacks → **Settings → Advanced**, turn **ADB ON**, check the port (e.g. `5555`), enter it in **ADB Port**, and click **`Connect BlueStacks ADB`**. |
 | **`Unsupported resolution WxH`** | BlueStacks display isn't set to `1920 × 1080` Landscape. | Open BlueStacks → **Settings → Display** → set **Landscape** and **1920 × 1080**, restart BlueStacks, and click **`▶ Start Bot`** again. |
-| **Windows SmartScreen warning on `.exe`** | The desktop installer is open-source and not commercially code-signed. | Click **More info → Run anyway** on the Windows prompt. |
-| **`Unsupported Python 3.13+`** | Pinned `numpy` / `onnxruntime` wheels require Python `3.10`–`3.12`. | Either use the standalone **`IK-Agent-Setup.exe`** (needs no Python at all) or install **Python 3.11 / 3.12** when running from source. |
+| **Windows SmartScreen warning on `.exe`** | The desktop installer is open-source and may show a warning until signed/trusted. | Click **More info → Run anyway** on the Windows prompt. |
+| **Windows 11 Smart App Control blocks `.exe`** | Smart App Control blocks unsigned installers with no "Run anyway" button. | Either install from source using **Option B** (Python 3.11 + `Install_IK_Agent.bat`, which Smart App Control trusts), or wait for a signed release via SignPath Foundation. |
+| **`Unsupported Python 3.13+`** | Pinned `numpy` / `onnxruntime` wheels require Python `3.10`–`3.12`. | Either use the standalone **`IK-Agent-Setup-x64.exe`** (needs no Python at all) or install **Python 3.11 / 3.12** when running from source. |
 | **Ollama Vision says unavailable / not found** | Ollama isn't installed or the selected model isn't downloaded yet. | Install Ollama from [ollama.com](https://ollama.com/) and click the **`⬇`** button next to your chosen model in **Ollama Vision Eyes**—or simply run without Ollama (OpenCV + RapidOCR still work automatically). |
 | **Where are my logs and brain saved?** | Installed `.exe` stores writable files outside Program Files. | **Installed `.exe`:** `%APPDATA%\IK-Agent\` (`agent_brain.json`, `ik_agent.log`, `teach_agent.log`, `launcher_config.json`). **Source checkout:** directly in the project root folder. |
 
@@ -367,7 +368,7 @@ taskkill /F /IM python.exe /IM pythonw.exe
 ```text
 InfinityKingdom_agents/
 ├── .github/workflows/
-│   └── release-windows.yml         # Auto-builds Setup .exe + Portable .zip on GitHub Releases
+│   └── release-windows.yml         # Auto-builds & SignPath-signs Setup .exe on GitHub Releases
 ├── assets/
 │   ├── ik_agent.ico                # Windows desktop shortcut & app icon
 │   ├── ik_agent.png                # High-resolution app logo
@@ -395,13 +396,17 @@ InfinityKingdom_agents/
 ├── Install_IK_Agent.bat            # Windows 1-click source installer & Desktop shortcut creator
 ├── Install_IK_Agent.sh             # macOS / Linux source installer & launcher
 ├── Launch_IK_Agent.bat             # Double-click console-less Windows launcher
-├── build_desktop_exe.bat           # Local standalone Windows .exe & .zip builder
+├── build_desktop_exe.bat           # Local standalone Windows .exe builder
 ├── start_auto_learner.vbs          # Silent background launcher for teach_agent.py
+├── LICENSE                         # MIT Open Source License
 └── README.md
 ```
 
 ---
 
-## 11. Disclaimer
+## 11. Code Signing Policy, Privacy & License
 
-This project is created for educational purposes in computer vision, OCR, and reinforcement learning automation. Use responsibly and in accordance with the game's Terms of Service.
+* **Code Signing:** Free code signing for official Windows release installers is provided by [SignPath.io](https://signpath.io/), with certificates by [SignPath Foundation](https://signpath.org/). Release binaries are built exclusively from this public GitHub repository via GitHub Actions (`.github/workflows/release-windows.yml`) and approved by repository maintainers (`@Noor-Junior45`).
+* **Privacy:** IK-Agent runs 100% locally on your machine. It does **not** collect telemetry, analytics, credentials, or personal data, and never transmits screenshots or logs to any external server (optional Ollama Vision runs strictly on `127.0.0.1:11434`).
+* **License:** Released under the [MIT License](LICENSE).
+* **Disclaimer:** This project is created for educational purposes in computer vision, OCR, and reinforcement learning automation. Use responsibly and in accordance with the game's Terms of Service.

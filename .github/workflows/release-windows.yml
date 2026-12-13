@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Single Windows Installer (IK-Agent-Setup.exe)
+    name: Build Single Windows Installer (IK-Agent-Setup-x64.exe)
     runs-on: windows-latest
 
     steps:
@@ -78,7 +78,7 @@ jobs:
           Copy-Item -Path "templates" -Destination "$outDir\templates" -Recurse -Force
           Copy-Item -Path "assets" -Destination "$outDir\assets" -Recurse -Force
 
-      - name: Build Single Windows Installer (IK-Agent-Setup.exe)
+      - name: Build Single Windows Installer (IK-Agent-Setup-x64.exe)
         if: steps.pyinstaller.outcome == 'success'
         shell: pwsh
         run: |
@@ -87,25 +87,67 @@ jobs:
             choco install innosetup -y --no-progress
           }
           & $iscc "/DAppVersion=${{ steps.meta.outputs.version }}" "installer\IK-Agent-Setup.iss"
-          if (-not (Test-Path "dist\IK-Agent-Setup.exe")) {
-            throw "Inno Setup did not produce dist\IK-Agent-Setup.exe"
+          if (-not (Test-Path "dist\IK-Agent-Setup-x64.exe")) {
+            throw "Inno Setup did not produce dist\IK-Agent-Setup-x64.exe"
           }
+
+      - name: Check if SignPath code signing is configured
+        id: signpath_check
+        if: steps.pyinstaller.outcome == 'success'
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -and -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
+            Write-Host "SignPath credentials detected — installer will be Authenticode-signed."
+            echo "enabled=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "SignPath secrets not configured yet — publishing unsigned installer."
+            echo "enabled=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Upload installer artifact
+        id: upload_unsigned
+        if: steps.pyinstaller.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: IK-Agent-Setup-x64-${{ steps.meta.outputs.tag }}
+          path: dist/IK-Agent-Setup-x64.exe
+
+      - name: Sign Windows Installer via SignPath Foundation
+        if: steps.pyinstaller.outcome == 'success' && steps.signpath_check.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'ik-agent' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed
+
+      - name: Promote signed installer for release
+        if: steps.pyinstaller.outcome == 'success' && steps.signpath_check.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "dist\signed" -Filter "IK-Agent-Setup-x64.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) {
+            throw "SignPath did not return signed IK-Agent-Setup-x64.exe in dist\signed"
+          }
+          Copy-Item -Path $signed.FullName -Destination "dist\IK-Agent-Setup-x64.exe" -Force
+          Write-Host "Replaced dist\IK-Agent-Setup-x64.exe with SignPath-signed installer."
 
       - name: Compute SHA-256 checksum
         id: checksums
         if: steps.pyinstaller.outcome == 'success'
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Path "dist\IK-Agent-Setup.exe" -Algorithm SHA256).Hash.ToLower()
-          Write-Host "SHA-256 (IK-Agent-Setup.exe): $hash"
+          $hash = (Get-FileHash -Path "dist\IK-Agent-Setup-x64.exe" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "SHA-256 (IK-Agent-Setup-x64.exe): $hash"
           echo "sha256=$hash" >> $env:GITHUB_OUTPUT
-
-      - name: Upload installer artifact
-        if: steps.pyinstaller.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: IK-Agent-Setup-${{ steps.meta.outputs.tag }}
-          path: dist/IK-Agent-Setup.exe
 
       - name: Publish GitHub Release (Single 1-Click Installer)
         if: steps.pyinstaller.outcome == 'success'
@@ -120,18 +162,18 @@ jobs:
           body: |
             ## Download Infinity Kingdom Agent for Windows (No Python Required)
 
-            **Direct 1-Click Download:** [`IK-Agent-Setup.exe`](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup.exe)
+            **Direct 1-Click Download:** [`IK-Agent-Setup-x64.exe`](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup-x64.exe)
 
             Everything (Python runtime, OpenCV, RapidOCR, templates, and desktop UI) is bundled inside a single Windows installer — no admin password or terminal needed.
 
             ### 3-Step Gamer Setup
-            1. Run **`IK-Agent-Setup.exe`** *(if Windows SmartScreen pops up, click **More info → Run anyway**)*.
+            1. Run **`IK-Agent-Setup-x64.exe`** *(if Windows SmartScreen pops up, click **More info → Run anyway**)*.
             2. Open **BlueStacks** (1920×1080 Landscape) and enable **Android Debug Bridge (ADB)** in **Settings → Advanced**.
             3. Launch **Infinity Kingdom Agent** from your Desktop, open **Infinity Kingdom** in BlueStacks, and click **▶ Start Bot**.
 
             ### Verification (SHA-256)
             ```text
-            ${{ steps.checksums.outputs.sha256 }}  IK-Agent-Setup.exe
+            ${{ steps.checksums.outputs.sha256 }}  IK-Agent-Setup-x64.exe
             ```
           files: |
-            dist/IK-Agent-Setup.exe
+            dist/IK-Agent-Setup-x64.exe
