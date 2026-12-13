@@ -76,7 +76,25 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-const server = http.createServer((req, res) => {
+async function inspectLocalOllama() {
+  try {
+    const resp = await fetch("http://127.0.0.1:11434/api/tags", {
+      signal: AbortSignal.timeout(800),
+    });
+    if (!resp.ok) {
+      return { online: false, installed_models: [] };
+    }
+    const data = await resp.json();
+    const models = Array.isArray(data?.models)
+      ? data.models.map((m) => String(m?.name || "")).filter(Boolean)
+      : [];
+    return { online: true, installed_models: models };
+  } catch {
+    return { online: false, installed_models: [] };
+  }
+}
+
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
   if (req.method === "GET" && url.pathname === "/healthz") {
@@ -85,6 +103,11 @@ const server = http.createServer((req, res) => {
 
   if (req.method === "GET" && url.pathname === "/api/brain") {
     return sendJson(res, 200, readDefaultBrain());
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/ollama") {
+    const status = await inspectLocalOllama();
+    return sendJson(res, 200, status);
   }
 
   if (req.method === "GET" && url.pathname === "/assets/ik_agent.png") {

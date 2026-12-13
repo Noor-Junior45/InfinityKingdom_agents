@@ -163,26 +163,35 @@
 
     /* Row 2: Compact Inline Settings Bar */
     .settings-row {
+      --left-cluster-w: 492px;
+      --right-cluster-w: 194px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 14px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
     }
 
     .settings-left {
+      width: var(--left-cluster-w);
+      flex: 0 0 var(--left-cluster-w);
       display: flex;
       align-items: center;
-      gap: 14px;
-      flex-wrap: wrap;
+      gap: 9px;
+      flex-wrap: nowrap;
+      min-width: 0;
+    }
+
+    .settings-left .field-group {
       flex: 1;
+      min-width: 0;
     }
 
     .settings-right {
+      width: var(--right-cluster-w);
+      flex: 0 0 var(--right-cluster-w);
       display: flex;
       align-items: center;
-      gap: 10px;
-      flex-shrink: 0;
     }
 
     .field-group {
@@ -219,7 +228,60 @@
       cursor: not-allowed;
     }
 
-    input.port-input { width: 78px; }
+    /* Unified Bordered ADB Port Box (mirrors Ollama Vision Eyes box & Connect ADB width) */
+    .adb-port-box {
+      display: inline-flex;
+      align-items: stretch;
+      width: 100%;
+      height: 34px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      overflow: hidden;
+      transition: border-color 140ms ease, opacity 140ms ease;
+    }
+
+    .adb-port-box:focus-within {
+      border-color: var(--blue-border);
+    }
+
+    .adb-port-prefix {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 10px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      background: rgba(255, 255, 255, 0.03);
+      border-right: 1px solid var(--border-strong);
+      user-select: none;
+      cursor: text;
+      flex-shrink: 0;
+    }
+
+    input.adb-port-input {
+      flex: 1;
+      min-width: 0;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      padding: 0 10px;
+      font-size: 12.5px;
+      outline: none;
+      transition: background-color 140ms ease;
+    }
+
+    input.adb-port-input:focus {
+      background: #22293A;
+    }
+
+    input.adb-port-input:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
 
     /* Compact Ollama Vision Agent Dropdown + Inline Download Box */
     .vision-picker {
@@ -227,7 +289,9 @@
       display: inline-flex;
       align-items: stretch;
       height: 34px;
-      width: 248px;
+      flex: 1;
+      width: 100%;
+      min-width: 0;
       background: var(--bg-input);
       border: 1px solid var(--border-strong);
       border-radius: 6px;
@@ -242,6 +306,20 @@
     .vision-picker.disabled {
       opacity: 0.45;
       pointer-events: none;
+    }
+
+    .vision-prefix {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 10px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      background: rgba(255, 255, 255, 0.03);
+      border-right: 1px solid var(--border-strong);
+      border-radius: 5px 0 0 5px;
+      user-select: none;
     }
 
     .vision-trigger {
@@ -319,9 +397,20 @@
     }
 
     .vision-dl-btn.installed {
-      color: var(--success);
-      background: rgba(34, 197, 94, 0.09);
+      color: #22C55E;
+      background: rgba(34, 197, 94, 0.14);
       cursor: default;
+    }
+
+    .vision-dl-btn.error {
+      color: #EF4444;
+      background: rgba(239, 68, 68, 0.14);
+      cursor: pointer;
+    }
+
+    .vision-dl-btn.error:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.24);
+      color: #FCA5A5;
     }
 
     .vision-dl-btn.downloading {
@@ -333,7 +422,7 @@
     .vision-menu {
       position: absolute;
       top: calc(100% + 5px);
-      left: 0;
+      right: 0;
       width: 286px;
       background: var(--bg-surface);
       border: 1px solid var(--border-strong);
@@ -436,10 +525,23 @@
     }
 
     .vision-opt-dl.installed {
-      border-color: rgba(34, 197, 94, 0.35);
-      background: var(--success-soft);
-      color: var(--success);
+      border-color: rgba(34, 197, 94, 0.45);
+      background: rgba(34, 197, 94, 0.14);
+      color: #22C55E;
       cursor: default;
+    }
+
+    .vision-opt-dl.error {
+      border-color: rgba(239, 68, 68, 0.45);
+      background: rgba(239, 68, 68, 0.14);
+      color: #EF4444;
+      cursor: pointer;
+    }
+
+    .vision-opt-dl.error:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.24);
+      border-color: #EF4444;
+      color: #FCA5A5;
     }
 
     .vision-opt-dl.downloading {
@@ -534,11 +636,12 @@
       opacity: 0.9;
     }
     #btnStartBot,
-    #btnStopBot {
-      width: 142px;
-      min-width: 142px;
-      padding-left: 14px;
-      padding-right: 14px;
+    #btnStopBot,
+    #btnToggleLearner {
+      width: 100%;
+      min-width: 0;
+      padding-left: 12px;
+      padding-right: 12px;
     }
 
     .btn-sky {
@@ -561,6 +664,31 @@
       box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 4px 12px rgba(37, 99, 235, 0.3);
     }
 
+    .btn-connected {
+      background: linear-gradient(180deg, #163B2D 0%, #102B21 100%);
+      border-color: rgba(34, 197, 94, 0.55);
+      color: #4ADE80;
+    }
+    .btn-connected:hover:not(:disabled) {
+      background: linear-gradient(180deg, #1A4837 0%, #133428 100%);
+      border-color: #22C55E;
+      color: #86EFAC;
+      box-shadow: inset 0 1px 0 rgba(74, 222, 128, 0.16), 0 4px 12px rgba(34, 197, 94, 0.2);
+    }
+
+    #btnConnectAdb {
+      width: var(--right-cluster-w);
+      flex: 0 0 var(--right-cluster-w);
+      padding-left: 12px;
+      padding-right: 12px;
+    }
+
+    #btnResetBrain {
+      height: 34px;
+      padding: 0 12px;
+      flex-shrink: 0;
+    }
+
     .btn-slate {
       background: linear-gradient(180deg, #313D52 0%, #252F40 100%);
       border-color: var(--slate-border);
@@ -568,6 +696,13 @@
     }
     .btn-slate:hover:not(:disabled) {
       background: linear-gradient(180deg, #3B4961 0%, #2C374C 100%);
+    }
+
+    .btn-icon-delete {
+      width: 14px;
+      height: 14px;
+      color: #EF4444;
+      flex-shrink: 0;
     }
 
     .btn-sm {
@@ -579,10 +714,21 @@
 
     /* Row 3: Action Buttons Row */
     .actions-row {
+      --left-cluster-w: 492px;
+      --right-cluster-w: 194px;
       display: flex;
       align-items: center;
-      gap: 9px;
+      justify-content: space-between;
+      gap: 14px;
       flex-wrap: nowrap;
+    }
+
+    .actions-left {
+      width: var(--left-cluster-w);
+      flex: 0 0 var(--left-cluster-w);
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 9px;
     }
 
     .actions-row .spacer { flex: 1; }
@@ -1072,10 +1218,10 @@
         <section class="settings-row" aria-label="ADB and Vision settings">
           <div class="settings-left">
             <div class="field-group">
-              <span class="field-label">Ollama Vision Eyes:</span>
               <div id="visionPicker" class="vision-picker">
-              <input id="visionModelInput" type="hidden" value="moondream" />
-              <button id="visionDropdownBtn" type="button" class="vision-trigger" aria-haspopup="listbox" aria-expanded="false" title="Select Ollama vision agent">
+                <span class="vision-prefix">Ollama Vision Eyes:</span>
+                <input id="visionModelInput" type="hidden" value="moondream" />
+                <button id="visionDropdownBtn" type="button" class="vision-trigger" aria-haspopup="listbox" aria-expanded="false" title="Select Ollama vision agent">
                 <span id="visionSelectedLabel" class="vision-trigger-text">
                   <span class="vision-name">Moondream</span>
                   <span class="vision-ram">- 4GB RAM</span>
@@ -1100,23 +1246,33 @@
               </div>
               </div>
             </div>
+            <button id="btnResetBrain" type="button" class="btn btn-slate btn-sm">
+              <svg class="btn-icon-delete" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 4.25h11"></path>
+                <path d="M6 4.25V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.25"></path>
+                <path d="M4.25 4.25l.65 8.3a1 1 0 0 0 1 .95h4.2a1 1 0 0 0 1-.95l.65-8.3"></path>
+                <path d="M6.75 7v3.75"></path>
+                <path d="M9.25 7v3.75"></path>
+              </svg>
+              <span>Reset Brain</span>
+            </button>
           </div>
           <div class="settings-right">
-            <div class="field-group">
-              <label for="adbPortInput" class="field-label">ADB Port:</label>
-              <input id="adbPortInput" type="text" class="text-input port-input mono" value="5555" />
+            <div id="adbPortBox" class="adb-port-box">
+              <label for="adbPortInput" class="adb-port-prefix">ADB Port:</label>
+              <input id="adbPortInput" type="text" class="adb-port-input mono" value="5555" />
             </div>
-            <button id="btnConnectAdb" type="button" class="btn btn-blue btn-sm">Connect BlueStacks ADB</button>
           </div>
         </section>
 
         <!-- Row 3: Action Buttons Row -->
         <section class="actions-row" aria-label="Primary bot controls">
-          <button id="btnStartBot" type="button" class="btn btn-green">▶  Start Bot</button>
-          <button id="btnStopBot" type="button" class="btn btn-red" disabled>■  Stop Bot</button>
-          <button id="btnToggleLearner" type="button" class="btn btn-sky">👁  Start Learner</button>
-          <span class="spacer"></span>
-          <button id="btnResetBrain" type="button" class="btn btn-slate">↺  Reset Brain</button>
+          <div class="actions-left">
+            <button id="btnStartBot" type="button" class="btn btn-green">▶  Start Bot</button>
+            <button id="btnStopBot" type="button" class="btn btn-red" disabled>■  Stop Bot</button>
+            <button id="btnToggleLearner" type="button" class="btn btn-sky">👁  Start Learner</button>
+          </div>
+          <button id="btnConnectAdb" type="button" class="btn btn-blue">Connect BlueStacks ADB</button>
         </section>
 
         <!-- Row 4: Compact Live Stats Strip -->
@@ -1228,7 +1384,37 @@
     ];
 
     const DOWNLOAD_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5"></path><polyline points="4.75 7.25 8 10.5 11.25 7.25"></polyline><path d="M2.5 12.5v.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-.5"></path></svg>`;
-    const CHECK_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.5 11.5 12.5 4.5"></polyline></svg>`;
+    const CHECK_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 8.5 6.5 12 13 4.5"></polyline></svg>`;
+    const CROSS_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"></line><line x1="12" y1="4" x2="4" y2="12"></line></svg>`;
+
+    const OLLAMA_LATEST_ALIASES = {
+      "llava:latest": "llava:7b",
+      "llama3.2-vision:latest": "llama3.2-vision:11b",
+      "qwen2.5vl:latest": "qwen2.5vl:7b",
+      "gemma3:latest": "gemma3:12b",
+    };
+
+    function matchInstalledVisionModels(rawNames) {
+      const matched = new Set();
+      if (!Array.isArray(rawNames)) return matched;
+      const lowerNames = rawNames.map((n) => String(n || "").trim().toLowerCase()).filter(Boolean);
+      for (const raw of lowerNames) {
+        if (OLLAMA_LATEST_ALIASES[raw]) {
+          matched.add(OLLAMA_LATEST_ALIASES[raw]);
+        }
+        for (const m of VISION_MODELS) {
+          const mid = m.id.toLowerCase();
+          if (raw === mid) {
+            matched.add(m.id);
+          } else if (!mid.includes(":") && raw.startsWith(`${mid}:`)) {
+            matched.add(m.id);
+          } else if (mid.includes(":") && raw.startsWith(`${mid}-`)) {
+            matched.add(m.id);
+          }
+        }
+      }
+      return matched;
+    }
 
     const STAT_DEFS = [
       ["cycles", "Cycles"],
@@ -1281,8 +1467,10 @@
       logLevel: "all",
       logs: [],
       selectedVisionModel: "moondream",
+      ollamaOnline: null,
       downloadedVisionModels: new Set(),
       downloadingVisionModels: new Map(),
+      failedVisionModels: new Set(),
     };
 
     const $ = (id) => document.getElementById(id);
@@ -1870,6 +2058,24 @@
       appendLog(`${nowStamp()} [UI] Refreshed agent_brain.json snapshot via brain_lock.load_brain().`, "bot");
     });
 
+    function setAdbButtonConnected(connected) {
+      const btn = $("btnConnectAdb");
+      if (!btn) return;
+      if (connected) {
+        btn.classList.remove("btn-blue");
+        btn.classList.add("btn-connected");
+        btn.textContent = "✓  ADB Connected";
+      } else {
+        btn.classList.remove("btn-connected");
+        btn.classList.add("btn-blue");
+        btn.textContent = "Connect BlueStacks ADB";
+      }
+    }
+
+    $("adbPortInput").addEventListener("input", () => {
+      setAdbButtonConnected(false);
+    });
+
     $("btnConnectAdb").addEventListener("click", () => {
       const [port, valid] = sanitizePort($("adbPortInput").value);
       if (!valid) {
@@ -1878,6 +2084,7 @@
       }
       const msg = `Connected to 127.0.0.1:${port} via active ADB daemon (port 5037).`;
       appendLog(`${nowStamp()} [ADB] ${msg}`, "bot");
+      setAdbButtonConnected(true);
     });
 
     function getVisionModelById(id) {
@@ -1891,26 +2098,41 @@
 
       const dlBtn = $("btnDownloadVision");
       const isInstalled = state.downloadedVisionModels.has(current.id);
+      const isFailed = state.failedVisionModels.has(current.id);
       const pct = state.downloadingVisionModels.get(current.id);
+      const isOffline = state.ollamaOnline === false;
 
-      dlBtn.classList.remove("installed", "downloading");
-      if (isInstalled) {
-        dlBtn.classList.add("installed");
-        dlBtn.innerHTML = CHECK_ICON_SVG;
-        dlBtn.title = `${current.name} is downloaded`;
-        dlBtn.disabled = true;
-      } else if (pct !== undefined) {
+      dlBtn.classList.remove("installed", "downloading", "error");
+      if (pct !== undefined) {
         dlBtn.classList.add("downloading");
         dlBtn.textContent = `${pct}%`;
         dlBtn.title = `Downloading ${current.name} (${pct}%)...`;
+        dlBtn.setAttribute("aria-label", `Downloading ${current.name}`);
         dlBtn.disabled = true;
+      } else if (isInstalled && !isOffline) {
+        dlBtn.classList.add("installed");
+        dlBtn.innerHTML = CHECK_ICON_SVG;
+        dlBtn.title = `${current.name} is downloaded and running on this device`;
+        dlBtn.setAttribute("aria-label", `${current.name} downloaded and running`);
+        dlBtn.disabled = true;
+      } else if (isOffline || isFailed) {
+        dlBtn.classList.add("error");
+        dlBtn.innerHTML = CROSS_ICON_SVG;
+        dlBtn.title = isOffline
+          ? `Ollama Vision is not running on this device — click to download/retry ${current.name}`
+          : `${current.name} failed or is not working — click to retry download`;
+        dlBtn.setAttribute("aria-label", `Ollama Vision not working — retry ${current.name}`);
+        dlBtn.disabled = false;
       } else {
         dlBtn.innerHTML = DOWNLOAD_ICON_SVG;
         dlBtn.title = `Download ${current.name} (${current.size}) via ollama pull ${current.id}`;
+        dlBtn.setAttribute("aria-label", `Download ${current.name}`);
         dlBtn.disabled = false;
       }
 
-      $("visionInstalledCount").textContent = `${state.downloadedVisionModels.size} downloaded`;
+      $("visionInstalledCount").textContent = state.ollamaOnline === false
+        ? "Ollama offline"
+        : `${state.downloadedVisionModels.size} running`;
 
       const list = $("visionOptionList");
       list.innerHTML = "";
@@ -1929,17 +2151,27 @@
         btn.type = "button";
         btn.className = "vision-opt-dl";
         const mInstalled = state.downloadedVisionModels.has(m.id);
+        const mFailed = state.failedVisionModels.has(m.id);
         const mPct = state.downloadingVisionModels.get(m.id);
-        if (mInstalled) {
-          btn.classList.add("installed");
-          btn.innerHTML = CHECK_ICON_SVG;
-          btn.title = `${m.name} downloaded`;
-          btn.disabled = true;
-        } else if (mPct !== undefined) {
+        if (mPct !== undefined) {
           btn.classList.add("downloading");
           btn.textContent = `${mPct}%`;
           btn.title = `Downloading ${m.name}...`;
           btn.disabled = true;
+        } else if (mInstalled && !isOffline) {
+          btn.classList.add("installed");
+          btn.innerHTML = CHECK_ICON_SVG;
+          btn.title = `${m.name} downloaded & running`;
+          btn.disabled = true;
+        } else if ((mInstalled && isOffline) || mFailed) {
+          btn.classList.add("error");
+          btn.innerHTML = CROSS_ICON_SVG;
+          btn.title = `${m.name} not working — click to retry`;
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.selectedVisionModel = m.id;
+            startVisionDownload(m.id);
+          });
         } else {
           btn.innerHTML = DOWNLOAD_ICON_SVG;
           btn.title = `Download ${m.name} (${m.size})`;
@@ -1961,6 +2193,29 @@
       }
     }
 
+    async function refreshOllamaStatus(autoSelect = false) {
+      try {
+        const res = await fetch("/api/ollama", { cache: "no-store" });
+        if (!res.ok) throw new Error("ollama status failed");
+        const data = await res.json();
+        state.ollamaOnline = Boolean(data.online);
+        if (state.ollamaOnline) {
+          const detected = matchInstalledVisionModels(data.installed_models);
+          state.downloadedVisionModels = detected;
+          for (const mid of detected) {
+            state.failedVisionModels.delete(mid);
+          }
+          if (autoSelect && !detected.has(state.selectedVisionModel) && detected.size > 0) {
+            const firstMatch = VISION_MODELS.find((m) => detected.has(m.id));
+            if (firstMatch) state.selectedVisionModel = firstMatch.id;
+          }
+        }
+      } catch {
+        state.ollamaOnline = false;
+      }
+      renderVisionPicker();
+    }
+
     function openVisionDropdown() {
       $("visionPicker").classList.add("open");
       $("visionDropdownBtn").setAttribute("aria-expanded", "true");
@@ -1973,7 +2228,9 @@
 
     function startVisionDownload(modelId) {
       const m = getVisionModelById(modelId);
-      if (state.downloadedVisionModels.has(m.id) || state.downloadingVisionModels.has(m.id)) return;
+      if (state.downloadingVisionModels.has(m.id)) return;
+      if (state.downloadedVisionModels.has(m.id) && state.ollamaOnline !== false) return;
+      state.failedVisionModels.delete(m.id);
       state.downloadingVisionModels.set(m.id, 5);
       renderVisionPicker();
       appendLog(`${nowStamp()} [OLLAMA] Pulling ${m.name} (${m.id} · ${m.size}) — requires ${m.ram}...`, "bot");
@@ -1984,9 +2241,10 @@
         if (progress >= 100) {
           clearInterval(timer);
           state.downloadingVisionModels.delete(m.id);
+          state.ollamaOnline = true;
           state.downloadedVisionModels.add(m.id);
           renderVisionPicker();
-          appendLog(`${nowStamp()} [OLLAMA] Ready: ${m.name} (${m.id}) downloaded successfully.`, "bot");
+          appendLog(`${nowStamp()} [OLLAMA] Ready: ${m.name} (${m.id}) downloaded and running on this device.`, "bot");
         } else {
           state.downloadingVisionModels.set(m.id, progress);
           renderVisionPicker();
@@ -2014,6 +2272,7 @@
     });
 
     renderVisionPicker();
+    refreshOllamaStatus(true);
 
     document.querySelectorAll("[data-level]").forEach((btn) => {
       btn.addEventListener("click", () => {

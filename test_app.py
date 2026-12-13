@@ -50,6 +50,9 @@ class _FakeWidget:
     def pack(self, **_kwargs):
         return self
 
+    def pack_propagate(self, _flag):
+        pass
+
     def pack_forget(self):
         return self
 
@@ -93,6 +96,10 @@ class _FakeCanvas(_FakeWidget):
 
     def create_text(self, *args, **kwargs):
         self.drawn.append(("text", args, kwargs))
+        return len(self.drawn)
+
+    def create_line(self, *args, **kwargs):
+        self.drawn.append(("line", args, kwargs))
         return len(self.drawn)
 
 
@@ -1246,12 +1253,26 @@ class TestDashboardJourneys(unittest.TestCase):
             fake_teach_proc.terminate.assert_called_once()
             self.assertIsNone(dash.teach_proc)
 
-        # 4. Verify Reset Brain invokes brain_lock.reset_brain() via subprocess
+        # 4. Verify Reset Brain red trash icon & invokes brain_lock.reset_brain() via subprocess
+        self.assertEqual(dash.btn_reset_brain._icon, "trash")
+        self.assertEqual(dash.btn_reset_brain._icon_color, "#EF4444")
         with mock.patch("subprocess.run") as mock_run:
             dash.reset_brain_clicked()
             time.sleep(0.1)
             reset_cmd = mock_run.call_args[0][0]
             self.assertEqual(reset_cmd[2], "from brain_lock import reset_brain; reset_brain()")
+
+        # 4b. Verify Connect BlueStacks ADB updates button text to Connected on success, keeps equal width with ADB Port box, and resets when port edits
+        self.assertEqual(dash.btn_connect_adb.cget("text"), "Connect BlueStacks ADB")
+        expected_right_w = dash._adb_port_box.cget("width")
+        self.assertEqual(dash.btn_connect_adb._width, expected_right_w)
+        dash.connect_adb_clicked()
+        time.sleep(0.1)
+        self.assertEqual(dash.btn_connect_adb.cget("text"), "✓  ADB Connected")
+        self.assertEqual(dash.btn_connect_adb._width, expected_right_w)
+        dash.adb_port_var.set("5565")
+        self.assertEqual(dash.btn_connect_adb.cget("text"), "Connect BlueStacks ADB")
+        self.assertEqual(dash.btn_connect_adb._width, expected_right_w)
 
         # 5. Verify Log filtering, source switching, and truncation recovery
         dash.append_log("2026-12-13 06:00:00 [ERROR] Sample error", source="bot")
@@ -1278,13 +1299,45 @@ class TestDashboardJourneys(unittest.TestCase):
         finally:
             os.unlink(tmp_path)
 
-        # 6. Verify Ollama Vision Eyes starts with zero downloaded models, dropdown selection, and ollama pull download
+        # 6. Verify Ollama Vision Eyes auto-detection, green tick when running, red cross when not working, and ollama pull download
         self.assertGreaterEqual(len(app.VISION_MODELS), 8)
-        self.assertEqual(len(dash._downloaded_vision_models), 0)
+        self.assertEqual(
+            app.match_installed_vision_models(
+                ["moondream:latest", "llava:latest", "qwen2.5vl:3b-q4_K_M", "unrelated:1b"]
+            ),
+            {"moondream", "llava:7b", "qwen2.5vl:3b"},
+        )
+
+        # Offline / not working -> red cross (✕) clickable to retry
+        dash._apply_ollama_vision_state(False, set())
+        self.assertEqual(dash.btn_download_vision.cget("text"), "✕")
+        self.assertEqual(dash.btn_download_vision.cget("fg"), "#EF4444")
+        self.assertEqual(dash.btn_download_vision.cget("state"), "normal")
+
+        # Online with a downloaded model -> auto-selects it and shows green tick (✓)
+        dash._apply_ollama_vision_state(True, {"llava:7b"}, auto_select=True)
+        self.assertEqual(dash.vision_model_var.get(), "llava:7b")
+        self.assertEqual(dash.btn_download_vision.cget("text"), "✓")
+        self.assertEqual(dash.btn_download_vision.cget("fg"), "#22C55E")
+        self.assertEqual(dash.btn_download_vision.cget("disabledforeground"), "#22C55E")
+
+        # Switching to a non-downloaded model while Ollama is online -> download arrow (⬇)
         dash.select_vision_model("qwen2.5vl:7b")
         self.assertEqual(dash.vision_model_var.get(), "qwen2.5vl:7b")
         self.assertIn("16GB RAM", dash.vision_display_var.get())
+        self.assertEqual(dash.btn_download_vision.cget("text"), "⬇")
 
+        # Failed pull -> red cross (✕)
+        fake_fail = mock.MagicMock()
+        fake_fail.stdout = iter(["error: connection refused\n"])
+        fake_fail.wait.return_value = 1
+        with mock.patch("subprocess.Popen", return_value=fake_fail):
+            dash.download_vision_model("qwen2.5vl:7b")
+            time.sleep(0.1)
+            self.assertEqual(dash.btn_download_vision.cget("text"), "✕")
+            self.assertEqual(dash.btn_download_vision.cget("fg"), "#EF4444")
+
+        # Successful pull -> green tick (✓)
         fake_pull = mock.MagicMock()
         fake_pull.stdout = iter(["pulling manifest\n", "success\n"])
         fake_pull.wait.return_value = 0
@@ -1293,6 +1346,8 @@ class TestDashboardJourneys(unittest.TestCase):
             time.sleep(0.1)
             self.assertEqual(mock_pull.call_args[0][0], ["ollama", "pull", "qwen2.5vl:7b"])
             self.assertIn("qwen2.5vl:7b", dash._downloaded_vision_models)
+            self.assertEqual(dash.btn_download_vision.cget("text"), "✓")
+            self.assertEqual(dash.btn_download_vision.cget("fg"), "#22C55E")
 
         # 7. Verify Setup & Diagnostics modal opens cleanly
         with mock.patch.object(app, "check_ollama_status", return_value=(True, "Ollama online · 'moondream' installed")):

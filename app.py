@@ -1051,20 +1051,61 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
         return False
 
 
-def check_ollama_status(model: str = "moondream", timeout: float = 1.5) -> tuple[bool, str]:
-    """Checks if local Ollama server is running and whether the chosen vision model exists."""
-    target_model = sanitize_vision_model(model)
+OLLAMA_LATEST_ALIASES: dict[str, str] = {
+    "llava:latest": "llava:7b",
+    "llama3.2-vision:latest": "llama3.2-vision:11b",
+    "qwen2.5vl:latest": "qwen2.5vl:7b",
+    "gemma3:latest": "gemma3:12b",
+}
+
+
+def match_installed_vision_models(raw_names: list[str] | tuple[str, ...]) -> set[str]:
+    """Maps Ollama tag names from /api/tags to canonical VISION_MODELS IDs."""
+    matched: set[str] = set()
+    for raw in raw_names:
+        low = str(raw or "").strip().lower()
+        if not low:
+            continue
+        if low in OLLAMA_LATEST_ALIASES:
+            matched.add(OLLAMA_LATEST_ALIASES[low])
+        for spec in VISION_MODELS:
+            mid = spec["id"]
+            mid_low = mid.lower()
+            if low == mid_low:
+                matched.add(mid)
+            elif ":" not in mid_low and low.startswith(f"{mid_low}:"):
+                matched.add(mid)
+            elif ":" in mid_low and low.startswith(f"{mid_low}-"):
+                matched.add(mid)
+    return matched
+
+
+def inspect_ollama_vision_state(timeout: float = 1.5) -> dict[str, Any]:
+    """Probes local Ollama daemon and returns online status + installed vision models."""
     try:
         req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        models = [str(m.get("name", "")) for m in data.get("models", []) if isinstance(m, dict)]
-        has_model = any(m == target_model or m.startswith(f"{target_model}:") for m in models)
-        if has_model:
-            return True, f"Ollama online · '{target_model}' installed"
-        return True, f"Ollama online · pull '{target_model}' with: ollama pull {target_model}"
+        raw_models = [str(m.get("name", "")) for m in data.get("models", []) if isinstance(m, dict)]
+        installed = match_installed_vision_models(raw_models)
+        return {"online": True, "installed_models": installed, "raw_models": raw_models}
     except Exception:
+        return {"online": False, "installed_models": set(), "raw_models": []}
+
+
+def check_ollama_status(model: str = "moondream", timeout: float = 1.5) -> tuple[bool, str]:
+    """Checks if local Ollama server is running and whether the chosen vision model exists."""
+    target_model = sanitize_vision_model(model)
+    state = inspect_ollama_vision_state(timeout=timeout)
+    if not state["online"]:
         return False, "Ollama not detected on port 11434 (optional — disable Vision to use OCR only)"
+    models = state["raw_models"]
+    has_model = target_model in state["installed_models"] or any(
+        m == target_model or m.startswith(f"{target_model}:") for m in models
+    )
+    if has_model:
+        return True, f"Ollama online · '{target_model}' installed"
+    return True, f"Ollama online · pull '{target_model}' with: ollama pull {target_model}"
 
 
 def create_desktop_shortcut(desktop_dir: str | None = None) -> tuple[bool, str]:
@@ -1233,6 +1274,8 @@ class RoundedButton:
         disabled_bg: str | None = None,
         disabled_border: str | None = None,
         disabled_fg: str | None = None,
+        icon: str | None = None,
+        icon_color: str | None = None,
     ):
         self._text = text
         self._command = command
@@ -1244,6 +1287,8 @@ class RoundedButton:
         self._disabled_bg = disabled_bg
         self._disabled_border = disabled_border
         self._disabled_fg = disabled_fg
+        self._icon = icon
+        self._icon_color = icon_color
         self._font = font
         self._min_width = width
         self._min_height = height
@@ -1272,7 +1317,8 @@ class RoundedButton:
 
     def _compute_dimensions(self) -> tuple[int, int]:
         tw, th = _measure_text(self._font, self._text)
-        w = max(self._min_width, tw + self._pad_x * 2)
+        icon_extra = 20 if self._icon else 0
+        w = max(self._min_width, tw + icon_extra + self._pad_x * 2)
         h = max(self._min_height, th + self._pad_y * 2)
         return w, h
 
@@ -1381,13 +1427,39 @@ class RoundedButton:
             width=1,
         )
         offset_y = 1 if self._pressed and self._state == "normal" else 0
-        c.create_text(
-            self._width / 2,
-            (self._height / 2) + offset_y,
-            text=self._text,
-            fill=fg,
-            font=self._font,
-        )
+        cy = (self._height / 2) + offset_y
+        if self._icon == "trash":
+            tw, _ = _measure_text(self._font, self._text)
+            icon_w = 13
+            gap = 7
+            start_x = (self._width - (icon_w + gap + tw)) / 2
+            ic = self._icon_color or fg
+            if self._state != "normal":
+                ic = fg
+            if hasattr(c, "create_line"):
+                # Crisp vector trash/delete icon matching preview.html SVG
+                c.create_line(start_x + 1, cy - 3.5, start_x + 12, cy - 3.5, fill=ic, width=1.6)
+                c.create_line(start_x + 4.5, cy - 3.5, start_x + 4.5, cy - 5.5, start_x + 8.5, cy - 5.5, start_x + 8.5, cy - 3.5, fill=ic, width=1.5)
+                c.create_line(start_x + 2.5, cy - 3.5, start_x + 3.3, cy + 5.0, start_x + 9.7, cy + 5.0, start_x + 10.5, cy - 3.5, fill=ic, width=1.6)
+                c.create_line(start_x + 5.2, cy - 1.0, start_x + 5.2, cy + 2.8, fill=ic, width=1.4)
+                c.create_line(start_x + 7.8, cy - 1.0, start_x + 7.8, cy + 2.8, fill=ic, width=1.4)
+            else:
+                c.create_text(start_x + icon_w / 2, cy, text="🗑", fill=ic, font=self._font)
+            c.create_text(
+                start_x + icon_w + gap + tw / 2,
+                cy,
+                text=self._text,
+                fill=fg,
+                font=self._font,
+            )
+        else:
+            c.create_text(
+                self._width / 2,
+                cy,
+                text=self._text,
+                fill=fg,
+                font=self._font,
+            )
 
 
 class SlidingViewToggle:
@@ -1602,8 +1674,10 @@ class IKAgentDashboard:
         self._window_icon_img: Any = None
         self._setup_win: Any = None
         self._vision_popup: Any = None
+        self._ollama_online: bool | None = None
         self._downloaded_vision_models: set[str] = set()
         self._downloading_vision_models: set[str] = set()
+        self._failed_vision_models: set[str] = set()
 
         # Reactive Tk variables
         self.adb_port_var = tk.StringVar(value=prefs["adb_port"])
@@ -1875,46 +1949,79 @@ class IKAgentDashboard:
         )
         self.status_badge.pack(side=tk.RIGHT)
 
+    def _compute_left_cluster_metrics(self) -> tuple[int, int, int]:
+        btn_font = (self.ui_font, 9, "bold")
+        btn_pad_x = self._s(15)
+        gap = self._s(8)
+        start_w = _measure_text(btn_font, "▶  Start Bot", self._dpi_scale)[0]
+        stop_w = _measure_text(btn_font, "■  Stop Bot", self._dpi_scale)[0]
+        learner_start_w = _measure_text(btn_font, "👁  Start Learner", self._dpi_scale)[0]
+        learner_stop_w = _measure_text(btn_font, "■  Stop Learner", self._dpi_scale)[0]
+        tri_w = max(
+            self._s(150),
+            max(start_w, stop_w, learner_start_w, learner_stop_w) + btn_pad_x * 2,
+        )
+        cluster_w = tri_w * 3 + gap * 2
+        return tri_w, gap, cluster_w
+
+    def _compute_right_cluster_width(self) -> int:
+        btn_font = (self.ui_font, 9, "bold")
+        btn_pad_x = self._s(15)
+        adb_connect_w = _measure_text(btn_font, "Connect BlueStacks ADB", self._dpi_scale)[0]
+        adb_connected_w = _measure_text(btn_font, "✓  ADB Connected", self._dpi_scale)[0]
+        return max(self._s(194), max(adb_connect_w, adb_connected_w) + btn_pad_x * 2)
+
     def _build_settings_row(self, parent: Any) -> None:
         row = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(3))
         row.pack(fill=tk.X)
 
-        tk.Label(
+        _, gap, cluster_w = self._compute_left_cluster_metrics()
+        left_cluster = tk.Frame(
             row,
-            text="Ollama Vision Eyes:",
-            fg=THEME["text_secondary"],
             bg=THEME["bg_canvas"],
-            font=(self.ui_font, 9),
-        ).pack(side=tk.LEFT)
+            width=cluster_w,
+            height=self._s(32),
+        )
+        left_cluster.pack(side=tk.LEFT)
+        left_cluster.pack_propagate(False)
+
+        self.btn_reset_brain = RoundedButton(
+            left_cluster,
+            text="Reset Brain",
+            command=self.reset_brain_clicked,
+            bg=THEME["slate"],
+            hover_bg=THEME["slate_hover"],
+            press_bg=THEME["slate_press"],
+            border_color=THEME["slate_border"],
+            fg=THEME["text_primary"],
+            font=(self.ui_font, 8, "bold"),
+            pad_x=self._s(12),
+            pad_y=self._s(6),
+            height=self._s(30),
+            radius=self._s(6),
+            parent_bg=THEME["bg_canvas"],
+            icon="trash",
+            icon_color="#EF4444",
+        )
+        self.btn_reset_brain.pack(side=tk.RIGHT)
 
         self._vision_box = tk.Frame(
-            row,
+            left_cluster,
             bg=THEME["bg_input"],
             highlightbackground=THEME["border_strong"],
             highlightthickness=1,
         )
-        self._vision_box.pack(side=tk.LEFT, padx=(self._s(6), self._s(12)))
+        self._vision_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, gap))
 
-        self.entry_vision_model = tk.Button(
+        tk.Label(
             self._vision_box,
-            textvariable=self.vision_display_var,
-            command=self.toggle_vision_dropdown,
-            bg=THEME["bg_input"],
-            fg=THEME["text_primary"],
-            activebackground=THEME["bg_hover"],
-            activeforeground=THEME["text_primary"],
-            disabledforeground=THEME["disabled_fg"],
+            text="Ollama Vision Eyes:",
+            fg=THEME["text_secondary"],
+            bg=THEME["bg_surface"],
             font=(self.ui_font, 8),
-            relief=tk.FLAT,
-            bd=0,
-            highlightthickness=0,
-            anchor="w",
-            width=24,
-            padx=self._s(7),
+            padx=self._s(8),
             pady=self._s(3),
-            cursor="hand2",
-        )
-        self.entry_vision_model.pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, fill=tk.Y)
 
         tk.Frame(self._vision_box, bg=THEME["border_strong"], width=1).pack(
             side=tk.LEFT, fill=tk.Y
@@ -1937,48 +2044,71 @@ class IKAgentDashboard:
             pady=self._s(2),
             cursor="hand2",
         )
-        self.btn_download_vision.pack(side=tk.LEFT)
+        self.btn_download_vision.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.btn_connect_adb = RoundedButton(
-            row,
-            text="Connect BlueStacks ADB",
-            command=self.connect_adb_clicked,
-            bg=THEME["blue"],
-            hover_bg=THEME["blue_hover"],
-            press_bg=THEME["blue_press"],
-            border_color=THEME["blue_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 8, "bold"),
-            pad_x=self._s(13),
-            pad_y=self._s(6),
-            height=self._s(30),
-            radius=self._s(6),
-            parent_bg=THEME["bg_canvas"],
+        tk.Frame(self._vision_box, bg=THEME["border_strong"], width=1).pack(
+            side=tk.RIGHT, fill=tk.Y
         )
-        self.btn_connect_adb.pack(side=tk.RIGHT)
+
+        self.entry_vision_model = tk.Button(
+            self._vision_box,
+            textvariable=self.vision_display_var,
+            command=self.toggle_vision_dropdown,
+            bg=THEME["bg_input"],
+            fg=THEME["text_primary"],
+            activebackground=THEME["bg_hover"],
+            activeforeground=THEME["text_primary"],
+            disabledforeground=THEME["disabled_fg"],
+            font=(self.ui_font, 8),
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            anchor="w",
+            padx=self._s(7),
+            pady=self._s(3),
+            cursor="hand2",
+        )
+        self.entry_vision_model.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        right_w = self._compute_right_cluster_width()
+        self._adb_port_box = tk.Frame(
+            row,
+            bg=THEME["bg_input"],
+            highlightbackground=THEME["border_strong"],
+            highlightthickness=1,
+            width=right_w,
+            height=self._s(32),
+        )
+        self._adb_port_box.pack(side=tk.RIGHT)
+        self._adb_port_box.pack_propagate(False)
+
+        tk.Label(
+            self._adb_port_box,
+            text="ADB Port:",
+            fg=THEME["text_secondary"],
+            bg=THEME["bg_surface"],
+            font=(self.ui_font, 8),
+            padx=self._s(8),
+            pady=self._s(3),
+        ).pack(side=tk.LEFT, fill=tk.Y)
+
+        tk.Frame(self._adb_port_box, bg=THEME["border_strong"], width=1).pack(
+            side=tk.LEFT, fill=tk.Y
+        )
 
         self.entry_adb_port = tk.Entry(
-            row,
+            self._adb_port_box,
             textvariable=self.adb_port_var,
-            width=6,
             bg=THEME["bg_input"],
             fg=THEME["text_primary"],
             insertbackground=THEME["text_primary"],
             relief=tk.FLAT,
-            highlightbackground=THEME["border_strong"],
-            highlightcolor=THEME["accent"],
-            highlightthickness=1,
+            bd=0,
+            highlightthickness=0,
             font=(self.mono_font, 9),
         )
-        self.entry_adb_port.pack(side=tk.RIGHT, padx=(self._s(6), self._s(10)), ipady=self._s(3))
-
-        tk.Label(
-            row,
-            text="ADB Port:",
-            fg=THEME["text_secondary"],
-            bg=THEME["bg_canvas"],
-            font=(self.ui_font, 9),
-        ).pack(side=tk.RIGHT)
+        self.entry_adb_port.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=self._s(8))
+        self.adb_port_var.trace_add("write", lambda *_args: self._set_adb_button_connected(False))
 
     def _build_action_buttons_row(self, parent: Any) -> None:
         controls = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(6))
@@ -1989,14 +2119,9 @@ class IKAgentDashboard:
         btn_pad_y = self._s(7)
         btn_min_h = self._s(34)
 
-        # Measure both Start & Stop labels so both buttons stay pixel-identical at any DPI
-        start_w = _measure_text(btn_font, "▶  Start Bot", self._dpi_scale)[0]
-        stop_w = _measure_text(btn_font, "■  Stop Bot", self._dpi_scale)[0]
-        equal_pair_w = max(self._s(124), max(start_w, stop_w) + btn_pad_x * 2)
-
-        learner_start_w = _measure_text(btn_font, "👁  Start Learner", self._dpi_scale)[0]
-        learner_stop_w = _measure_text(btn_font, "■  Stop Learner", self._dpi_scale)[0]
-        learner_min_w = max(learner_start_w, learner_stop_w) + btn_pad_x * 2
+        # Shared width across Start Bot, Stop Bot & Start Learner so Row 2 & Row 3 align pixel-for-pixel
+        tri_w, gap, _ = self._compute_left_cluster_metrics()
+        adb_min_w = self._compute_right_cluster_width()
 
         self.btn_start_bot = RoundedButton(
             controls,
@@ -2008,14 +2133,14 @@ class IKAgentDashboard:
             border_color=THEME["green_border"],
             fg="#FFFFFF",
             font=btn_font,
-            width=equal_pair_w,
+            width=tri_w,
             height=btn_min_h,
             pad_x=btn_pad_x,
             pad_y=btn_pad_y,
             radius=self._s(7),
             parent_bg=THEME["bg_canvas"],
         )
-        self.btn_start_bot.pack(side=tk.LEFT, padx=(0, self._s(8)))
+        self.btn_start_bot.pack(side=tk.LEFT, padx=(0, gap))
 
         self.btn_stop_bot = RoundedButton(
             controls,
@@ -2027,7 +2152,7 @@ class IKAgentDashboard:
             border_color=THEME["red_border"],
             fg="#FFFFFF",
             font=btn_font,
-            width=equal_pair_w,
+            width=tri_w,
             height=btn_min_h,
             pad_x=btn_pad_x,
             pad_y=btn_pad_y,
@@ -2038,7 +2163,7 @@ class IKAgentDashboard:
             disabled_border="#DC2626",
             disabled_fg="#FEE2E2",
         )
-        self.btn_stop_bot.pack(side=tk.LEFT, padx=(0, self._s(10)))
+        self.btn_stop_bot.pack(side=tk.LEFT, padx=(0, gap))
 
         self.btn_learner = RoundedButton(
             controls,
@@ -2050,7 +2175,7 @@ class IKAgentDashboard:
             border_color=THEME["sky_border"],
             fg="#FFFFFF",
             font=btn_font,
-            width=learner_min_w,
+            width=tri_w,
             height=btn_min_h,
             pad_x=btn_pad_x,
             pad_y=btn_pad_y,
@@ -2059,23 +2184,24 @@ class IKAgentDashboard:
         )
         self.btn_learner.pack(side=tk.LEFT, padx=(0, self._s(12)))
 
-        self.btn_reset_brain = RoundedButton(
+        self.btn_connect_adb = RoundedButton(
             controls,
-            text="↺  Reset Brain",
-            command=self.reset_brain_clicked,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
+            text="Connect BlueStacks ADB",
+            command=self.connect_adb_clicked,
+            bg=THEME["blue"],
+            hover_bg=THEME["blue_hover"],
+            press_bg=THEME["blue_press"],
+            border_color=THEME["blue_border"],
+            fg="#FFFFFF",
             font=btn_font,
+            width=adb_min_w,
             height=btn_min_h,
             pad_x=btn_pad_x,
             pad_y=btn_pad_y,
             radius=self._s(7),
             parent_bg=THEME["bg_canvas"],
         )
-        self.btn_reset_brain.pack(side=tk.RIGHT)
+        self.btn_connect_adb.pack(side=tk.RIGHT)
 
     def _build_stats_bar(self, parent: Any) -> None:
         bar = tk.Frame(
@@ -2391,25 +2517,74 @@ class IKAgentDashboard:
         self.use_vision_var.trace_add("write", lambda *_: self._update_vision_summary())
         self.vision_model_var.trace_add("write", lambda *_: self._update_vision_summary())
 
+    def _apply_ollama_vision_state(
+        self,
+        online: bool,
+        installed_models: set[str],
+        auto_select: bool = False,
+    ) -> None:
+        self._ollama_online = bool(online)
+        if self._ollama_online:
+            self._downloaded_vision_models = set(installed_models)
+            self._failed_vision_models.difference_update(self._downloaded_vision_models)
+            current = sanitize_vision_model(self.vision_model_var.get())
+            if auto_select and current not in self._downloaded_vision_models and self._downloaded_vision_models:
+                for spec in VISION_MODELS:
+                    if spec["id"] in self._downloaded_vision_models:
+                        self.vision_model_var.set(spec["id"])
+                        break
+        self._update_vision_summary()
+
+    def _refresh_ollama_vision_status(self, auto_select: bool = False) -> None:
+        info = inspect_ollama_vision_state(timeout=1.2)
+        self._safe_after(
+            0,
+            lambda online=info["online"], models=set(info["installed_models"]): self._apply_ollama_vision_state(
+                online, models, auto_select=auto_select
+            ),
+        )
+
     def _update_vision_summary(self) -> None:
         model_id = sanitize_vision_model(self.vision_model_var.get())
         spec = get_vision_model_spec(model_id)
         self.vision_display_var.set(f"{format_vision_model_label(spec)}  ▾")
         self.entry_vision_model.configure(state=tk.NORMAL)
 
-        if model_id in self._downloaded_vision_models:
+        if model_id in self._downloading_vision_models:
             self.btn_download_vision.configure(
-                text="✓", fg=THEME["success"], state=tk.DISABLED
+                text="…",
+                fg=THEME["warning"],
+                disabledforeground=THEME["warning"],
+                bg="#2A2212",
+                state=tk.DISABLED,
+                cursor="arrow",
             )
-        elif model_id in self._downloading_vision_models:
+        elif model_id in self._downloaded_vision_models and self._ollama_online is not False:
             self.btn_download_vision.configure(
-                text="…", fg=THEME["warning"], state=tk.DISABLED
+                text="✓",
+                fg="#22C55E",
+                disabledforeground="#22C55E",
+                bg="#132A1E",
+                state=tk.DISABLED,
+                cursor="arrow",
+            )
+        elif self._ollama_online is False or model_id in self._failed_vision_models:
+            self.btn_download_vision.configure(
+                text="✕",
+                fg="#EF4444",
+                disabledforeground="#EF4444",
+                bg="#2A1519",
+                state=tk.NORMAL,
+                cursor="hand2",
             )
         else:
             self.btn_download_vision.configure(
                 text="⬇",
                 fg=THEME["sky_border"],
+                disabledforeground=THEME["disabled_fg"],
+                bg=THEME["bg_input"],
                 state=tk.NORMAL,
+                cursor="hand2",
             )
 
     def _close_vision_dropdown(self) -> None:
@@ -2449,9 +2624,14 @@ class IKAgentDashboard:
         )
         head = tk.Frame(popup, bg=THEME["bg_header"], padx=self._s(8), pady=self._s(4))
         head.pack(fill=tk.X)
+        head_status = (
+            "Ollama offline"
+            if self._ollama_online is False
+            else f"{len(self._downloaded_vision_models)} running"
+        )
         tk.Label(
             head,
-            text=f"Ollama Vision Agents ({len(self._downloaded_vision_models)} downloaded)",
+            text=f"Ollama Vision Agents ({head_status})",
             font=(self.ui_font, 8),
             fg=THEME["text_muted"],
             bg=THEME["bg_header"],
@@ -2484,18 +2664,22 @@ class IKAgentDashboard:
             )
             lbl_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-            if mid in self._downloaded_vision_models:
-                dl_txt, dl_fg, dl_state = "✓", THEME["success"], tk.DISABLED
-            elif mid in self._downloading_vision_models:
-                dl_txt, dl_fg, dl_state = "…", THEME["warning"], tk.DISABLED
+            if mid in self._downloading_vision_models:
+                dl_txt, dl_fg, dl_bg, dl_state = "…", THEME["warning"], "#2A2212", tk.DISABLED
+            elif mid in self._downloaded_vision_models and self._ollama_online is not False:
+                dl_txt, dl_fg, dl_bg, dl_state = "✓", "#22C55E", "#132A1E", tk.DISABLED
+            elif (mid in self._downloaded_vision_models and self._ollama_online is False) or (
+                mid in self._failed_vision_models
+            ):
+                dl_txt, dl_fg, dl_bg, dl_state = "✕", "#EF4444", "#2A1519", tk.NORMAL
             else:
-                dl_txt, dl_fg, dl_state = "⬇", THEME["sky_border"], tk.NORMAL
+                dl_txt, dl_fg, dl_bg, dl_state = "⬇", THEME["sky_border"], THEME["bg_recessed"], tk.NORMAL
 
             dl_btn = tk.Button(
                 item,
                 text=dl_txt,
                 command=lambda m=mid: self.download_vision_model(m),
-                bg=THEME["bg_recessed"],
+                bg=dl_bg,
                 fg=dl_fg,
                 activebackground=THEME["bg_hover"],
                 activeforeground="#FFFFFF",
@@ -2537,10 +2721,13 @@ class IKAgentDashboard:
 
     def download_vision_model(self, model_id: str | None = None) -> None:
         target = sanitize_vision_model(model_id or self.vision_model_var.get())
-        if target in self._downloaded_vision_models or target in self._downloading_vision_models:
+        if target in self._downloading_vision_models:
+            return
+        if target in self._downloaded_vision_models and self._ollama_online is not False:
             return
         spec = get_vision_model_spec(target)
         self.vision_model_var.set(target)
+        self._failed_vision_models.discard(target)
         self._downloading_vision_models.add(target)
         self._close_vision_dropdown()
         self._update_vision_summary()
@@ -2564,14 +2751,18 @@ class IKAgentDashboard:
                             self._safe_after(0, lambda msg=line: self.append_log(f"[OLLAMA] {msg}"))
                 rc = proc.wait()
                 if rc == 0:
+                    self._ollama_online = True
                     self._downloaded_vision_models.add(target)
+                    self._failed_vision_models.discard(target)
                     self._safe_after(
                         0,
                         lambda: self.append_log(
-                            f"[OLLAMA] Ready: {spec['name']} ({target}) downloaded successfully."
+                            f"[OLLAMA] Ready: {spec['name']} ({target}) downloaded and running on this device."
                         ),
                     )
                 else:
+                    self._failed_vision_models.add(target)
+                    self._ollama_online = False
                     self._safe_after(
                         0,
                         lambda code=rc: self.append_log(
@@ -2579,6 +2770,8 @@ class IKAgentDashboard:
                         ),
                     )
             except FileNotFoundError:
+                self._failed_vision_models.add(target)
+                self._ollama_online = False
                 self._safe_after(
                     0,
                     lambda: self.append_log(
@@ -2587,6 +2780,8 @@ class IKAgentDashboard:
                 )
             except Exception as e:
                 err = str(e)
+                self._failed_vision_models.add(target)
+                self._ollama_online = False
                 self._safe_after(
                     0, lambda msg=err: self.append_log(f"[ERROR] Failed to download '{target}': {msg}")
                 )
@@ -2844,6 +3039,7 @@ class IKAgentDashboard:
                 port, _ = sanitize_adb_port(self.adb_port_var.get())
                 adb_msg = try_auto_connect_adb(port)
                 self._safe_after(0, lambda m=adb_msg: self._apply_adb_feedback(m))
+                self._refresh_ollama_vision_status(auto_select=True)
                 self._safe_after(
                     0,
                     lambda: self._set_badge("READY", THEME["success"], THEME["success_soft"]),
@@ -2859,10 +3055,41 @@ class IKAgentDashboard:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_adb_feedback(self, adb_msg: str) -> None:
+    @staticmethod
+    def _is_adb_connected_message(adb_msg: str) -> bool:
+        low = str(adb_msg or "").lower()
+        if any(err in low for err in ("cannot", "unable", "failed", "not found", "timed out", "error", "refused")):
+            return False
+        return "connected to" in low or "already connected" in low
+
+    def _set_adb_button_connected(self, connected: bool) -> None:
+        if not hasattr(self, "btn_connect_adb"):
+            return
+        if connected:
+            self.btn_connect_adb.configure(text="✓  ADB Connected")
+            self.btn_connect_adb.set_palette(
+                bg="#143528",
+                hover_bg="#1A4635",
+                press_bg="#0F2A20",
+                border_color=THEME["success"],
+                fg="#4ADE80",
+            )
+        else:
+            self.btn_connect_adb.configure(text="Connect BlueStacks ADB")
+            self.btn_connect_adb.set_palette(
+                bg=THEME["blue"],
+                hover_bg=THEME["blue_hover"],
+                press_bg=THEME["blue_press"],
+                border_color=THEME["blue_border"],
+                fg="#FFFFFF",
+            )
+
+    def _apply_adb_feedback(self, adb_msg: str, from_button: bool = False) -> None:
         self.append_log(f"[ADB] {adb_msg}")
         short = adb_msg.splitlines()[0] if adb_msg else "No ADB output"
         self.adb_status_var.set(short)
+        if from_button:
+            self._set_adb_button_connected(self._is_adb_connected_message(adb_msg))
 
     def _request_brain_refresh(self, force: bool = False) -> None:
         if self._brain_loading or self._closing:
@@ -2933,7 +3160,7 @@ class IKAgentDashboard:
         def worker() -> None:
             try:
                 msg = try_auto_connect_adb(port)
-                self._safe_after(0, lambda m=msg: self._apply_adb_feedback(m))
+                self._safe_after(0, lambda m=msg: self._apply_adb_feedback(m, from_button=True))
             finally:
                 self._connecting_adb = False
                 self._safe_after(0, lambda: self._set_button_enabled(self.btn_connect_adb, True))

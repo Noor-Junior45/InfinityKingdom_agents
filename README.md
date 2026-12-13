@@ -7,6 +7,10 @@
     <a href="https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup-x64.exe">
       <img src="https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Setup%20(.exe)-Windows%2010%20%2F%2011%20(64--bit)-16A34A?style=for-the-badge&logo=windows" alt="Download IK-Agent for Windows" />
     </a>
+    &nbsp;
+    <a href="https://github.com/Noor-Junior45/InfinityKingdom_agents/archive/refs/heads/main.zip">
+      <img src="https://img.shields.io/badge/⬇%20Download%20Option%20B%20(.zip)-Smart%20App%20Control%20Safe-2563EB?style=for-the-badge&logo=python&logoColor=white" alt="Download IK-Agent Option B ZIP" />
+    </a>
   </p>
 </div>
 
@@ -146,16 +150,22 @@ Choose **Option A** (easiest — zero coding, no Python required) or **Option B*
 3. Open **Infinity Kingdom Agent** from your new Desktop shortcut.
    *(Need older versions or SHA-256 hashes? Visit [All Releases](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases).)*
 
-#### Option B: Run From Source Code (Developers / macOS / Linux)
-> **Requirement:** Python **3.10 – 3.12** (Python 3.13+ is rejected by pinned `numpy` / `onnxruntime` dependencies).
+#### Option B: 1-Click Source Package (Windows 11 Smart App Control Safe · macOS · Linux)
+> **Best if Windows 11 Smart App Control blocks the `.exe`:** Runs on official signed **Python 3.11**, so Windows Smart App Control allows it immediately with zero warnings.
 
-1. Clone or download this repository:
+1. Click the blue button below to download the project `.zip` directly (no Git required):
+
+   [![Download IK-Agent Option B ZIP](https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Option%20B%20(.zip)-Smart%20App%20Control%20Safe-2563EB?style=for-the-badge&logo=python&logoColor=white)](https://github.com/Noor-Junior45/InfinityKingdom_agents/archive/refs/heads/main.zip)
+
+2. **Extract the ZIP** folder (right-click → **Extract All…**) and open the extracted folder.
+3. **On Windows:** Double-click **`Install_IK_Agent.bat`** — it automatically finds (or installs via `winget`) official signed **Python 3.11**, sets up `venv`, installs all packages, creates your **IK-Agent** Desktop shortcut, and launches the Control Panel! *(After the first setup, use your Desktop shortcut or **`Launch_IK_Agent.bat`** anytime.)*
+4. **On macOS / Linux:** Run `./Install_IK_Agent.sh`.
+5. *(Developers who prefer Git)*:
    ```powershell
    git clone https://github.com/Noor-Junior45/InfinityKingdom_agents.git
    cd InfinityKingdom_agents
+   .\Install_IK_Agent.bat
    ```
-2. **On Windows**: Double-click **`Install_IK_Agent.bat`** (creates `venv`, installs dependencies, and creates a Desktop shortcut), or double-click **`Launch_IK_Agent.bat`** anytime afterward.
-3. **On macOS / Linux**: Run `./Install_IK_Agent.sh`.
 
 ---
 
