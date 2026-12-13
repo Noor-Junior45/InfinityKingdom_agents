@@ -197,10 +197,26 @@ def check_python_version(version_info: tuple[int, ...] | None = None) -> tuple[b
     )
 
 
+def _runtime_deps_available() -> bool:
+    """Returns True when core runtime packages are already available in the current interpreter."""
+    import importlib.util
+
+    return all(
+        importlib.util.find_spec(mod) is not None
+        for mod in ("cv2", "numpy", "ppadb", "rapidocr_onnxruntime", "psutil")
+    )
+
+
 def enforce_supported_python_version() -> None:
-    """Exits with a clear error message if started under an unsupported Python version."""
+    """Exits with a clear error if unsupported Python is used without pre-installed runtime deps."""
     ok, msg = check_python_version()
     if ok:
+        return
+    if _runtime_deps_available():
+        print(
+            f"[WARNING] {msg} Continuing because runtime packages are already installed.",
+            file=sys.stderr,
+        )
         return
     print(f"[ERROR] {msg}", file=sys.stderr)
     if tk is not None and messagebox is not None:

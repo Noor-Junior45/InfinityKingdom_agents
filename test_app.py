@@ -373,10 +373,15 @@ class TestPureHelpers(unittest.TestCase):
             self.assertIn("3.10 - 3.12", msg)
 
         with mock.patch.object(sys, "version_info", (3, 13, 1)), mock.patch.object(
-            app, "tk", None
-        ), self.assertRaises(SystemExit) as ctx:
+            app, "_runtime_deps_available", return_value=False
+        ), mock.patch.object(app, "tk", None), self.assertRaises(SystemExit) as ctx:
             app.enforce_supported_python_version()
         self.assertEqual(ctx.exception.code, 1)
+
+        with mock.patch.object(sys, "version_info", (3, 14, 7)), mock.patch.object(
+            app, "_runtime_deps_available", return_value=True
+        ):
+            app.enforce_supported_python_version()
 
     def test_frozen_meipass_and_appdata_resolution(self):
         import brain_lock
@@ -547,8 +552,22 @@ class TestStrictConstraints(unittest.TestCase):
 
 class TestDashboardJourneys(unittest.TestCase):
     def setUp(self):
+        self._cfg_tmpdir = tempfile.TemporaryDirectory()
+        self._tmp_cfg = os.path.join(self._cfg_tmpdir.name, "launcher_config.json")
         self.fake_tk, self.fake_ttk, self.fake_msgbox = _make_fake_tk_modules()
         self.patchers = [
+            mock.patch.object(app, "LAUNCHER_CONFIG", self._tmp_cfg),
+            mock.patch.object(
+                app,
+                "load_launcher_config",
+                return_value={
+                    "adb_port": "5555",
+                    "use_vision": True,
+                    "vision_model": "moondream",
+                    "autoscroll": True,
+                },
+            ),
+            mock.patch.object(app, "save_launcher_config", return_value=True),
             mock.patch.object(app, "tk", self.fake_tk),
             mock.patch.object(app, "ttk", self.fake_ttk),
             mock.patch.object(app, "messagebox", self.fake_msgbox),
@@ -562,6 +581,7 @@ class TestDashboardJourneys(unittest.TestCase):
     def tearDown(self):
         for p in reversed(self.patchers):
             p.stop()
+        self._cfg_tmpdir.cleanup()
 
     def _sample_brain(self):
         with open(os.path.join(app.BASE_DIR, "agent_brain.default.json"), "r", encoding="utf-8") as f:
