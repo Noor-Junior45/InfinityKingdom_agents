@@ -1,10 +1,13 @@
 import argparse
+import base64
+import json
 import logging
 import os
 import random
 import re
 import sys
 import time
+import urllib.request
 import cv2
 import numpy as np
 from ppadb.client import Client as AdbClient
@@ -18,12 +21,14 @@ from brain_lock import (
     save_brain,
 )
 
+# --- Configuration & Base Resolution Constants (1920x1080) ---
 GAME_PACKAGE = "com.gtarcade.ioe.global"
 BASE_WIDTH = 1920
 BASE_HEIGHT = 1080
 LOG_FILE = "ik_agent.log"
 BOT_PID_FILE = "bot.pid"
 BLOCKED_COOLDOWN_SECONDS = 30 * 60
+OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 
 REGIONS = {
     "building_name_col": (0.0, 0.47, 0.0, 1.0),
@@ -56,7 +61,13 @@ logger = setup_logging()
 
 
 class IKAutomationAgent:
-    def __init__(self, host: str = "127.0.0.1", port: int = 5037):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 5037,
+        vision_model: str = "moondream",
+        use_vision: bool = True,
+    ):
         self.ocr = RapidOCR()
         self.brain = load_brain()
         self.template_cache: dict[str, np.ndarray] = {}
@@ -64,6 +75,8 @@ class IKAutomationAgent:
         self.screen_h = BASE_HEIGHT
         self.consecutive_idle_cycles = 0
         self.any_template_matched_this_cycle = False
+        self.vision_model = vision_model
+        self.use_vision = use_vision
 
         client = AdbClient(host=host, port=port)
         devices = client.devices()
@@ -73,7 +86,10 @@ class IKAutomationAgent:
 
         self.device = devices[0]
         self._verify_resolution()
-        logger.info(f"Connected to {self.device.serial} ({self.screen_w}x{self.screen_h}) - Agent Ready.")
+        logger.info(
+            f"Connected to {self.device.serial} ({self.screen_w}x{self.screen_h}) - "
+            f"Agent Ready (Ollama Vision: {'ON [' + self.vision_model + ']' if self.use_vision else 'OFF'})."
+        )
 
     def _verify_resolution(self) -> None:
         wm_out = self.device.shell("wm size")
@@ -236,6 +252,52 @@ class IKAutomationAgent:
                 return True
         return False
 
+    def ask_ollama_vision(self, screen: np.ndarray, instruction: str) -> dict | None:
+        """Queries local Ollama VLM on a 960x540 resized frame and scales coordinates back to 1920x1080."""
+        if not self.use_vision or screen is None:
+            return None
+
+        small = cv2.resize(screen, (960, 540))
+        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if not ok:
+            return None
+
+        img_b64 = base64.b64encode(buf).decode("utf-8")
+        prompt = (
+            "You are inspecting a 960x540 screenshot of the mobile game Infinity Kingdom. "
+            f"{instruction} "
+            'Respond ONLY with raw JSON: {"screen_state": "<short description>", '
+            '"action": "<tap|none>", "x": <0-960 or null>, "y": <0-540 or null>, "button_text": "<text or null>"}'
+        )
+
+        payload = json.dumps({
+            "model": self.vision_model,
+            "prompt": prompt,
+            "images": [img_b64],
+            "stream": False,
+            "format": "json",
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            OLLAMA_URL, data=payload, headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                raw_reply = body.get("response", "{}")
+                match = re.search(r"\{.*\}", raw_reply, re.DOTALL)
+                if not match:
+                    return None
+                parsed = json.loads(match.group(0))
+                # Scale coordinates from 960x540 back to native screen resolution
+                if isinstance(parsed.get("x"), (int, float)) and isinstance(parsed.get("y"), (int, float)):
+                    parsed["scaled_x"] = int((parsed["x"] / 960.0) * self.screen_w)
+                    parsed["scaled_y"] = int((parsed["y"] / 540.0) * self.screen_h)
+                return parsed
+        except Exception as e:
+            logger.warning(f"[VISION] Ollama request skipped/unavailable: {e}")
+            return None
+
     @staticmethod
     def extract_timers_seconds(ocr_items: list[tuple[str, str, int, int]]) -> list[int]:
         timers = []
@@ -297,13 +359,6 @@ class IKAutomationAgent:
         before_btn_count: int,
         target_y: int,
     ) -> tuple[str, np.ndarray, list[tuple[str, str, int, int]]]:
-        """
-        Distinguishes:
-        - 'verified': new timer appeared or target Upgrade button disappeared
-        - 'blocked_popup': genuine Upgrade Condition / Prerequisite dialog
-        - 'busy_or_resources': Speed Up / Builder Busy / Insufficient Resources modal
-        - 'no_effect': tap did nothing
-        """
         after_screen, after_ocr = self.capture_state()
         after_btns = self.find_all_matches(after_screen, "templates/upgrade_btn.png")
 
@@ -337,8 +392,8 @@ class IKAutomationAgent:
         return "no_effect", after_screen, after_ocr
 
     def recover_to_city(self) -> None:
-        logger.warning("No known templates detected for 3 cycles. Running 'return to city' recovery...")
-        for _ in range(4):
+        logger.warning("Running 'return to city' recovery (with Ollama Vision fallback)...")
+        for attempt in range(4):
             screen, ocr_items = self.capture_state()
             if self.find_and_tap(screen, "templates/close_btn.png"):
                 time.sleep(0.8)
@@ -351,7 +406,33 @@ class IKAutomationAgent:
             ):
                 time.sleep(2.0)
                 break
-            self.tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog")
+            if self.tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog"):
+                time.sleep(1.0)
+                continue
+
+            # Ask Ollama Vision what is blocking the screen and where to tap to close/return
+            vision = self.ask_ollama_vision(
+                screen,
+                "We are stuck on an unknown popup, event banner, or sub-menu and want to close it "
+                "or return to the main City view. Locate the X close button, back arrow, Confirm button, "
+                "or City icon if visible.",
+            )
+            if vision:
+                logger.info(
+                    f"[VISION RECOVERY] Screen: '{vision.get('screen_state')}' | "
+                    f"Action: {vision.get('action')} | Text: '{vision.get('button_text')}'"
+                )
+                btn_txt = vision.get("button_text")
+                if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
+                    time.sleep(1.2)
+                    continue
+                if vision.get("action") == "tap" and "scaled_x" in vision and "scaled_y" in vision:
+                    sx, sy = vision["scaled_x"], vision["scaled_y"]
+                    if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
+                        self.tap_point(sx, sy)
+                        logger.info(f"[VISION TAP] Tapped ({sx}, {sy}) suggested by {self.vision_model}.")
+                        time.sleep(1.2)
+                        continue
             time.sleep(0.8)
 
     def clear_popups(self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]) -> None:
@@ -475,7 +556,6 @@ class IKAutomationAgent:
                     )
                     self.find_and_tap(after_screen, "templates/close_btn.png")
                     time.sleep(1.0)
-                    # If builders are busy, stop scanning remaining pages this cycle
                     if any(re.search(r"\b(speed\s*up|builder)\b", c, re.IGNORECASE) for c, _, _, _ in after_ocr):
                         queues_full = True
                         break
@@ -717,11 +797,21 @@ class IKAutomationAgent:
 if __name__ == "__main__":
     enforce_single_instance(BOT_PID_FILE)
 
-    parser = argparse.ArgumentParser(description="Infinity Kingdom Autonomous RL/OCR Bot")
+    parser = argparse.ArgumentParser(description="Infinity Kingdom Autonomous RL/OCR/Vision Bot")
     parser.add_argument(
         "--reset-brain",
         action="store_true",
         help="Reset agent_brain.json from agent_brain.default.json before starting.",
+    )
+    parser.add_argument(
+        "--vision-model",
+        default="moondream",
+        help="Local Ollama vision model name for recovery/eyes (default: moondream).",
+    )
+    parser.add_argument(
+        "--no-vision",
+        action="store_true",
+        help="Disable Ollama Vision fallback.",
     )
     args = parser.parse_args()
 
@@ -729,5 +819,8 @@ if __name__ == "__main__":
         reset_brain()
         logger.info("Reset agent_brain.json to default priorities.")
 
-    agent = IKAutomationAgent()
+    agent = IKAutomationAgent(
+        vision_model=args.vision_model,
+        use_vision=not args.no_vision,
+    )
     agent.run()
