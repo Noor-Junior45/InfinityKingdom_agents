@@ -1,45 +1,120 @@
-# Infinity Kingdom Agent (IK-Agent): Autonomous Self-Learning Bot
+<div align="center">
+  <img src="assets/ik_agent.png" alt="Infinity Kingdom Agent Logo" width="88" />
+  <h1>Infinity Kingdom Agent (IK-Agent)</h1>
+  <p><strong>1-Click Autonomous Farming, Live Progress Tracker &amp; Self-Learning AI Bot for Infinity Kingdom on BlueStacks</strong></p>
 
-**Infinity Kingdom Agent** is a 1-click autonomous farming and self-learning automation agent for **Infinity Kingdom** (`com.gtarcade.ioe.global`) running on **BlueStacks**. Designed so anyone can download the desktop app directly from **GitHub Releases** and start farming immediately, it combines a **Desktop Control Panel (`IK-Agent.exe` / `app.py`)**, **OpenCV template matching**, **RapidOCR (ONNX)**, **clamped Q-score priority learning (`agent_brain.json`)**, **background Imitation Learning (`teach_agent.py`)**, and **local Ollama Vision ("Eyes")** for intelligent recovery.
+  <p>
+    <a href="https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup.exe">
+      <img src="https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Setup%20(.exe)-Windows%2010%20%2F%2011%20(64--bit)-16A34A?style=for-the-badge&logo=windows" alt="Download IK-Agent for Windows" />
+    </a>
+  </p>
+</div>
 
----
-
-## Download for Windows (1-Click Direct Download — No Python Needed)
-
-[![Download IK-Agent for Windows](https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Setup%20(.exe)-Windows%2010%20%2F%2011%20(64--bit)-16A34A?style=for-the-badge&logo=windows)](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup.exe)
-
-> Click the green button above to **start downloading `IK-Agent-Setup.exe` immediately** (no need to open Tags or Releases). Everything is bundled inside one installer — no Python, no coding, and no admin password required.
-
-### 3-Step Gamer Setup
-1. **Install**: Double-click the downloaded **`IK-Agent-Setup.exe`** and click **Next → Install → Finish**. *(If Windows shows "Windows protected your PC" because the app is open-source/unsigned, click **More info → Run anyway**.)*
-2. **Turn on ADB in BlueStacks**: Follow the two screenshot steps in [BlueStacks Setup](#bluestacks-setup-required-before-running) below.
-3. **Start Farming**: Open **Infinity Kingdom Agent** from your Desktop shortcut, open **Infinity Kingdom** in BlueStacks on your main City screen, and click **▶ Start Bot**.
-
-*(Looking for older versions or SHA-256 verification hashes? See [All Releases](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases).)*
+**Infinity Kingdom Agent (`IK-Agent`)** is a dark-mode desktop control panel and autonomous bot for **Infinity Kingdom** (`com.gtarcade.ioe.global`) running on **BlueStacks**. It combines **OpenCV template matching**, **RapidOCR (ONNX)**, **reinforcement-learning priority scoring (`agent_brain.json`)**, **background imitation learning (`teach_agent.py`)**, and **optional local Ollama Vision ("Eyes")** so your city upgrades, trains troops, heals, researches, and farms automatically—while letting you check every live countdown timer without even opening BlueStacks.
 
 ---
 
-## Key Features
+## Table of Contents
 
-* **1-Click Desktop Dashboard (`app.py`, `Install_IK_Agent.bat`, & `Launch_IK_Agent.bat`)**:
-  * Automatically creates a virtual environment, installs dependencies on first run, locates BlueStacks `HD-Adb.exe`, connects ADB, and displays live stats, unified logs, and a sliding **Live Logs ⟷ Progress Log** panel.
-* **Live Progress Log & Self-Learning Brain (`agent_brain.json`, see [`docs/PROGRESS_LOG_SPEC.md`](docs/PROGRESS_LOG_SPEC.md))**:
-  * Displays all 15 buildings (`#1`–`#15`) and 7 tasks (`#16`–`#22`) in fixed numbered order with live OCR-captured **Timers**, **Progress** bars (`%`), finish ETAs, and cooldowns so you can check game status without opening BlueStacks.
-  * Appends newly learned buildings and patterns (`#23+`) with a `NEW` badge and guaranteed unique names (keeping distinct names like `Gate Wall` or auto-marking `Wall-2`, `Wall-3` so no building is ever duplicated).
-  * Ranks priorities internally with scores clamped to `[-5.0, 10.0]`, detects **Upgrade Condition** pop-ups to boost missing prerequisites (`+2.5`) with a 30-minute cooldown, and verifies every upgrade before awarding `+1.5`.
-* **Silent Background Gameplay Learner (`teach_agent.py`)**:
-  * Watches your manual taps over ADB (`getevent -l`) while you play and boosts priorities for buildings and tasks you choose, synced safely via cross-process file locking (`brain_lock.py`).
-* **Local Ollama Vision Eyes (On-Demand Model Dropdown)**:
-  * Uses a local Vision-Language Model as an intelligent fallback whenever the bot encounters unfamiliar pop-ups, event banners, or sub-menus—and includes `learn_from_video.py` to learn directly from gameplay recordings.
-  * No models come pre-downloaded; pick a vision agent matching your PC's RAM right from the **Ollama Vision Eyes** dropdown (`Moondream - 4GB RAM`, `Qwen2.5-VL 7B - 16GB RAM`, `Llama 3.2 Vision - 16GB RAM`, `LLaVA 13B - 16GB RAM`, etc.) and click the download icon to pull it via `ollama pull`.
-* **Full City & World Map Automation (`bot.py`)**:
-  * Collects Alliance Help & free chests, manages up to 2 builder queues, trains and collects troops, heals wounded troops in the Hospital, starts Academy research, and gathers Wood, Stone, Iron, Food, or hunts Gnomes on the World Map.
+1. [App UI Screenshots](#1-app-ui-screenshots)
+2. [Every Button & Control Explained (With Photos)](#2-every-button--control-explained-with-photos)
+3. [Easy Step-by-Step Setup Guide (Beginner Friendly)](#3-easy-step-by-step-setup-guide-beginner-friendly)
+4. [How IK-Agent Works (Step-by-Step)](#4-how-ik-agent-works-step-by-step)
+5. [Teaching the Bot Your Own Playstyle](#5-teaching-the-bot-your-own-playstyle)
+6. [Ollama Vision Models Guide (RAM & Size)](#6-ollama-vision-models-guide-ram--size)
+7. [Keyboard Shortcuts & Swipe Gestures](#7-keyboard-shortcuts--swipe-gestures)
+8. [Manual Terminal Commands (Power Users & Developers)](#8-manual-terminal-commands-power-users--developers)
+9. [Troubleshooting Common Issues](#9-troubleshooting-common-issues)
+10. [Project Structure](#10-project-structure)
+11. [Disclaimer](#11-disclaimer)
 
 ---
 
-## BlueStacks Setup (Required Before Running)
+## 1. App UI Screenshots
 
-1. **Set Display Resolution & DPI**:
+### Main Control Panel — Live Logs View
+See real-time color-coded actions from the bot, ADB connection status, and background learner—all inside one compact dark-mode window.
+
+![IK-Agent Control Panel — Live Logs View](docs/ui/dashboard_live_logs.png)
+
+### Progress Log View — Live Timers, Progress Bars & Cooldowns
+Swipe left or click **Progress Log** to see every active building upgrade, troop training queue, and Academy research timer floating right to the top (`#1`, `#2`, `#3`…) with live ticking countdowns, completion percentages, and finish clock times (`Done HH:MM`).
+
+![IK-Agent Control Panel — Progress Log View](docs/ui/dashboard_progress_log.png)
+
+### Progress Log — Newly Learned Items (`#23+`)
+Scroll down past `#22` to see new buildings and patterns learned automatically by the bot or from your own taps—tagged with a green **`NEW`** badge and guaranteed unique names (such as `Gate Wall`, `Wall-2`, `Wall-3`) so nothing is ever duplicated.
+
+![IK-Agent Control Panel — Learned Items in Progress Log](docs/ui/dashboard_progress_learned.png)
+
+### On-Demand Ollama Vision Eyes Dropdown
+Choose a local Vision-Language Model that fits your PC's RAM and pull it with a single click—no huge models are forced or pre-downloaded on install.
+
+![IK-Agent Control Panel — Ollama Vision Eyes Dropdown](docs/ui/dashboard_vision_dropdown.png)
+
+---
+
+## 2. Every Button & Control Explained (With Photos)
+
+### Top Header — Live Status Badges
+
+The badge in the top-right corner always tells you what IK-Agent is doing right now:
+
+| Badge Photo | Status | What It Means |
+| :---: | :--- | :--- |
+| ![READY status badge](docs/ui/badge_ready.png) | **READY** | Environment & dependencies are ready. You can click **Start Bot** or **Start Learner**. |
+| ![FARMING ACTIVE status badge](docs/ui/badge_farming_active.png) | **FARMING ACTIVE** | The autonomous farming bot (`bot.py`) is actively running cycles on BlueStacks. |
+| ![OFFLINE status badge](docs/ui/badge_offline.png) | **OFFLINE** | The farming bot has been stopped and is currently idle. |
+
+---
+
+### Settings Row — Vision AI & BlueStacks ADB
+
+| Control Photo | Control Name | What It Does & When to Use It |
+| :---: | :--- | :--- |
+| ![Ollama Vision Eyes selector and download button](docs/ui/ctrl_vision_picker.png) | **Ollama Vision Eyes Picker & Download (`⬇`)** | Click the dropdown box to pick a local Vision AI model matching your PC's RAM (4GB to 32GB). Click the blue **Download (`⬇`)** icon on the right to pull that model via `ollama pull`. Once downloaded, the icon turns into a green checkmark (`✓`). Used only as an intelligent fallback if the bot gets stuck on an unfamiliar pop-up or event banner. |
+| ![ADB Port input and Connect BlueStacks ADB button](docs/ui/ctrl_adb_connect.png) | **ADB Port & `Connect BlueStacks ADB`** | Enter the port shown in your BlueStacks **Settings → Advanced → Android Debug Bridge** (default is `5555`), then click **Connect BlueStacks ADB**. The app automatically locates `HD-Adb.exe` on Windows and connects to `127.0.0.1:<port>`. |
+
+---
+
+### Primary Action Row — Bot, Learner & Brain Controls
+
+| Button Photo | Button Name | What It Does & When to Use It |
+| :---: | :--- | :--- |
+| ![Start Bot button](docs/ui/btn_start_bot.png) | **`▶ Start Bot`** | Starts the autonomous farming bot (`bot.py`). It checks claims & Alliance Help, upgrades buildings using RL priorities, collects/trains troops, heals wounded troops, starts Academy research, gathers resources, and hunts Gnomes on a smart-sleep schedule. |
+| ![Stop Bot button](docs/ui/btn_stop_bot.png) | **`■ Stop Bot`** | Safely stops the running farming bot immediately and switches the status badge to **`OFFLINE`**. Enabled whenever the bot is active. |
+| ![Start Learner button](docs/ui/btn_start_learner.png) | **`👁 Start Learner`** | Starts the silent Background Gameplay Learner (`teach_agent.py`). While active, it listens to your manual taps in BlueStacks (`getevent -l`) and boosts the priority of whatever buildings (`+2.5`) and tasks (`+1.0`) you click—teaching the bot your strategy without interrupting gameplay. |
+| ![Stop Learner button](docs/ui/btn_stop_learner.png) | **`■ Stop Learner`** | Shown in red while the Background Gameplay Learner is running. Click it anytime to stop watching manual taps. |
+| ![Reset Brain button](docs/ui/btn_reset_brain.png) | **`↺ Reset Brain`** | Opens a safety confirmation popup before resetting `agent_brain.json` back to factory defaults (`agent_brain.default.json`) and zeroing all lifetime counters. Use this if you want a clean slate. |
+
+#### Reset Brain Confirmation Dialog
+Clicking **`↺ Reset Brain`** always asks for confirmation first so you never lose learned priorities by accident:
+
+![Reset Brain Confirmation Modal](docs/ui/modal_reset_brain.png)
+
+---
+
+### Live Stats Bar & Workspace Navigation Controls
+
+| Control Photo | Control Name | What It Does & When to Use It |
+| :---: | :--- | :--- |
+| ![Live Stats Bar](docs/ui/ctrl_stats_refresh.png) | **Live Stats Strip** | Displays your lifetime counters (`Cycles`, `Upgrades`, `Troops`, `Research`, `Heals`, `Farmed`, `Gnomes`) alongside the last brain sync timestamp (`Synced HH:MM:SS`). |
+| ![Refresh button](docs/ui/btn_refresh.png) | **`Refresh`** | Manually reloads the latest snapshot from `agent_brain.json` through the safe cross-process lock (`brain_lock.load_brain()`). Also triggered by **`Ctrl+R`** or **`F5`**. |
+| ![Live Logs and Progress Log sliding toggle](docs/ui/ctrl_view_switcher.png) | **`Live Logs` ⟷ `Progress Log` Switcher** | Smoothly slides the main workspace between **Live Logs** (console output) and **Progress Log** (live timers, progress bars, cooldowns & learned rows). You can click either side, swipe horizontally across the panel, or press **`Alt+←`** / **`Alt+→`**. |
+| ![Log level filter buttons and Auto-scroll checkbox](docs/ui/ctrl_log_filters.png) | **Log Filters (`All` / `Info` / `Warn` / `Err`) & `Auto-scroll`** | Visible on the **Live Logs** tab. Filter the console to show all lines, informational updates, warnings only, or errors only. Uncheck **Auto-scroll** whenever you want to scroll up and read older logs without jumping back to the bottom. |
+| ![Clear Logs button](docs/ui/btn_clear_logs.png) | **`Clear Logs`** | Compact crimson button in the bottom-left footer of **Live Logs**. Clears the visible log console instantly without affecting saved brain data or stopping the bot. Also triggered by **`Ctrl+L`**. |
+
+---
+
+## 3. Easy Step-by-Step Setup Guide (Beginner Friendly)
+
+Follow these 5 simple steps in order and you will be farming in under 3 minutes.
+
+### Step 1: Configure BlueStacks (Required Once)
+
+IK-Agent reads Infinity Kingdom at a fixed `1920 × 1080` layout so template matching and OCR stay fast and accurate.
+
+1. **Set Resolution & DPI**:
    * Open BlueStacks **Settings → Display**.
    * Set Orientation to **Landscape** and Resolution to **1920 × 1080**.
    * Keep Pixel Density at a fixed DPI (**240 DPI** or **320 DPI**).
@@ -48,159 +123,285 @@
 
    ![Open BlueStacks Settings](docs/Setting_menu.png)
 
-3. **Enable Android Debug Bridge (ADB)**:
-   * Go to the **Advanced** tab on the left menu.
-   * Toggle **Android Debug Bridge (ADB)** **ON** (note the port shown, usually `127.0.0.1:5555`) and click **Save changes**:
+3. **Turn ON Android Debug Bridge (ADB)**:
+   * Click the **Advanced** tab on the left menu.
+   * Switch **Android Debug Bridge (ADB)** to **ON**.
+   * Note the port number displayed underneath (usually `127.0.0.1:5555`) and click **Save changes**:
 
    ![Enable ADB in BlueStacks Advanced Settings](docs/Adb_on.png)
 
 ---
 
-## Quick Start (1-Click Launch)
+### Step 2: Install & Launch IK-Agent
 
-### Prerequisites
-* **Windows 10 / 11** with **Python 3.10 – 3.12** installed.
-* *(Optional)* **[Ollama](https://ollama.com/)** installed locally for AI visual recovery (models can be downloaded directly inside the app's **Ollama Vision Eyes** dropdown).
+Choose **Option A** (easiest — zero coding, no Python required) or **Option B** (running directly from source code).
 
-### Option A: Zero-Terminal Launch (Recommended)
-1. Download or clone this repository:
+#### Option A: 1-Click Windows Installer (Recommended for Everyone)
+1. Click the green download button below to download **`IK-Agent-Setup.exe`** directly:
+
+   [![Download IK-Agent for Windows](https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Setup%20(.exe)-Windows%2010%20%2F%2011%20(64--bit)-16A34A?style=for-the-badge&logo=windows)](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup.exe)
+
+2. Double-click **`IK-Agent-Setup.exe`** and click **Next → Install → Finish**.
+   > **Note:** Because IK-Agent is open-source and unsigned, Windows SmartScreen may say *"Windows protected your PC"*. Click **More info → Run anyway** to proceed.
+3. Open **Infinity Kingdom Agent** from your new Desktop shortcut.
+   *(Need older versions or SHA-256 hashes? Visit [All Releases](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases).)*
+
+#### Option B: Run From Source Code (Developers / macOS / Linux)
+> **Requirement:** Python **3.10 – 3.12** (Python 3.13+ is rejected by pinned `numpy` / `onnxruntime` dependencies).
+
+1. Clone or download this repository:
    ```powershell
    git clone https://github.com/Noor-Junior45/InfinityKingdom_agents.git
    cd InfinityKingdom_agents
    ```
-2. Double-click **`Install_IK_Agent.bat`** (first-time setup + Desktop shortcut) or **`Launch_IK_Agent.bat`** (or open **`app.py`** in VS Code / IDE and click **Run ▶**).
-3. On first launch, the dashboard will automatically create `venv`, install all required packages, and connect to BlueStacks ADB.
-4. Open **Infinity Kingdom** in BlueStacks on your main City screen and click **▶ Start Bot**.
+2. **On Windows**: Double-click **`Install_IK_Agent.bat`** (creates `venv`, installs dependencies, and creates a Desktop shortcut), or double-click **`Launch_IK_Agent.bat`** anytime afterward.
+3. **On macOS / Linux**: Run `./Install_IK_Agent.sh`.
 
 ---
 
-## Manual Terminal Commands (All Actions)
+### Step 3: Connect BlueStacks ADB
 
-If you prefer running scripts directly from PowerShell inside the project folder:
+1. Launch **BlueStacks** and open **Infinity Kingdom** to your main **City** screen.
+2. Open **Infinity Kingdom Agent** and check the **ADB Port** field (default `5555`). If BlueStacks showed a different port in Step 1 (like `5565`), type that port number here.
+3. Click **`Connect BlueStacks ADB`**.
+4. Look at **Live Logs** — you should see a green `[ADB] Connected to 127.0.0.1:5555...` confirmation line.
 
-### 1. First-Time Manual Setup
+---
 
+### Step 4: (Optional) Enable Local Ollama Vision "Eyes"
+
+IK-Agent works out of the box using OpenCV + RapidOCR even **without** Ollama. Adding Ollama gives the bot AI "eyes" to escape unknown event banners, pop-ups, or menus automatically:
+
+1. Install **[Ollama](https://ollama.com/)** and make sure Ollama is running in the background.
+2. In IK-Agent, open the **Ollama Vision Eyes** dropdown and pick a model that matches your PC's RAM (for most PCs, **`Moondream - 4GB RAM`** is fast and lightweight).
+3. Click the **Download (`⬇`)** button right next to the dropdown. Watch progress in **Live Logs** until the icon turns into a green **`✓`**.
+
+---
+
+### Step 5: Start Farming & Track Live Progress
+
+1. Make sure Infinity Kingdom is on the main City screen inside BlueStacks.
+2. Click **`▶ Start Bot`** — the top-right status badge changes to **`FARMING ACTIVE`**.
+3. Switch to the **`Progress Log`** tab (click the toggle, swipe left, or press **`Alt+→`**) to monitor all active upgrade, training, and research countdowns in real time.
+4. Click any row in **Progress Log** to inspect its full priority score, finish ETA, cooldown, and prerequisites in the bottom status strip.
+
+---
+
+## 4. How IK-Agent Works (Step-by-Step)
+
+### The 5-Stage Autonomous Farming Cycle (`bot.py`)
+
+Every cycle, the bot runs these five stages cleanly in sequence:
+
+| Stage | What the Bot Does |
+| :---: | :--- |
+| **1. City Claims & Pop-ups** | Dismisses stray pop-ups (`close_btn`, `Confirm`, `Reconnect`), taps **Alliance Help**, and claims free chests. |
+| **2. Building Management (RL Agent)** | Opens the Builder menu, scans up to 4 scrolled pages, picks the highest-priority unlocked building, verifies the upgrade actually started (up to 2 builder queues), and captures live countdowns **only from Infinity Kingdom's green progress bar**. |
+| **3. Troop Training & Hospital** | Opens the Military menu, collects finished troops, starts new troop training queues, switches to the **Heal** tab to heal/collect wounded troops, and asks for Alliance Help. |
+| **4. Academy Research** | Opens the Research menu, claims completed tech, starts the next available technology, asks for Alliance Help, and captures the active research timer. |
+| **5. World Map Farming & Gnomes** | Switches to the World Map, weights **Gnome Hunting** vs. **Resource Gathering** (`Wood`, `Stone`, `Iron`, `Food`) using learned `task_scores`, and dispatches a march before returning to your City. |
+| **Smart Sleep & Vision Recovery** | Calculates the shortest active builder timer and sleeps smartly (`120s`–`480s`) so it wakes up right after a builder finishes. If a cycle matches zero templates, the bot first recalls learned popup fixes from `vision_memory` in `agent_brain.json` and falls back to **Ollama Vision Recovery**, saving any new fix back into the brain. |
+
+> **Brain-Driven Stage Ordering:** Before each cycle, `bot.py` ranks all five stages dynamically using your learned `task_scores` and `building_scores`, and automatically skips heavily penalized tasks (`<= -3.0`, with 15% exploration).
+
+---
+
+### How the Self-Learning Brain Works (`agent_brain.json` + `brain_lock.py`)
+
+All priorities, timers, cooldowns, prerequisites, Vision recovery shortcuts, and learned events are stored in `agent_brain.json` using cross-process atomic file locking (`agent_brain.json.lock`) so the GUI, Bot, Video Learner, and Background Learner never overwrite each other.
+
+| Event Observed | Brain Update | Why |
+| :--- | :--- | :--- |
+| **Verified Building Upgrade** | `+1.5` to building score + recorded in `learned_events` | Rewards buildings that actually started upgrading (confirmed via green timer or disappeared Upgrade button). |
+| **Completed Autonomous Task** | `+0.5` to task score (`Alliance Help`, `Collect Troops`, `Train Troops`, `Heal Wounded`, `Academy Research`, `Resource Gathering`, `Gnome Hunting`) | Reinforces productive tasks so the bot dynamically orders stages and balances World Map Gnome vs. Resource marches. |
+| **`Upgrade Condition` Pop-up (Blocked)** | **No penalty (`0`)** · Sets **30-min cooldown** · Boosts missing prerequisite building by **`+2.5`** | Blocked ≠ bad! Instead of punishing Castle, the bot learns *"Castle needs Wall"* and prioritizes upgrading Wall first. |
+| **Busy Builders / Low Resources Pop-up** | **No penalty (`0`)** · Closes modal gracefully | Stops checking builder queues for the current cycle without hurting priority scores. |
+| **Tap Had No Effect** | `-1.5` to building score | Avoids repeatedly tapping unclickable or already-maxed entries. |
+| **Your Manual Tap (Learner ON)** | `+2.5` for buildings · `+1.0` for tasks + `learned_events` | Rapidly adapts the bot's priorities to match what you upgrade and play manually. |
+| **Gameplay Video (`learn_from_video.py`)** | `+1.5` for buildings · `+1.0` for tasks + `learned_events` | Teaches the brain from recorded gameplay and logs new entries into Progress Log (`#23+ NEW`). |
+| **Ollama Vision Recovery** | Saved to `vision_memory` (button text / tap coordinates + hit count) | Remembers how to dismiss recurring event pop-ups instantly on future runs without calling Ollama again. |
+| **Strict Safety Guardrails** | Scores clamped to **`[-5.0, 10.0]`** · Strict **15-building** & **7-task** whitelists | OCR noise or random screen text can never corrupt your brain weights. |
+
+---
+
+### Understanding the Progress Log (`#1`–`#22` + `#23+ NEW`)
+
+See [`docs/PROGRESS_LOG_SPEC.md`](docs/PROGRESS_LOG_SPEC.md) for the full technical specification. Key highlights:
+
+* **Active Items Float to the Top (`#1`, `#2`, `#3`…):** Any building currently upgrading or task currently running automatically moves to the top of the table (soonest finishing first), followed by all remaining idle, prerequisite-blocked (`Needs Wall, Academy`), or cooldown (`Cooldown 24m 41s`) buildings and tasks up to `#22`.
+* **Green Progress Line Rule (Zero Fake Timers):** The bot checks pixel colors behind every OCR countdown and **only** records active countdowns sitting on Infinity Kingdom's vivid **green progress bar** (or active `Speed Up` / `Free` / `Help` rows)—never static cost durations next to blue `Upgrade` buttons. When you use a Speed Up or receive Alliance Help, the original start time and max duration are preserved so the progress `%` jumps forward smoothly instead of resetting.
+* **Zero-Duplicate Learned Rows (`#23+`):** Distinct secondary buildings (such as `Gate Wall`, `Tower of Knowledge`, `Hall of Immortals`, `Alchemy Lab`, `Wishing Fountain`) keep their real names, while repeated core items automatically disambiguate (`Wall-2`, `Wall-3`, `Academy-2`) and identical events refresh their timestamp in place.
+
+---
+
+## 5. Teaching the Bot Your Own Playstyle
+
+You have **two ways** to train `IK-Agent` to play the way you like:
+
+### Method 1: Live Background Gameplay Learner (1 Click Inside the App)
+1. Make sure **Stop Bot** is clicked so you are in control of BlueStacks.
+2. Click **`👁 Start Learner`** in the IK-Agent Control Panel (it turns red as **`■ Stop Learner`**).
+3. Play Infinity Kingdom normally in BlueStacks—upgrade the buildings you care about and run the tasks you prefer.
+4. `teach_agent.py` silently monitors your ADB touch stream (`getevent -l`), reads what you tapped with RapidOCR, and boosts those priorities (`+2.5` buildings / `+1.0` tasks) in real time. You'll see new green **`NEW`** entries appear at the bottom of **Progress Log**.
+5. Click **`■ Stop Learner`** when done, then click **`▶ Start Bot`**.
+
+### Method 2: Teach From a Gameplay Video Recording (`learn_from_video.py`)
+Record a short `.mp4` or `.mkv` video of yourself playing Infinity Kingdom and let local Ollama Vision analyze it offline:
+
+```powershell
+.\venv\Scripts\python.exe learn_from_video.py gameplay.mp4 --model moondream --interval 3.0
+```
+
+It automatically skips unchanged frames to save CPU/GPU time and writes valid learned priorities safely into `agent_brain.json`.
+
+---
+
+## 6. Ollama Vision Models Guide (RAM & Size)
+
+All 9 vision models below are built directly into the **Ollama Vision Eyes** dropdown inside the app (none come pre-downloaded):
+
+| Model Display Name | Ollama Model ID | Recommended RAM | Download Size | Best For |
+| :--- | :--- | :---: | :---: | :--- |
+| **Moondream** | `moondream` | 4GB RAM | 1.7 GB | Fastest & lightest; works on almost any laptop/PC |
+| **Qwen2.5-VL 3B** | `qwen2.5vl:3b` | 8GB RAM | 3.2 GB | Great balance of speed and UI text reading |
+| **LLaVA 7B** | `llava:7b` | 8GB RAM | 4.7 GB | Solid general visual understanding |
+| **MiniCPM-V** | `minicpm-v` | 8GB RAM | 5.5 GB | Strong OCR & UI button detection |
+| **Qwen2.5-VL 7B** | `qwen2.5vl:7b` | 16GB RAM | 6.0 GB | High-accuracy UI navigation & recovery |
+| **Llama 3.2 Vision** | `llama3.2-vision:11b` | 16GB RAM | 7.9 GB | Rich visual reasoning on mid/high-end PCs |
+| **Gemma 3 Vision** | `gemma3:12b` | 16GB RAM | 8.1 GB | Strong multi-step popup understanding |
+| **LLaVA 13B** | `llava:13b` | 16GB RAM | 8.0 GB | High-capacity visual recognition |
+| **Qwen2.5-VL 32B** | `qwen2.5vl:32b` | 32GB RAM | 21.0 GB | Maximum accuracy for workstation / high-RAM rigs |
+
+---
+
+## 7. Keyboard Shortcuts & Swipe Gestures
+
+| Shortcut / Gesture | Action |
+| :--- | :--- |
+| **`Alt + ←`** | Slide to **Live Logs** |
+| **`Alt + →`** | Slide to **Progress Log** |
+| **Right-drag / Swipe Left** (across panel) | Slide from **Live Logs** → **Progress Log** |
+| **Right-drag / Swipe Right** (across panel) | Slide from **Progress Log** → **Live Logs** |
+| **`Ctrl + R`** or **`F5`** | Refresh stats & Progress Log from `agent_brain.json` |
+| **`Ctrl + L`** | Clear visible Live Logs console |
+| **`Esc`** | Close the Ollama Vision Eyes dropdown menu |
+
+---
+
+## 8. Manual Terminal Commands (Power Users & Developers)
+
+If you prefer running scripts directly from PowerShell or Terminal inside the project folder:
+
+### 1. First-Time Manual Python Environment Setup
 ```powershell
 python -m venv venv
 .\venv\Scripts\python.exe -m pip install -r config/requirements.txt
 ```
 
-### 2. Pull a Local Vision Model (Optional)
-
-```powershell
-# Lightweight (4GB RAM)
-ollama pull moondream
-
-# Higher accuracy (16GB RAM)
-ollama pull qwen2.5vl:7b
-```
-
-### 3. Run the Desktop Control Panel
-
+### 2. Run the Desktop Control Panel
 ```powershell
 .\venv\Scripts\python.exe app.py
 ```
 
-### 4. Run the Bot Directly in Terminal
-
+### 3. Run the Autonomous Bot Directly (CLI Flags)
 ```powershell
-# Standard run (with Ollama Vision enabled)
+# Standard run (with Ollama Vision enabled, default model: moondream)
 .\venv\Scripts\python.exe bot.py
 
 # Reset brain weights to defaults before starting
 .\venv\Scripts\python.exe bot.py --reset-brain
 
-# Run without Ollama Vision
+# Run OCR + OpenCV only (disable Ollama Vision fallback)
 .\venv\Scripts\python.exe bot.py --no-vision
 
-# Use a different Ollama vision model
+# Use a specific local Ollama vision model
 .\venv\Scripts\python.exe bot.py --vision-model qwen2.5vl:7b
 ```
 
-### 5. Run Silent Background Gameplay Learner
-
+### 4. Run the Silent Background Learner (No Console Window)
 ```powershell
 wscript.exe .\start_auto_learner.vbs
 ```
 
-### 6. Teach Agent from a Gameplay Video Recording
-
-```powershell
-.\venv\Scripts\python.exe learn_from_video.py gameplay.mp4 --model moondream
+### 5. Run the Interactive Browser Preview Server (Port `3000`)
+```bash
+npm start
+# Opens 1:1 web preview at http://localhost:3000
 ```
 
-### 7. Publish a New Downloadable App Release on GitHub (Automated)
+### 6. Run the Automated Unit Test Suite
+```bash
+python3 -m unittest test_app.py -v
+```
 
-This repository includes a **GitHub Actions** workflow (`.github/workflows/release-windows.yml`) that automatically runs tests, compiles **`IK-Agent-Setup.exe`**, and publishes it as your latest GitHub Release so the direct download button at the top of this README always delivers the newest version:
-
+### 7. Build & Publish a New Windows Desktop Installer Release
+Push a version tag and GitHub Actions (`.github/workflows/release-windows.yml`) automatically runs tests, compiles **`IK-Agent-Setup.exe`** + portable `.zip`, and updates the direct download link at the top of this README:
 ```powershell
-# Tag a version and push — GitHub builds and publishes IK-Agent-Setup.exe automatically
 git tag v1.0.1
 git push origin v1.0.1
 ```
+*(You can also build locally on Windows using `.\build_desktop_exe.bat`, or trigger manually from GitHub → **Actions → Build & Publish Windows Desktop Release → Run workflow**.)*
 
-*(You can also trigger a build manually anytime from GitHub → **Actions → Build & Publish Windows Desktop Release → Run workflow**, or build locally on Windows with `.\build_desktop_exe.bat`.)*
-
-### 8. Stop All Running Bot & Learner Processes
-
+### 8. Emergency Stop All Python Bot & Learner Processes (Windows)
 ```powershell
 taskkill /F /IM python.exe /IM pythonw.exe
 ```
 
 ---
 
-## Project Structure
+## 9. Troubleshooting Common Issues
+
+| Problem | Cause | Easy Fix |
+| :--- | :--- | :--- |
+| **`No BlueStacks ADB device found!`** | BlueStacks isn't running, ADB is turned off, or the port doesn't match. | Open BlueStacks → **Settings → Advanced**, turn **ADB ON**, check the port (e.g. `5555`), enter it in **ADB Port**, and click **`Connect BlueStacks ADB`**. |
+| **`Unsupported resolution WxH`** | BlueStacks display isn't set to `1920 × 1080` Landscape. | Open BlueStacks → **Settings → Display** → set **Landscape** and **1920 × 1080**, restart BlueStacks, and click **`▶ Start Bot`** again. |
+| **Windows SmartScreen warning on `.exe`** | The desktop installer is open-source and not commercially code-signed. | Click **More info → Run anyway** on the Windows prompt. |
+| **`Unsupported Python 3.13+`** | Pinned `numpy` / `onnxruntime` wheels require Python `3.10`–`3.12`. | Either use the standalone **`IK-Agent-Setup.exe`** (needs no Python at all) or install **Python 3.11 / 3.12** when running from source. |
+| **Ollama Vision says unavailable / not found** | Ollama isn't installed or the selected model isn't downloaded yet. | Install Ollama from [ollama.com](https://ollama.com/) and click the **`⬇`** button next to your chosen model in **Ollama Vision Eyes**—or simply run without Ollama (OpenCV + RapidOCR still work automatically). |
+| **Where are my logs and brain saved?** | Installed `.exe` stores writable files outside Program Files. | **Installed `.exe`:** `%APPDATA%\IK-Agent\` (`agent_brain.json`, `ik_agent.log`, `teach_agent.log`, `launcher_config.json`). **Source checkout:** directly in the project root folder. |
+
+---
+
+## 10. Project Structure
 
 ```text
 InfinityKingdom_agents/
 ├── .github/workflows/
-│   └── release-windows.yml       # Auto-builds Setup .exe + Portable .zip on GitHub Releases
+│   └── release-windows.yml         # Auto-builds Setup .exe + Portable .zip on GitHub Releases
 ├── assets/
-│   ├── ik_agent.ico              # Windows desktop shortcut & app icon
-│   └── ik_agent.png              # Cross-platform app icon
+│   ├── ik_agent.ico                # Windows desktop shortcut & app icon
+│   ├── ik_agent.png                # High-resolution app logo
+│   └── ik_agent_sm.png             # Header bar icon for Tkinter UI
 ├── config/
-│   └── requirements.txt          # Pinned Python dependencies
+│   └── requirements.txt            # Pinned Python dependencies
 ├── docs/
-│   ├── Adb_on.png                # BlueStacks Advanced ADB toggle guide
-│   └── Setting_menu.png          # BlueStacks Settings button guide
+│   ├── ui/                         # Control Panel UI & individual button screenshots
+│   ├── Adb_on.png                  # BlueStacks Advanced ADB toggle guide
+│   ├── Setting_menu.png            # BlueStacks Settings button guide
+│   └── PROGRESS_LOG_SPEC.md        # Progress Log architecture, green-bar timer & naming spec
 ├── installer/
-│   └── IK-Agent-Setup.iss        # Inno Setup Windows wizard installer script
-├── templates/                    # Cropped 1920x1080 UI reference icons
-│   ├── alliance_help.png
-│   ├── attack_btn.png
-│   ├── back_arrow.png
-│   ├── builder_menu.png
-│   ├── city_btn.png
-│   ├── close_btn.png
-│   ├── complete_btn.png
-│   ├── free_claim_btn.png
-│   ├── goto_arrow.png
-│   ├── heal_tab.png
-│   ├── military_menu.png
-│   ├── research_btn.png
-│   ├── research_menu.png
-│   ├── search_btn.png
-│   ├── train_btn.png
-│   ├── train_tab.png
-│   ├── upgrade_btn.png
-│   └── world_btn.png
-├── app.py                        # 1-click Tkinter desktop dashboard & frozen worker runner
-├── IK-Agent.spec                 # PyInstaller standalone Windows bundle spec
-├── Install_IK_Agent.bat          # Windows 1-click installer & Desktop shortcut creator
-├── Install_IK_Agent.sh           # macOS / Linux installer & launcher
-├── Launch_IK_Agent.bat           # Double-click console-less Windows launcher
-├── build_desktop_exe.bat         # Local standalone Windows .exe & .zip builder
-├── bot.py                        # Main autonomous RL + OCR + OpenCV + Vision loop
-├── teach_agent.py                # Silent background ADB touch-stream learner
-├── learn_from_video.py           # Offline gameplay video analyzer via Ollama Vision
-├── brain_lock.py                 # Cross-process PID lock, delta merger & whitelist normalizer
-├── agent_brain.default.json      # Default priority scores & schema
-├── start_auto_learner.vbs        # Relative-path silent background launcher
+│   └── IK-Agent-Setup.iss          # Inno Setup Windows wizard installer script
+├── templates/                      # Cropped 1920x1080 OpenCV UI reference icons (18 templates)
+├── app.py                          # 1-click Tkinter desktop Control Panel & frozen worker runner
+├── bot.py                          # Main autonomous RL + OCR + OpenCV + Ollama Vision bot loop
+├── brain_lock.py                   # Atomic PID lock, delta merger, timers & whitelist normalizer
+├── teach_agent.py                  # Silent background ADB touch-stream imitation learner
+├── learn_from_video.py             # Offline gameplay video learner via Ollama Vision
+├── preview.html                    # 1:1 interactive web preview of the Control Panel UI
+├── preview_server.mjs              # Local Node.js server serving preview.html on port 3000
+├── agent_brain.default.json        # Clean default RL priority weights & schema
+├── test_app.py                     # Automated unit & integration tests (Progress Log, green bar, lock)
+├── IK-Agent.spec                   # PyInstaller standalone Windows bundle spec
+├── Install_IK_Agent.bat            # Windows 1-click source installer & Desktop shortcut creator
+├── Install_IK_Agent.sh             # macOS / Linux source installer & launcher
+├── Launch_IK_Agent.bat             # Double-click console-less Windows launcher
+├── build_desktop_exe.bat           # Local standalone Windows .exe & .zip builder
+├── start_auto_learner.vbs          # Silent background launcher for teach_agent.py
 └── README.md
 ```
 
 ---
 
-## Disclaimer
+## 11. Disclaimer
 
 This project is created for educational purposes in computer vision, OCR, and reinforcement learning automation. Use responsibly and in accordance with the game's Terms of Service.

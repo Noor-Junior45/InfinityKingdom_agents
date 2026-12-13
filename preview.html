@@ -1781,6 +1781,9 @@
         appendLog(`${nowStamp()} [UI] Started Background Gameplay Learner (watching manual play).`, "bot");
         appendLog(`${nowStamp()} [INFO] Listening to ADB getevent touch stream on 127.0.0.1:5555...`, "learner");
         if (state.brain) {
+          state.brain.building_scores = state.brain.building_scores || {};
+          const prevScore = Number(state.brain.building_scores["Cavalry Barracks"] || 7.5);
+          state.brain.building_scores["Cavalry Barracks"] = Math.max(-5, Math.min(10, Math.round((prevScore + 2.5) * 100) / 100));
           state.brain.learned_events = state.brain.learned_events || [];
           state.brain.learned_events.push({
             name: "Cavalry Barracks",

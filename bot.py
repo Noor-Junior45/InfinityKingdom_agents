@@ -702,8 +702,72 @@ class IKAutomationAgent:
 
         return "no_effect", after_screen, after_ocr
 
+    @staticmethod
+    def _ocr_screen_signature(ocr_items: list[tuple[str, str, int, int]]) -> str:
+        """Builds a stable compact OCR fingerprint for a popup/screen so Vision memory can recall it."""
+        tokens: list[str] = []
+        for clean, _, _, _ in ocr_items:
+            word = re.sub(r"[^a-zA-Z\s]", "", clean).strip().lower()
+            if len(word) >= 3 and word not in tokens:
+                tokens.append(word)
+            if len(tokens) >= 6:
+                break
+        return " | ".join(tokens)[:80]
+
+    def _try_vision_memory(self, ocr_items: list[tuple[str, str, int, int]]) -> bool:
+        """Recalls a previously learned Ollama Vision recovery action from agent_brain.json."""
+        v_mem = (self.brain or {}).get("vision_memory", {})
+        if not isinstance(v_mem, dict) or not v_mem:
+            return False
+        sig = self._ocr_screen_signature(ocr_items)
+        entry = v_mem.get(sig) if sig else None
+        if not isinstance(entry, dict):
+            # Fallback: match any remembered screen whose button_text is visible on current OCR
+            for cand_key, candidate in v_mem.items():
+                if not isinstance(candidate, dict):
+                    continue
+                btn_txt = candidate.get("button_text")
+                if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
+                    self.brain = save_brain(vision_memory_update={cand_key: candidate})
+                    logger.info(f"[VISION BRAIN] Recalled learned button '{btn_txt}' from vision_memory.")
+                    return True
+            return False
+
+        btn_txt = entry.get("button_text")
+        if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
+            self.brain = save_brain(vision_memory_update={sig: entry})
+            logger.info(f"[VISION BRAIN] Recalled '{btn_txt}' for screen '{sig}'.")
+            return True
+        sx, sy = entry.get("x"), entry.get("y")
+        if isinstance(sx, (int, float)) and isinstance(sy, (int, float)):
+            ix, iy = int(sx), int(sy)
+            if 0 <= ix < self.screen_w and 0 <= iy < self.screen_h:
+                self.tap_point(ix, iy)
+                self.brain = save_brain(vision_memory_update={sig: entry})
+                logger.info(f"[VISION BRAIN] Recalled tap ({ix}, {iy}) for screen '{sig}'.")
+                return True
+        return False
+
+    def _remember_vision_recovery(
+        self, ocr_items: list[tuple[str, str, int, int]], vision: dict
+    ) -> None:
+        """Persists a successful Ollama Vision recovery into agent_brain.json['vision_memory']."""
+        sig = self._ocr_screen_signature(ocr_items) or str(vision.get("screen_state") or "").strip().lower()
+        if not sig:
+            return
+        entry = {
+            "screen_state": str(vision.get("screen_state") or sig)[:80],
+            "button_text": str(vision.get("button_text")).strip()[:48] if vision.get("button_text") else None,
+            "x": vision.get("scaled_x"),
+            "y": vision.get("scaled_y"),
+        }
+        if entry["button_text"] or (entry["x"] is not None and entry["y"] is not None):
+            self.brain = save_brain(vision_memory_update={sig: entry})
+            logger.info(f"[VISION LEARNED] Stored recovery for '{sig}' in agent_brain.json.")
+
     def recover_to_city(self) -> None:
-        logger.warning("Running 'return to city' recovery (with Ollama Vision fallback)...")
+        logger.warning("Running 'return to city' recovery (with Brain Memory + Ollama Vision fallback)...")
+        self.brain = load_brain()
         for attempt in range(4):
             screen, ocr_items = self.capture_state()
             if self.find_and_tap(screen, "templates/close_btn.png"):
@@ -721,6 +785,11 @@ class IKAutomationAgent:
                 time.sleep(1.0)
                 continue
 
+            # Recall previously learned Vision recovery from agent_brain.json before calling Ollama
+            if self._try_vision_memory(ocr_items):
+                time.sleep(1.2)
+                continue
+
             # Ask Ollama Vision what is blocking the screen and where to tap to close/return
             vision = self.ask_ollama_vision(
                 screen,
@@ -735,12 +804,14 @@ class IKAutomationAgent:
                 )
                 btn_txt = vision.get("button_text")
                 if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
+                    self._remember_vision_recovery(ocr_items, vision)
                     time.sleep(1.2)
                     continue
                 if vision.get("action") == "tap" and "scaled_x" in vision and "scaled_y" in vision:
                     sx, sy = vision["scaled_x"], vision["scaled_y"]
                     if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
                         self.tap_point(sx, sy)
+                        self._remember_vision_recovery(ocr_items, vision)
                         logger.info(f"[VISION TAP] Tapped ({sx}, {sy}) suggested by {self.vision_model}.")
                         time.sleep(1.2)
                         continue
@@ -752,13 +823,18 @@ class IKAutomationAgent:
 
     def check_city_claims(self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]) -> None:
         logger.info("--- 1. Checking City Claims & Alliance Help ---")
+        helped = False
         if self.find_and_tap(screen, "templates/alliance_help.png"):
+            helped = True
             time.sleep(0.6)
             screen, ocr_items = self.capture_state()
         if self.find_and_tap(screen, "templates/free_claim_btn.png"):
             time.sleep(0.6)
             screen, ocr_items = self.capture_state()
-        self.tap_text_ocr(ocr_items, ["Help", "Claim", "Free"])
+        if self.tap_text_ocr(ocr_items, ["Help", "Claim", "Free"]):
+            helped = True
+        if helped:
+            self.brain = save_brain(task_deltas={"Alliance Help": 0.5})
         time.sleep(0.6)
 
     def check_buildings(self, city_screen: np.ndarray) -> int | None:
@@ -978,6 +1054,7 @@ class IKAutomationAgent:
             if self.find_and_tap(screen, "templates/complete_btn.png") or self.tap_text_ocr(
                 ocr_items, ["Collect", "Complete"], "right_action_btns"
             ):
+                self.brain = save_brain(task_deltas={"Collect Troops": 0.5})
                 logger.info("Collected trained troops!")
                 time.sleep(1.2)
             else:
@@ -994,7 +1071,10 @@ class IKAutomationAgent:
             if self.find_and_tap(screen, "templates/train_btn.png") or self.tap_text_ocr(
                 ocr_items, ["Train"], "right_action_btns"
             ):
-                self.brain = save_brain(stat_deltas={"troops_trained": 1})
+                self.brain = save_brain(
+                    task_deltas={"Train Troops": 0.5},
+                    stat_deltas={"troops_trained": 1},
+                )
                 logger.info("Started new troop training queue!")
                 time.sleep(1.2)
             else:
@@ -1023,7 +1103,10 @@ class IKAutomationAgent:
             if heal_timers:
                 military_timers["Heal Wounded"] = min(heal_timers)
             if self.tap_text_ocr(heal_ocr, ["Heal", "Collect", "Complete"], "right_action_btns"):
-                self.brain = save_brain(stat_deltas={"healing_cycles": 1})
+                self.brain = save_brain(
+                    task_deltas={"Heal Wounded": 0.5},
+                    stat_deltas={"healing_cycles": 1},
+                )
                 logger.info("Healed/Collected wounded troops!")
                 time.sleep(1.0)
                 help_screen, help_ocr = self.capture_state()
@@ -1063,7 +1146,10 @@ class IKAutomationAgent:
         if self.find_and_tap(screen, "templates/research_btn.png") or self.tap_text_ocr(
             ocr_items, ["Research"], "right_action_btns"
         ):
-            self.brain = save_brain(stat_deltas={"research_started": 1})
+            self.brain = save_brain(
+                task_deltas={"Academy Research": 0.5},
+                stat_deltas={"research_started": 1},
+            )
             logger.info("[RESEARCH] Started new Academy technology research!")
             time.sleep(1.0)
             help_screen, help_ocr = self.capture_state()
@@ -1113,6 +1199,55 @@ class IKAutomationAgent:
         _, march_ocr = self.capture_state()
         return self.tap_text_ocr(march_ocr, ["March", "Deploy", "Send"])
 
+    def choose_world_activity(self, rng_value: float | None = None) -> str:
+        """Selects 'gnome' or 'resource' weighted by learned brain task_scores."""
+        task_scores = (self.brain or {}).get("task_scores", {})
+        gnome_score = float(task_scores.get("Gnome Hunting", 7.0))
+        res_score = float(task_scores.get("Resource Gathering", 7.5))
+        # Shift base 0.35 probability smoothly with score differential, clamped to [0.15, 0.85]
+        gnome_prob = max(0.15, min(0.85, 0.35 + (gnome_score - res_score) * 0.08))
+        roll = random.random() if rng_value is None else rng_value
+        return "gnome" if roll < gnome_prob else "resource"
+
+    def get_task_execution_plan(self, rng_value: float | None = None) -> list[str]:
+        """Orders cycle stages from learned brain task_scores and skips heavily penalized tasks."""
+        task_scores = (self.brain or {}).get("task_scores", {})
+        b_scores = (self.brain or {}).get("building_scores", {})
+        top_building = max((float(v) for v in b_scores.values()), default=8.0)
+
+        stage_scores = [
+            ("city_claims", float(task_scores.get("Alliance Help", 10.0)), 0),
+            ("buildings", top_building, 1),
+            (
+                "military",
+                max(
+                    float(task_scores.get("Collect Troops", 9.5)),
+                    float(task_scores.get("Train Troops", 9.0)),
+                    float(task_scores.get("Heal Wounded", 8.0)),
+                ),
+                2,
+            ),
+            ("research", float(task_scores.get("Academy Research", 8.5)), 3),
+            (
+                "world",
+                max(
+                    float(task_scores.get("Resource Gathering", 7.5)),
+                    float(task_scores.get("Gnome Hunting", 7.0)),
+                ),
+                4,
+            ),
+        ]
+        stage_scores.sort(key=lambda item: (-item[1], item[2]))
+
+        plan: list[str] = []
+        for stage, score, _ in stage_scores:
+            roll = random.random() if rng_value is None else rng_value
+            if score <= -3.0 and roll > 0.15:
+                logger.info(f"[SKIP TASK] Skipping '{stage}' stage (learned score: {score:.2f})")
+                continue
+            plan.append(stage)
+        return plan
+
     def farm_world_and_gnomes(
         self, city_screen: np.ndarray, city_ocr: list[tuple[str, str, int, int]]
     ) -> None:
@@ -1132,7 +1267,7 @@ class IKAutomationAgent:
         if self.find_and_tap(world_screen, "templates/search_btn.png"):
             time.sleep(1.2)
             _, search_ocr = self.capture_state()
-            do_gnome_hunt = random.random() < 0.35
+            do_gnome_hunt = self.choose_world_activity() == "gnome"
 
             if do_gnome_hunt and self.tap_text_ocr(search_ocr, ["Gnome", "Gnomes"], "world_search_panel"):
                 logger.info("[WORLD] Searching for Gnome camp...")
@@ -1141,7 +1276,10 @@ class IKAutomationAgent:
                 if self.tap_text_ocr(btn_ocr, ["Search"], "world_search_panel"):
                     time.sleep(2.0)
                     if self._locate_and_tap_world_target(["Gnome", "Lv"], "Attack"):
-                        self.brain = save_brain(stat_deltas={"gnomes_hunted": 1})
+                        self.brain = save_brain(
+                            task_deltas={"Gnome Hunting": 0.5},
+                            stat_deltas={"gnomes_hunted": 1},
+                        )
                         logger.info("[GNOME HUNT] Dispatched march to attack Gnome!")
                         time.sleep(1.0)
             else:
@@ -1154,7 +1292,10 @@ class IKAutomationAgent:
                         time.sleep(2.0)
                         node_keywords = [resource_choice, "Farm", "Sawmill", "Quarry", "Mine", "Lv"]
                         if self._locate_and_tap_world_target(node_keywords, "Gather"):
-                            self.brain = save_brain(stat_deltas={"resources_farmed": 1})
+                            self.brain = save_brain(
+                                task_deltas={"Resource Gathering": 0.5},
+                                stat_deltas={"resources_farmed": 1},
+                            )
                             logger.info(f"[FARMING] Dispatched march to gather {resource_choice}!")
                             time.sleep(1.0)
 
@@ -1180,20 +1321,23 @@ class IKAutomationAgent:
                 city_screen, city_ocr = self.capture_state()
                 self.clear_popups(city_screen, city_ocr)
 
-                city_screen, city_ocr = self.capture_state()
-                self.check_city_claims(city_screen, city_ocr)
-
-                city_screen, _ = self.capture_state()
-                next_builder_timer = self.check_buildings(city_screen)
-
-                city_screen, _ = self.capture_state()
-                self.check_military_and_hospital(city_screen)
-
-                city_screen, _ = self.capture_state()
-                self.check_academy_research(city_screen)
-
-                city_screen, city_ocr = self.capture_state()
-                self.farm_world_and_gnomes(city_screen, city_ocr)
+                next_builder_timer: int | None = None
+                for stage in self.get_task_execution_plan():
+                    if stage == "city_claims":
+                        city_screen, city_ocr = self.capture_state()
+                        self.check_city_claims(city_screen, city_ocr)
+                    elif stage == "buildings":
+                        city_screen, _ = self.capture_state()
+                        next_builder_timer = self.check_buildings(city_screen)
+                    elif stage == "military":
+                        city_screen, _ = self.capture_state()
+                        self.check_military_and_hospital(city_screen)
+                    elif stage == "research":
+                        city_screen, _ = self.capture_state()
+                        self.check_academy_research(city_screen)
+                    elif stage == "world":
+                        city_screen, city_ocr = self.capture_state()
+                        self.farm_world_and_gnomes(city_screen, city_ocr)
 
                 if self.any_template_matched_this_cycle:
                     self.consecutive_idle_cycles = 0

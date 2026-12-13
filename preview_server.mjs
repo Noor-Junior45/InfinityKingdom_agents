@@ -53,6 +53,7 @@ function readDefaultBrain() {
     cooldowns: {},
     active_timers: {},
     learned_events: [],
+    vision_memory: {},
     stats: {
       upgrades_started: 0,
       troops_trained: 0,

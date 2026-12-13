@@ -773,6 +773,262 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(idle_rows[15]["name"], "Alliance Help")
         self.assertEqual(idle_rows[15]["rank"], 16)
 
+    def _missing_runtime_module_stubs(self):
+        extra_mods = {}
+        for mod_name in ("cv2", "numpy", "ppadb", "ppadb.client", "rapidocr_onnxruntime", "psutil"):
+            if mod_name not in sys.modules:
+                try:
+                    __import__(mod_name)
+                except ImportError:
+                    if mod_name == "ppadb.client":
+                        extra_mods[mod_name] = types.SimpleNamespace(Client=object)
+                    elif mod_name == "rapidocr_onnxruntime":
+                        extra_mods[mod_name] = types.SimpleNamespace(RapidOCR=object)
+                    elif mod_name == "psutil":
+                        extra_mods[mod_name] = types.SimpleNamespace(pid_exists=lambda _pid: True)
+                    elif mod_name == "numpy":
+                        extra_mods[mod_name] = types.SimpleNamespace(
+                            ndarray=object,
+                            uint8=int,
+                            frombuffer=lambda buf, dtype=None: buf,
+                        )
+                    elif mod_name == "cv2":
+                        extra_mods[mod_name] = types.SimpleNamespace(
+                            IMREAD_COLOR=1,
+                            imdecode=lambda buf, flag=1: buf,
+                        )
+                    else:
+                        extra_mods[mod_name] = types.SimpleNamespace()
+        return extra_mods
+
+    def test_brain_lock_vision_memory_and_task_delta_normalization(self):
+        """Verifies vision_memory persistence/hit increments/capping and task_deltas alias normalization + clamping."""
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    # Task alias normalization + clamping to [-5.0, 10.0]
+                    snap = brain_lock.save_brain(
+                        task_deltas={"train": 5.0, "gnome": -20.0, "NotARealTask": 3.0}
+                    )
+                    self.assertEqual(snap["task_scores"]["Train Troops"], 10.0)
+                    self.assertEqual(snap["task_scores"]["Gnome Hunting"], -5.0)
+                    self.assertNotIn("NotARealTask", snap["task_scores"])
+                    self.assertEqual(set(snap["task_scores"].keys()), set(brain_lock.TASK_WHITELIST))
+
+                    # vision_memory persists, increments hits, rejects empty entries, and caps at MAX_VISION_MEMORY
+                    snap1 = brain_lock.save_brain(
+                        vision_memory_update={
+                            "Event Banner | Claim": {
+                                "screen_state": "Event Banner",
+                                "button_text": "Close",
+                                "x": 1820,
+                                "y": 90,
+                            },
+                            "invalid_empty": {"screen_state": "Broken"},
+                        }
+                    )
+                    self.assertIn("event banner | claim", snap1["vision_memory"])
+                    self.assertEqual(snap1["vision_memory"]["event banner | claim"]["hits"], 1)
+                    self.assertNotIn("invalid_empty", snap1["vision_memory"])
+
+                    snap2 = brain_lock.save_brain(
+                        vision_memory_update={
+                            "event banner | claim": {
+                                "screen_state": "Event Banner",
+                                "button_text": "Close",
+                                "x": 1820,
+                                "y": 90,
+                            }
+                        }
+                    )
+                    self.assertEqual(snap2["vision_memory"]["event banner | claim"]["hits"], 2)
+
+                    # Insert more than MAX_VISION_MEMORY items and verify strict cap
+                    bulk = {
+                        f"popup_sig_{i}": {"screen_state": f"Popup {i}", "button_text": "Dismiss", "x": 100, "y": 100}
+                        for i in range(brain_lock.MAX_VISION_MEMORY + 8)
+                    }
+                    snap_cap = brain_lock.save_brain(vision_memory_update=bulk)
+                    self.assertEqual(len(snap_cap["vision_memory"]), brain_lock.MAX_VISION_MEMORY)
+
+    def test_bot_task_brain_planning_world_weighting_and_vision_memory(self):
+        """Verifies bot.py reads task_scores for cycle order & world weighting and recalls/saves vision_memory."""
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent.screen_w = 1920
+                    agent.screen_h = 1080
+                    agent.brain = {
+                        "building_scores": {"Castle": 6.0},
+                        "task_scores": {
+                            "Alliance Help": 4.0,
+                            "Collect Troops": 9.5,
+                            "Train Troops": 9.8,
+                            "Academy Research": -4.0,  # Heavily penalized -> skipped when rng > 0.15
+                            "Heal Wounded": 5.0,
+                            "Resource Gathering": 2.0,
+                            "Gnome Hunting": 10.0,
+                        },
+                        "vision_memory": {},
+                    }
+
+                    # World (10.0) > Military (9.8) > Buildings (6.0) > City Claims (4.0); Research (-4.0) skipped
+                    plan = agent.get_task_execution_plan(rng_value=0.5)
+                    self.assertEqual(plan, ["world", "military", "buildings", "city_claims"])
+                    self.assertNotIn("research", plan)
+
+                    # With exploration roll <= 0.15, research is still occasionally explored
+                    explore_plan = agent.get_task_execution_plan(rng_value=0.1)
+                    self.assertIn("research", explore_plan)
+
+                    # World weighting strongly favors gnomes when Gnome Hunting (10.0) >> Resource Gathering (2.0)
+                    self.assertEqual(agent.choose_world_activity(rng_value=0.80), "gnome")
+                    agent.brain["task_scores"]["Gnome Hunting"] = 1.0
+                    agent.brain["task_scores"]["Resource Gathering"] = 10.0
+                    self.assertEqual(agent.choose_world_activity(rng_value=0.20), "resource")
+
+                    # Vision recovery remembers popup fix in agent_brain.json and recalls it without calling Ollama
+                    ocr_items = [
+                        ("Spring Event", "Spring Event", 960, 120),
+                        ("Limited Offer", "Limited Offer", 960, 220),
+                        ("Skip Banner", "Skip Banner", 1700, 95),
+                    ]
+                    agent._remember_vision_recovery(
+                        ocr_items,
+                        {
+                            "screen_state": "Spring Event Popup",
+                            "button_text": "Skip Banner",
+                            "scaled_x": 1700,
+                            "scaled_y": 95,
+                        },
+                    )
+                    reloaded = brain_lock.load_brain()
+                    sig = agent._ocr_screen_signature(ocr_items)
+                    self.assertIn(sig, reloaded["vision_memory"])
+                    self.assertEqual(reloaded["vision_memory"][sig]["button_text"], "Skip Banner")
+
+                    tapped = []
+                    agent.tap_text_ocr = lambda items, targets, *_args: (tapped.append(targets) or True)
+                    agent.tap_point = lambda x, y: tapped.append((x, y))
+                    self.assertTrue(agent._try_vision_memory(ocr_items))
+                    self.assertEqual(tapped[0], ["Skip Banner"])
+                    self.assertEqual(brain_lock.load_brain()["vision_memory"][sig]["hits"], 2)
+
+    def test_learn_from_video_apply_insight_writes_scores_and_learned_events(self):
+        """Verifies learn_from_video writes building/task scores, extra buildings, and Progress Log learned_events."""
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+            import learn_from_video
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    # Core building + task
+                    b1, t1, snap1 = learn_from_video.apply_video_insight(
+                        {"building": "Hospital", "task": "Heal Wounded", "reason": "Healing troops"}
+                    )
+                    self.assertEqual(b1, "Hospital")
+                    self.assertEqual(t1, "Heal Wounded")
+                    self.assertEqual(snap1["building_scores"]["Hospital"], 8.0)  # 6.5 + 1.5
+                    self.assertEqual(snap1["task_scores"]["Heal Wounded"], 9.0)  # 8.0 + 1.0
+                    self.assertTrue(any(e["name"].startswith("Hospital") for e in snap1["learned_events"]))
+                    self.assertTrue(any(e["name"].startswith("Heal Wounded") for e in snap1["learned_events"]))
+
+                    # Distinct secondary building ('Gate Wall') must be recorded without polluting building_scores
+                    b2, t2, snap2 = learn_from_video.apply_video_insight(
+                        {"building": "Gate Wall", "task": None, "reason": "Upgrading outer gate"}
+                    )
+                    self.assertEqual(b2, "Gate Wall")
+                    self.assertIsNone(t2)
+                    self.assertNotIn("Gate Wall", snap2["building_scores"])
+                    self.assertTrue(any(e["name"] == "Gate Wall" for e in snap2["learned_events"]))
+
+                    # Junk insight is ignored cleanly
+                    self.assertEqual(
+                        learn_from_video.apply_video_insight({"building": "RandomNoise123", "task": "Bogus"}),
+                        (None, None, None),
+                    )
+
+    def test_teach_agent_analyze_human_tap_writes_brain(self):
+        """Verifies teach_agent records core building (+2.5), distinct Gate Wall, and task (+1.0) into brain."""
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+            import teach_agent
+
+            class _FakeDevice:
+                def shell(self, _cmd):
+                    return f"mCurrentFocus=Window{{{teach_agent.GAME_PACKAGE}}}"
+
+                def screencap(self):
+                    return b"fake_png"
+
+            def _box(cx, cy):
+                return [[cx - 20, cy - 10], [cx + 20, cy - 10], [cx + 20, cy + 10], [cx - 20, cy + 10]]
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    dev = _FakeDevice()
+
+                    # 1. Human taps Upgrade on Farm row -> Farm score +2.5 + learned_events
+                    ocr_farm = [
+                        (_box(300, 400), "Farm Lv.7", 0.95),
+                        (_box(1500, 400), "Upgrade", 0.98),
+                    ]
+                    with mock.patch.object(teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_farm, None)):
+                        teach_agent.analyze_human_tap(dev, 1500, 400, 1920, 1080)
+                    b = brain_lock.load_brain()
+                    self.assertEqual(b["building_scores"]["Farm"], 5.0)  # 2.5 + 2.5
+                    self.assertTrue(any(e["name"].startswith("Farm") for e in b["learned_events"]))
+
+                    # 2. Human taps Upgrade on distinct 'Gate Wall' -> logged in learned_events only
+                    ocr_gate = [
+                        (_box(300, 420), "Gate Wall", 0.95),
+                        (_box(1500, 420), "Upgrade", 0.98),
+                    ]
+                    with mock.patch.object(teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_gate, None)):
+                        teach_agent.analyze_human_tap(dev, 1500, 420, 1920, 1080)
+                    b2 = brain_lock.load_brain()
+                    self.assertNotIn("Gate Wall", b2["building_scores"])
+                    self.assertTrue(any(e["name"] == "Gate Wall" for e in b2["learned_events"]))
+
+                    # 3. Human taps Gnome Hunting button -> task_scores +1.0 + learned_events
+                    ocr_task = [(_box(900, 600), "Gnome", 0.95)]
+                    with mock.patch.object(teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_task, None)):
+                        teach_agent.analyze_human_tap(dev, 905, 602, 1920, 1080)
+                    b3 = brain_lock.load_brain()
+                    self.assertEqual(b3["task_scores"]["Gnome Hunting"], 8.0)  # 7.0 + 1.0
+                    self.assertTrue(any(e["name"].startswith("Gnome Hunting") for e in b3["learned_events"]))
+
+
 
 # --- Strict Constraints Static Audit ---
 

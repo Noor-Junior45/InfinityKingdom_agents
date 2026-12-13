@@ -9,9 +9,12 @@ import cv2
 from brain_lock import (
     BRAIN_FILE,
     BUILDING_WHITELIST,
+    EXTRA_LEARNED_BUILDINGS,
     TASK_WHITELIST,
     get_data_dir,
+    load_brain,
     normalize_building_name,
+    normalize_extra_building_name,
     normalize_task_name,
     save_brain,
 )
@@ -31,7 +34,7 @@ def ask_ollama_vision(frame_bgr, model: str) -> dict | None:
     prompt = (
         "You are watching a gameplay frame from the mobile strategy game Infinity Kingdom. "
         "Identify if the player is actively upgrading a building or performing a task. "
-        f"Valid buildings: {', '.join(BUILDING_WHITELIST)}. "
+        f"Valid buildings: {', '.join(BUILDING_WHITELIST + EXTRA_LEARNED_BUILDINGS)}. "
         f"Valid tasks: {', '.join(TASK_WHITELIST)}. "
         'Respond ONLY with raw JSON: {"building": "<name or null>", "task": "<name or null>", "reason": "<short note>"}'
     )
@@ -56,8 +59,40 @@ def ask_ollama_vision(frame_bgr, model: str) -> dict | None:
         return None
 
 
+def apply_video_insight(insight: dict | None) -> tuple[str | None, str | None, dict | None]:
+    """Applies a structured video insight to agent_brain.json (scores + Progress Log learned_events)."""
+    if not isinstance(insight, dict):
+        return None, None, None
+
+    b_raw = insight.get("building")
+    t_raw = insight.get("task")
+
+    extra_b = normalize_extra_building_name(str(b_raw)) if b_raw else None
+    core_b = None if extra_b else (normalize_building_name(str(b_raw)) if b_raw else None)
+    b_name = extra_b or core_b
+    t_norm = normalize_task_name(str(t_raw)) if t_raw else None
+
+    if not b_name and not t_norm:
+        return None, None, None
+
+    learned_events: list[dict[str, object]] = []
+    if b_name:
+        note = "Learned from video (+1.5)" if core_b else "New building from video"
+        learned_events.append({"name": b_name, "kind": "building", "note": note})
+    if t_norm:
+        learned_events.append({"name": t_norm, "kind": "task", "note": "Learned from video (+1.0)"})
+
+    updated = save_brain(
+        building_deltas={core_b: 1.5} if core_b else None,
+        task_deltas={t_norm: 1.0} if t_norm else None,
+        learned_events_append=learned_events,
+    )
+    return b_name, t_norm, updated
+
+
 def learn_from_video(video_path: str, model: str = "moondream", sample_seconds: float = 3.0) -> None:
     get_data_dir()
+    load_brain()  # Ensure agent_brain.json is initialized before applying video insights
     resolved_video = os.path.abspath(video_path) if not os.path.isabs(video_path) else video_path
     cap = cv2.VideoCapture(resolved_video)
     if not cap.isOpened():
@@ -88,22 +123,13 @@ def learn_from_video(video_path: str, model: str = "moondream", sample_seconds: 
             prev_gray = gray
 
             insight = ask_ollama_vision(frame, model)
-            if insight:
-                b_raw = insight.get("building")
-                t_raw = insight.get("task")
-                b_norm = normalize_building_name(str(b_raw)) if b_raw else None
-                t_norm = normalize_task_name(str(t_raw)) if t_raw else None
-
-                if b_norm or t_norm:
-                    save_brain(
-                        building_deltas={b_norm: 1.5} if b_norm else None,
-                        task_deltas={t_norm: 1.0} if t_norm else None,
-                    )
-                    learned_count += 1
-                    print(
-                        f"[Frame {frame_idx}] Learned -> Building: {b_norm}, Task: {t_norm} "
-                        f"({insight.get('reason', '')})"
-                    )
+            b_norm, t_norm, _ = apply_video_insight(insight)
+            if b_norm or t_norm:
+                learned_count += 1
+                print(
+                    f"[Frame {frame_idx}] Learned -> Building: {b_norm}, Task: {t_norm} "
+                    f"({(insight or {}).get('reason', '')})"
+                )
 
         frame_idx += 1
 

@@ -12,6 +12,7 @@ from rapidocr_onnxruntime import RapidOCR
 from brain_lock import (
     enforce_single_instance,
     get_data_dir,
+    load_brain,
     normalize_building_name,
     normalize_extra_building_name,
     normalize_task_name,
@@ -32,9 +33,15 @@ if not logger.handlers:
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     logger.addHandler(fh)
 
-enforce_single_instance(PID_LOCK_FILE)
-ocr = RapidOCR()
+ocr = None
 tap_queue: queue.Queue = queue.Queue(maxsize=1)
+
+
+def _get_ocr():
+    global ocr
+    if ocr is None:
+        ocr = RapidOCR()
+    return ocr
 
 
 def wait_for_game():
@@ -81,7 +88,7 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
     if screen is None:
         return
 
-    result, _ = ocr(screen)
+    result, _ = _get_ocr()(screen)
     if not result:
         return
 
@@ -159,6 +166,13 @@ def _tap_worker() -> None:
 
 
 if __name__ == "__main__":
+    enforce_single_instance(PID_LOCK_FILE)
+    _get_ocr()
+    brain = load_brain()
+    logger.info(
+        f"Brain loaded ({len(brain.get('building_scores', {}))} buildings, "
+        f"{len(brain.get('task_scores', {}))} tasks, {len(brain.get('learned_events', []))} learned events)."
+    )
     threading.Thread(target=_tap_worker, daemon=True).start()
     logger.info("Background Auto-Learner started. Waiting for Infinity Kingdom...")
 

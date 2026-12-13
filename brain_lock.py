@@ -152,6 +152,7 @@ DEFAULT_BRAIN = {
     "cooldowns": {},
     "active_timers": {},
     "learned_events": [],
+    "vision_memory": {},
     "stats": {
         "upgrades_started": 0,
         "troops_trained": 0,
@@ -164,6 +165,7 @@ DEFAULT_BRAIN = {
 }
 
 MAX_LEARNED_EVENTS = 25
+MAX_VISION_MEMORY = 30
 
 
 def enforce_single_instance(pid_file: str) -> None:
@@ -440,6 +442,34 @@ def _sanitize_brain_dict(data: dict) -> dict:
     if isinstance(raw_events, list):
         clean["learned_events"] = _merge_unique_learned_events(raw_events[-MAX_LEARNED_EVENTS * 2 :])
 
+    raw_vision = data.get("vision_memory", {})
+    if isinstance(raw_vision, dict):
+        sanitized_vision: list[tuple[float, str, dict]] = []
+        for raw_key, entry in raw_vision.items():
+            key = re.sub(r"\s+", " ", str(raw_key or "").strip().lower())[:80]
+            if not key or not isinstance(entry, dict):
+                continue
+            btn_text = str(entry.get("button_text") or "").strip()[:48]
+            sx = entry.get("x")
+            sy = entry.get("y")
+            has_coords = isinstance(sx, (int, float)) and isinstance(sy, (int, float))
+            if not btn_text and not has_coords:
+                continue
+            item: dict[str, object] = {
+                "screen_state": str(entry.get("screen_state") or key).strip()[:80],
+                "button_text": btn_text or None,
+                "x": int(sx) if has_coords else None,
+                "y": int(sy) if has_coords else None,
+                "hits": max(1, int(entry.get("hits", 1))) if isinstance(entry.get("hits", 1), (int, float)) else 1,
+                "last_used": float(entry.get("last_used", time.time()))
+                if isinstance(entry.get("last_used", 0.0), (int, float))
+                else time.time(),
+            }
+            sanitized_vision.append((float(item["last_used"]), key, item))
+        sanitized_vision.sort(key=lambda t: t[0], reverse=True)
+        for _, key, item in sanitized_vision[:MAX_VISION_MEMORY]:
+            clean["vision_memory"][key] = item
+
     raw_stats = data.get("stats", {})
     if isinstance(raw_stats, dict):
         for k in DEFAULT_BRAIN["stats"]:
@@ -506,7 +536,7 @@ def _read_brain_unlocked() -> dict:
     return _sanitize_brain_dict(raw_data)
 
 
-def _write_brain_unlocked(brain: dict) -> None:
+def _write_brain_unlocked(brain: dict) -> dict:
     sanitized = _sanitize_brain_dict(brain)
     tmp_file = f"{BRAIN_FILE}.{os.getpid()}.tmp"
     with open(tmp_file, "w", encoding="utf-8") as f:
@@ -514,11 +544,12 @@ def _write_brain_unlocked(brain: dict) -> None:
     for attempt in range(5):
         try:
             os.replace(tmp_file, BRAIN_FILE)
-            return
+            return sanitized
         except PermissionError:
             if attempt == 4:
                 raise
             time.sleep(0.025 * (attempt + 1))
+    return sanitized
 
 
 def load_brain() -> dict:
@@ -541,6 +572,7 @@ def save_brain(
     cooldowns_update: dict[str, float] | None = None,
     active_timers_update: dict[str, int | float] | None = None,
     learned_events_append: list[dict[str, object]] | None = None,
+    vision_memory_update: dict[str, dict[str, object]] | None = None,
 ) -> dict:
     with acquire_brain_lock():
         current = _read_brain_unlocked()
@@ -555,9 +587,10 @@ def save_brain(
 
         if task_deltas:
             for t_name, delta in task_deltas.items():
-                if t_name in current["task_scores"]:
-                    base = current["task_scores"][t_name]
-                    current["task_scores"][t_name] = clamp_score(base + delta)
+                canonical_t = t_name if t_name in current["task_scores"] else normalize_task_name(t_name)
+                if canonical_t and canonical_t in current["task_scores"]:
+                    base = current["task_scores"][canonical_t]
+                    current["task_scores"][canonical_t] = clamp_score(base + delta)
 
         if stat_deltas:
             for s_key, inc in stat_deltas.items():
@@ -620,5 +653,17 @@ def save_brain(
                 combined.append(ev_copy)
             current["learned_events"] = _merge_unique_learned_events(combined)
 
-        _write_brain_unlocked(current)
-        return current
+        if vision_memory_update:
+            v_mem = current.setdefault("vision_memory", {})
+            for raw_k, entry in vision_memory_update.items():
+                key = re.sub(r"\s+", " ", str(raw_k or "").strip().lower())[:80]
+                if not key or not isinstance(entry, dict):
+                    continue
+                prev = v_mem.get(key) if isinstance(v_mem.get(key), dict) else None
+                hits = int(prev.get("hits", 0)) + 1 if prev else 1
+                merged = dict(entry)
+                merged["hits"] = hits
+                merged["last_used"] = now_ts
+                v_mem[key] = merged
+
+        return _write_brain_unlocked(current)
