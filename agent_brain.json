@@ -1,10 +1,10 @@
 {
   "building_scores": {
-    "Castle": -3.5,
+    "Castle": -2.5,
     "Hospita": 4.5,
-    "Wall": 11.0,
-    "Cavalry Barracks": 6.5,
-    "Farm": 0.0,
+    "Wall": 16.0,
+    "Cavalry Barracks": 9.0,
+    "Farm": -1.5,
     "Lumber Mill": -3.0,
     "Academy": 2.0,
     "Spearmen Barracks": 44.0,
@@ -26,20 +26,21 @@
     "Academ": 10.0,
     "Timenee": 7.5,
     "SpearmenBarracks": -3.0,
-    "Time nee": 12.5,
-    "Spearm": 7.5,
+    "Time nee": 15.0,
+    "Spearm": 10.0,
     "Shining City": 2.5,
     "Quick Use SpeedupsView details>>": 2.5,
     "Training": 2.5,
     "Lumber": 2.5,
-    "CavalryBarracks": -1.5
+    "CavalryBarracks": -1.5,
+    "Wareho": 2.5
   },
   "prerequisites": {
     "Castle": [
       "Spearm",
       "Wall",
       "Cavalry Barracks",
-      "Lumber"
+      "Wareho"
     ],
     "Lumber Mill": [
       "Quarry",
@@ -101,7 +102,7 @@
   "stats": {
     "upgrades_started": 6,
     "troops_trained": 0,
-    "cycles": 16,
+    "cycles": 18,
     "research_started": 0,
     "healing_cycles": 0,
     "resources_farmed": 0,
