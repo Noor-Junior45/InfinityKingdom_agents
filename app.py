@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -13,9 +14,10 @@ from typing import Any, Callable
 
 try:
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import font as tkfont, messagebox, ttk
 except ImportError:  # Allows pure-logic tests in headless environments without Tk
     tk = None  # type: ignore[assignment]
+    tkfont = None  # type: ignore[assignment]
     messagebox = None  # type: ignore[assignment]
     ttk = None  # type: ignore[assignment]
 
@@ -31,6 +33,7 @@ BASE_DIR = _resolve_base_dir()
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 ICON_ICO = os.path.join(ASSETS_DIR, "ik_agent.ico")
 ICON_PNG = os.path.join(ASSETS_DIR, "ik_agent.png")
+ICON_HEADER_PNG = os.path.join(ASSETS_DIR, "ik_agent_sm.png")
 LAUNCHER_CONFIG = os.path.join(BASE_DIR, "launcher_config.json")
 VENV_DIR = os.path.join(BASE_DIR, "venv")
 VENV_PYTHON = (
@@ -149,8 +152,18 @@ def _no_window_flags() -> int:
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
+def is_frozen_bundle() -> bool:
+    """Returns True when running inside a packaged PyInstaller executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
 def ensure_environment_ready(status_callback=None) -> str:
     """Ensures venv and dependencies exist so a new user can just click Run."""
+    if is_frozen_bundle():
+        if status_callback:
+            status_callback("Standalone desktop runtime verified (bundled dependencies ready).")
+        return sys.executable
+
     if not os.path.exists(VENV_PYTHON):
         if status_callback:
             status_callback("First-time setup: Creating virtual environment...")
@@ -258,9 +271,11 @@ def build_bot_command(
     use_vision: bool,
     vision_model: str,
     reset_first: bool = False,
+    frozen: bool | None = None,
 ) -> list[str]:
-    """Constructs the exact bot.py subprocess command line."""
-    cmd = [py_exe, BOT_SCRIPT]
+    """Constructs the exact bot.py subprocess command line (source or standalone .exe)."""
+    use_frozen = is_frozen_bundle() if frozen is None else frozen
+    cmd = [py_exe, "--worker-bot"] if use_frozen else [py_exe, BOT_SCRIPT]
     if reset_first:
         cmd.append("--reset-brain")
     if use_vision:
@@ -268,6 +283,20 @@ def build_bot_command(
     else:
         cmd.append("--no-vision")
     return cmd
+
+
+def build_learner_command(py_exe: str, frozen: bool | None = None) -> list[str]:
+    """Constructs the exact teach_agent.py subprocess command line (source or standalone .exe)."""
+    use_frozen = is_frozen_bundle() if frozen is None else frozen
+    return [py_exe, "--worker-learner"] if use_frozen else [py_exe, TEACH_SCRIPT]
+
+
+def build_reset_brain_command(py_exe: str, frozen: bool | None = None) -> list[str]:
+    """Constructs the brain reset subprocess command line (source or standalone .exe)."""
+    use_frozen = is_frozen_bundle() if frozen is None else frozen
+    if use_frozen:
+        return [py_exe, "--worker-reset-brain"]
+    return [py_exe, "-c", "from brain_lock import reset_brain; reset_brain()"]
 
 
 def load_brain_safe() -> dict[str, Any] | None:
@@ -278,8 +307,11 @@ def load_brain_safe() -> dict[str, Any] | None:
     if BASE_DIR not in sys.path:
         sys.path.insert(0, BASE_DIR)
 
-    if os.path.abspath(os.getcwd()) == os.path.abspath(BASE_DIR):
+    if is_frozen_bundle() or os.path.abspath(os.getcwd()) == os.path.abspath(BASE_DIR):
+        prev_cwd = os.getcwd()
         try:
+            if os.path.isdir(BASE_DIR):
+                os.chdir(BASE_DIR)
             import brain_lock as _brain_lock  # type: ignore
 
             data = _brain_lock.load_brain()
@@ -288,6 +320,12 @@ def load_brain_safe() -> dict[str, Any] | None:
             pass
         except Exception:
             return None
+        finally:
+            try:
+                if os.getcwd() != prev_cwd and os.path.isdir(prev_cwd):
+                    os.chdir(prev_cwd)
+            except OSError:
+                pass
 
     py_exe = VENV_PYTHON if os.path.exists(VENV_PYTHON) else None
     if not py_exe:
@@ -666,7 +704,46 @@ def create_desktop_shortcut(desktop_dir: str | None = None) -> tuple[bool, str]:
         return False, f"Shortcut creation failed: {e}"
 
 
-# --- High-Craft Custom Tkinter Widgets (Rounded Buttons & Animated Sliding Switch) ---
+# --- High-Craft Custom Tkinter Widgets (DPI-Safe Rounded Buttons & Sliding Switch) ---
+
+
+def _get_dpi_scale(root: Any) -> float:
+    """Returns effective DPI scale factor (1.0 at 96 DPI, 1.25 at 120 DPI, 1.5 at 144 DPI)."""
+    try:
+        scaling = float(root.tk.call("tk", "scaling"))
+        return max(1.0, min(2.25, scaling / (96.0 / 72.0)))
+    except Exception:
+        return 1.0
+
+
+def _measure_text(font_spec: tuple[Any, ...], text: str, scale: float = 1.0) -> tuple[int, int]:
+    """Measures real rendered pixel width & height of text under the active Tk DPI."""
+    if tkfont is not None and tk is not None:
+        try:
+            f = tkfont.Font(font=font_spec)
+            w = int(f.measure(text))
+            h = int(f.metrics("linespace"))
+            if w > 0 and h > 0:
+                return w, h
+        except Exception:
+            pass
+    size = int(font_spec[1]) if len(font_spec) >= 2 and isinstance(font_spec[1], (int, float)) else 9
+    is_bold = len(font_spec) >= 3 and "bold" in str(font_spec[2]).lower()
+    char_factor = 0.78 if is_bold else 0.70
+    return max(24, int(len(text) * size * char_factor * scale)), max(14, int(size * 1.45 * scale))
+
+
+def _pick_brand_font(fallback_ui: str) -> str:
+    """Uses Baloo 2 / Baloo if installed on the OS; otherwise falls back cleanly."""
+    if tkfont is not None:
+        try:
+            fams = {f.lower(): f for f in tkfont.families()}
+            for candidate in ("baloo 2", "baloo", "baloo bhai 2", "fredoka"):
+                if candidate in fams:
+                    return fams[candidate]
+        except Exception:
+            pass
+    return fallback_ui
 
 
 def _draw_rounded_rect(
@@ -700,7 +777,8 @@ def _draw_rounded_rect(
 class RoundedButton:
     """
     Modern rounded desktop button rendered on tk.Canvas with crisp borders,
-    smooth hover/press states, and genuinely legible disabled styling.
+    smooth hover/press states, DPI-safe automatic text measurement, and
+    clean disabled styling.
     """
 
     def __init__(
@@ -713,10 +791,12 @@ class RoundedButton:
         press_bg: str,
         border_color: str,
         fg: str = "#FFFFFF",
-        font: tuple[Any, ...] = ("Segoe UI", 10, "bold"),
-        width: int = 160,
-        height: int = 38,
-        radius: int = 8,
+        font: tuple[Any, ...] = ("Segoe UI", 9, "bold"),
+        width: int = 0,
+        height: int = 0,
+        pad_x: int = 16,
+        pad_y: int = 7,
+        radius: int = 7,
         parent_bg: str = THEME["bg_canvas"],
         state: str = "normal",
         disabled_bg: str | None = None,
@@ -734,17 +814,20 @@ class RoundedButton:
         self._disabled_border = disabled_border
         self._disabled_fg = disabled_fg
         self._font = font
-        self._width = width
-        self._height = height
+        self._min_width = width
+        self._min_height = height
+        self._pad_x = pad_x
+        self._pad_y = pad_y
         self._radius = radius
         self._state = state
         self._hovered = False
         self._pressed = False
+        self._width, self._height = self._compute_dimensions()
 
         self.widget = tk.Canvas(
             parent,
-            width=width,
-            height=height,
+            width=self._width,
+            height=self._height,
             bg=parent_bg,
             highlightthickness=0,
             bd=0,
@@ -755,6 +838,12 @@ class RoundedButton:
         self.widget.bind("<ButtonPress-1>", self._on_press)
         self.widget.bind("<ButtonRelease-1>", self._on_release)
         self._redraw()
+
+    def _compute_dimensions(self) -> tuple[int, int]:
+        tw, th = _measure_text(self._font, self._text)
+        w = max(self._min_width, tw + self._pad_x * 2)
+        h = max(self._min_height, th + self._pad_y * 2)
+        return w, h
 
     def pack(self, **kwargs: Any) -> "RoundedButton":
         self.widget.pack(**kwargs)
@@ -781,8 +870,10 @@ class RoundedButton:
         self._redraw()
 
     def configure(self, **kwargs: Any) -> None:
+        text_changed = False
         if "text" in kwargs:
             self._text = str(kwargs["text"])
+            text_changed = True
         if "state" in kwargs:
             self._state = str(kwargs["state"])
             self.widget.configure(cursor="hand2" if self._state == "normal" else "arrow")
@@ -790,6 +881,11 @@ class RoundedButton:
             self._bg = str(kwargs["bg"])
         if "fg" in kwargs:
             self._fg = str(kwargs["fg"])
+        if text_changed:
+            new_w, new_h = self._compute_dimensions()
+            if new_w != self._width or new_h != self._height:
+                self._width, self._height = new_w, new_h
+                self.widget.configure(width=self._width, height=self._height)
         self._redraw()
 
     def cget(self, key: str) -> Any:
@@ -875,17 +971,22 @@ class SlidingViewToggle:
         left_label: str,
         right_label: str,
         on_change: Callable[[str], None],
-        font: tuple[Any, ...] = ("Segoe UI", 9, "bold"),
-        width: int = 268,
-        height: int = 34,
+        font: tuple[Any, ...] = ("Segoe UI", 8, "bold"),
+        width: int = 0,
+        height: int = 0,
+        pad_x: int = 16,
+        pad_y: int = 6,
         parent_bg: str = THEME["bg_canvas"],
     ):
         self._left_label = left_label
         self._right_label = right_label
         self._on_change = on_change
         self._font = font
-        self._width = width
-        self._height = height
+        lw, lh = _measure_text(font, left_label)
+        rw, rh = _measure_text(font, right_label)
+        half_w = max(lw, rw) + pad_x * 2
+        self._width = max(width, int(half_w * 2 + 8))
+        self._height = max(height, max(lh, rh) + pad_y * 2)
         self._active = "logs"
         self._thumb_pos = 0.0  # 0.0 = left (logs), 1.0 = right (priority)
         self._drag_start_x: float | None = None
@@ -893,8 +994,8 @@ class SlidingViewToggle:
 
         self.widget = tk.Canvas(
             parent,
-            width=width,
-            height=height,
+            width=self._width,
+            height=self._height,
             bg=parent_bg,
             highlightthickness=0,
             bd=0,
@@ -1026,10 +1127,10 @@ class SlidingViewToggle:
 class IKAgentDashboard:
     def __init__(self, root: Any):
         self.root = root
+        self._dpi_scale = _get_dpi_scale(root)
         self.ui_font, self.mono_font = pick_fonts()
-        self.root.title("IK-Agent Control Panel — Infinity Kingdom")
-        self.root.geometry("880x640")
-        self.root.minsize(780, 540)
+        self.brand_font = _pick_brand_font(self.ui_font)
+        self.root.title("Infinity Kingdom Agent")
         self.root.configure(bg=THEME["bg_canvas"])
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -1096,10 +1197,43 @@ class IKAgentDashboard:
         self._configure_ttk_styles()
         self._build_ui()
         self._update_vision_summary()
+        self._apply_medium_window_geometry()
         self._bind_reactive_traces()
         self._bind_keyboard_shortcuts()
         self._bootstrap_async()
         self._poll_status_and_logs()
+
+    def _s(self, px: float) -> int:
+        """Scales logical pixel spacing proportionally to the active OS DPI."""
+        return max(1, int(round(px * self._dpi_scale)))
+
+    def _apply_medium_window_geometry(self) -> None:
+        """Sizes the window to a crisp, balanced medium desktop size centered on screen."""
+        try:
+            self.root.update_idletasks()
+            req_w = int(self.root.winfo_reqwidth())
+            screen_w = int(self.root.winfo_screenwidth())
+            screen_h = int(self.root.winfo_screenheight())
+        except Exception:
+            req_w, screen_w, screen_h = 840, 1920, 1080
+
+        if screen_w < 300 or screen_h < 300:
+            screen_w, screen_h = 1920, 1080
+
+        base_w = self._s(820)
+        base_h = self._s(545)
+        max_w = int(screen_w * 0.80)
+        max_h = int(screen_h * 0.78)
+
+        target_w = min(max(base_w, req_w + self._s(20)), max_w)
+        target_h = min(max(base_h, self._s(500)), max_h)
+        min_w = min(max(self._s(740), req_w + self._s(10)), target_w)
+        min_h = min(self._s(450), target_h)
+
+        pos_x = max(0, (screen_w - target_w) // 2)
+        pos_y = max(0, (screen_h - target_h) // 2 - self._s(18))
+        self.root.geometry(f"{target_w}x{target_h}+{pos_x}+{pos_y}")
+        self.root.minsize(min_w, min_h)
 
     def _apply_window_icon(self) -> None:
         try:
@@ -1155,7 +1289,7 @@ class IKAgentDashboard:
             lightcolor=THEME["bg_recessed"],
             darkcolor=THEME["bg_recessed"],
             borderwidth=0,
-            rowheight=29,
+            rowheight=self._s(27),
             font=(self.mono_font, 9),
         )
         style.map(
@@ -1247,7 +1381,12 @@ class IKAgentDashboard:
     def _build_ui(self) -> None:
         self._build_header()
 
-        body = tk.Frame(self.root, bg=THEME["bg_canvas"], padx=16, pady=10)
+        body = tk.Frame(
+            self.root,
+            bg=THEME["bg_canvas"],
+            padx=self._s(14),
+            pady=self._s(8),
+        )
         body.pack(fill=tk.BOTH, expand=True)
 
         self._build_settings_row(body)
@@ -1257,14 +1396,39 @@ class IKAgentDashboard:
         self._build_sliding_viewport(body)
 
     def _build_header(self) -> None:
-        header = tk.Frame(self.root, bg=THEME["bg_header"], padx=16, pady=12)
+        header = tk.Frame(
+            self.root,
+            bg=THEME["bg_header"],
+            padx=self._s(14),
+            pady=self._s(9),
+        )
         header.pack(fill=tk.X)
         tk.Frame(self.root, bg=THEME["border"], height=1).pack(fill=tk.X)
 
+        brand = tk.Frame(header, bg=THEME["bg_header"])
+        brand.pack(side=tk.LEFT)
+
+        self._header_logo_img = None
+        logo_path = ICON_HEADER_PNG if os.path.exists(ICON_HEADER_PNG) else ICON_PNG
+        if os.path.exists(logo_path):
+            try:
+                img = tk.PhotoImage(file=logo_path)
+                if logo_path == ICON_PNG and hasattr(img, "subsample"):
+                    img = img.subsample(9, 9)
+                self._header_logo_img = img
+                tk.Label(
+                    brand,
+                    image=self._header_logo_img,
+                    bg=THEME["bg_header"],
+                    bd=0,
+                ).pack(side=tk.LEFT, padx=(0, self._s(9)))
+            except Exception:
+                self._header_logo_img = None
+
         tk.Label(
-            header,
+            brand,
             text="Infinity Kingdom Agent",
-            font=("Baloo 2", 16, "bold"),
+            font=(self.brand_font, 13, "bold"),
             fg=THEME["text_primary"],
             bg=THEME["bg_header"],
         ).pack(side=tk.LEFT)
@@ -1275,16 +1439,16 @@ class IKAgentDashboard:
         self.status_badge = tk.Label(
             right,
             text="CHECKING ENV...",
-            font=(self.ui_font, 9, "bold"),
+            font=(self.ui_font, 8, "bold"),
             fg=THEME["warning"],
             bg=THEME["warning_soft"],
-            padx=12,
-            pady=4,
+            padx=self._s(10),
+            pady=self._s(3),
         )
         self.status_badge.pack(side=tk.RIGHT)
 
     def _build_settings_row(self, parent: Any) -> None:
-        row = tk.Frame(parent, bg=THEME["bg_canvas"], pady=4)
+        row = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(3))
         row.pack(fill=tk.X)
 
         tk.Label(
@@ -1292,13 +1456,13 @@ class IKAgentDashboard:
             text="ADB Port:",
             fg=THEME["text_secondary"],
             bg=THEME["bg_canvas"],
-            font=(self.ui_font, 10),
+            font=(self.ui_font, 9),
         ).pack(side=tk.LEFT)
 
         self.entry_adb_port = tk.Entry(
             row,
             textvariable=self.adb_port_var,
-            width=7,
+            width=6,
             bg=THEME["bg_input"],
             fg=THEME["text_primary"],
             insertbackground=THEME["text_primary"],
@@ -1306,9 +1470,9 @@ class IKAgentDashboard:
             highlightbackground=THEME["border_strong"],
             highlightcolor=THEME["accent"],
             highlightthickness=1,
-            font=(self.mono_font, 10),
+            font=(self.mono_font, 9),
         )
-        self.entry_adb_port.pack(side=tk.LEFT, padx=(8, 16), ipady=4)
+        self.entry_adb_port.pack(side=tk.LEFT, padx=(self._s(6), self._s(12)), ipady=self._s(3))
 
         self.chk_vision = tk.Checkbutton(
             row,
@@ -1319,7 +1483,7 @@ class IKAgentDashboard:
             selectcolor=THEME["bg_input"],
             activebackground=THEME["bg_canvas"],
             activeforeground=THEME["text_primary"],
-            font=(self.ui_font, 10),
+            font=(self.ui_font, 9),
             bd=0,
             highlightthickness=0,
             cursor="hand2",
@@ -1332,7 +1496,7 @@ class IKAgentDashboard:
             highlightbackground=THEME["border_strong"],
             highlightthickness=1,
         )
-        self._vision_box.pack(side=tk.LEFT, padx=(8, 14))
+        self._vision_box.pack(side=tk.LEFT, padx=(self._s(6), self._s(12)))
 
         self.entry_vision_model = tk.Button(
             self._vision_box,
@@ -1348,9 +1512,9 @@ class IKAgentDashboard:
             bd=0,
             highlightthickness=0,
             anchor="w",
-            width=25,
-            padx=8,
-            pady=5,
+            width=24,
+            padx=self._s(7),
+            pady=self._s(3),
             cursor="hand2",
         )
         self.entry_vision_model.pack(side=tk.LEFT)
@@ -1373,7 +1537,7 @@ class IKAgentDashboard:
             bd=0,
             highlightthickness=0,
             width=3,
-            pady=4,
+            pady=self._s(2),
             cursor="hand2",
         )
         self.btn_download_vision.pack(side=tk.LEFT)
@@ -1387,17 +1551,32 @@ class IKAgentDashboard:
             press_bg=THEME["blue_press"],
             border_color=THEME["blue_border"],
             fg="#FFFFFF",
-            font=(self.ui_font, 9, "bold"),
-            width=176,
-            height=34,
-            radius=7,
+            font=(self.ui_font, 8, "bold"),
+            pad_x=self._s(13),
+            pad_y=self._s(6),
+            height=self._s(30),
+            radius=self._s(6),
             parent_bg=THEME["bg_canvas"],
         )
         self.btn_connect_adb.pack(side=tk.RIGHT)
 
     def _build_action_buttons_row(self, parent: Any) -> None:
-        controls = tk.Frame(parent, bg=THEME["bg_canvas"], pady=8)
+        controls = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(6))
         controls.pack(fill=tk.X)
+
+        btn_font = (self.ui_font, 9, "bold")
+        btn_pad_x = self._s(15)
+        btn_pad_y = self._s(7)
+        btn_min_h = self._s(34)
+
+        # Measure both Start & Stop labels so both buttons stay pixel-identical at any DPI
+        start_w = _measure_text(btn_font, "▶  Start Bot", self._dpi_scale)[0]
+        stop_w = _measure_text(btn_font, "■  Stop Bot", self._dpi_scale)[0]
+        equal_pair_w = max(self._s(124), max(start_w, stop_w) + btn_pad_x * 2)
+
+        learner_start_w = _measure_text(btn_font, "👁  Start Gameplay Learner", self._dpi_scale)[0]
+        learner_stop_w = _measure_text(btn_font, "■  Stop Gameplay Learner", self._dpi_scale)[0]
+        learner_min_w = max(learner_start_w, learner_stop_w) + btn_pad_x * 2
 
         self.btn_start_bot = RoundedButton(
             controls,
@@ -1408,13 +1587,15 @@ class IKAgentDashboard:
             press_bg=THEME["green_press"],
             border_color=THEME["green_border"],
             fg="#FFFFFF",
-            font=(self.ui_font, 10, "bold"),
-            width=142,
-            height=40,
-            radius=8,
+            font=btn_font,
+            width=equal_pair_w,
+            height=btn_min_h,
+            pad_x=btn_pad_x,
+            pad_y=btn_pad_y,
+            radius=self._s(7),
             parent_bg=THEME["bg_canvas"],
         )
-        self.btn_start_bot.pack(side=tk.LEFT, padx=(0, 10))
+        self.btn_start_bot.pack(side=tk.LEFT, padx=(0, self._s(8)))
 
         self.btn_stop_bot = RoundedButton(
             controls,
@@ -1425,17 +1606,19 @@ class IKAgentDashboard:
             press_bg=THEME["red_press"],
             border_color=THEME["red_border"],
             fg="#FFFFFF",
-            font=(self.ui_font, 10, "bold"),
-            width=142,
-            height=40,
-            radius=8,
+            font=btn_font,
+            width=equal_pair_w,
+            height=btn_min_h,
+            pad_x=btn_pad_x,
+            pad_y=btn_pad_y,
+            radius=self._s(7),
             parent_bg=THEME["bg_canvas"],
             state=tk.DISABLED,
             disabled_bg="#991B1B",
             disabled_border="#DC2626",
             disabled_fg="#FEE2E2",
         )
-        self.btn_stop_bot.pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_stop_bot.pack(side=tk.LEFT, padx=(0, self._s(10)))
 
         self.btn_learner = RoundedButton(
             controls,
@@ -1446,13 +1629,15 @@ class IKAgentDashboard:
             press_bg=THEME["sky_press"],
             border_color=THEME["sky_border"],
             fg="#FFFFFF",
-            font=(self.ui_font, 10, "bold"),
-            width=212,
-            height=40,
-            radius=8,
+            font=btn_font,
+            width=learner_min_w,
+            height=btn_min_h,
+            pad_x=btn_pad_x,
+            pad_y=btn_pad_y,
+            radius=self._s(7),
             parent_bg=THEME["bg_canvas"],
         )
-        self.btn_learner.pack(side=tk.LEFT)
+        self.btn_learner.pack(side=tk.LEFT, padx=(0, self._s(12)))
 
         self.btn_reset_brain = RoundedButton(
             controls,
@@ -1463,10 +1648,11 @@ class IKAgentDashboard:
             press_bg=THEME["slate_press"],
             border_color=THEME["slate_border"],
             fg=THEME["text_primary"],
-            font=(self.ui_font, 10, "bold"),
-            width=130,
-            height=40,
-            radius=8,
+            font=btn_font,
+            height=btn_min_h,
+            pad_x=btn_pad_x,
+            pad_y=btn_pad_y,
+            radius=self._s(7),
             parent_bg=THEME["bg_canvas"],
         )
         self.btn_reset_brain.pack(side=tk.RIGHT)
@@ -1477,15 +1663,15 @@ class IKAgentDashboard:
             bg=THEME["bg_surface"],
             highlightbackground=THEME["border"],
             highlightthickness=1,
-            padx=14,
-            pady=7,
+            padx=self._s(12),
+            pady=self._s(5),
         )
-        bar.pack(fill=tk.X, pady=(2, 10))
+        bar.pack(fill=tk.X, pady=(self._s(2), self._s(8)))
 
         tk.Label(
             bar,
             textvariable=self.stats_var,
-            font=(self.mono_font, 9),
+            font=(self.mono_font, 8),
             fg=THEME["text_secondary"],
             bg=THEME["bg_surface"],
             anchor="w",
@@ -1498,10 +1684,10 @@ class IKAgentDashboard:
             bg=THEME["slate"],
             hover_bg=THEME["slate_hover"],
             fg=THEME["text_secondary"],
-            padx=8,
-            pady=2,
+            padx=self._s(8),
+            pady=self._s(2),
         )
-        self.btn_refresh_brain.pack(side=tk.RIGHT, padx=(10, 0))
+        self.btn_refresh_brain.pack(side=tk.RIGHT, padx=(self._s(8), 0))
 
         tk.Label(
             bar,
@@ -1512,17 +1698,18 @@ class IKAgentDashboard:
         ).pack(side=tk.RIGHT)
 
     def _build_sliding_switcher_row(self, parent: Any) -> None:
-        row = tk.Frame(parent, bg=THEME["bg_canvas"], pady=2)
-        row.pack(fill=tk.X, pady=(0, 8))
+        row = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(2))
+        row.pack(fill=tk.X, pady=(0, self._s(6)))
 
         self.view_toggle = SlidingViewToggle(
             row,
             left_label="Live Logs",
             right_label="Priority Viewer",
             on_change=self.switch_main_view,
-            font=(self.ui_font, 9, "bold"),
-            width=244,
-            height=34,
+            font=(self.ui_font, 8, "bold"),
+            pad_x=self._s(15),
+            pad_y=self._s(6),
+            height=self._s(30),
             parent_bg=THEME["bg_canvas"],
         )
         self.view_toggle.pack(side=tk.LEFT)
@@ -1537,7 +1724,7 @@ class IKAgentDashboard:
 
         self._level_buttons: dict[str, Any] = {}
         lvl_seg = tk.Frame(self._log_toolbar, bg=THEME["bg_recessed"], padx=2, pady=2)
-        lvl_seg.pack(side=tk.LEFT, padx=(0, 8))
+        lvl_seg.pack(side=tk.LEFT, padx=(0, self._s(8)))
         for lvl_key, lvl_label in [("all", "All"), ("info", "Info"), ("warning", "Warn"), ("error", "Err")]:
             active = lvl_key == self._active_log_level
             btn = self._make_mini_button(
@@ -1548,7 +1735,8 @@ class IKAgentDashboard:
                 hover_bg=THEME["bg_hover"],
                 fg=THEME["text_primary"] if active else THEME["text_muted"],
                 font=(self.ui_font, 8, "bold" if active else "normal"),
-                padx=7,
+                padx=self._s(7),
+                pady=self._s(2),
             )
             btn.pack(side=tk.LEFT, padx=(0, 1))
             self._level_buttons[lvl_key] = btn
@@ -1566,7 +1754,7 @@ class IKAgentDashboard:
             bd=0,
             highlightthickness=0,
             cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        ).pack(side=tk.LEFT, padx=(0, self._s(6)))
 
         self.btn_clear_logs = self._make_mini_button(
             self._log_toolbar,
@@ -1575,8 +1763,8 @@ class IKAgentDashboard:
             bg=THEME["slate"],
             hover_bg=THEME["slate_hover"],
             fg=THEME["text_secondary"],
-            padx=9,
-            pady=3,
+            padx=self._s(9),
+            pady=self._s(2),
         )
         self.btn_clear_logs.pack(side=tk.LEFT)
 
@@ -1584,7 +1772,7 @@ class IKAgentDashboard:
         self._priority_toolbar = tk.Frame(self._context_toolbar_host, bg=THEME["bg_canvas"])
 
         p_seg = tk.Frame(self._priority_toolbar, bg=THEME["bg_recessed"], padx=2, pady=2)
-        p_seg.pack(side=tk.LEFT, padx=(0, 8))
+        p_seg.pack(side=tk.LEFT, padx=(0, self._s(8)))
         self.btn_tab_buildings = self._make_mini_button(
             p_seg,
             text="Buildings",
@@ -1593,6 +1781,8 @@ class IKAgentDashboard:
             hover_bg=THEME["bg_hover"],
             fg=THEME["text_primary"],
             font=(self.ui_font, 8, "bold"),
+            padx=self._s(8),
+            pady=self._s(2),
         )
         self.btn_tab_buildings.pack(side=tk.LEFT, padx=(0, 2))
         self.btn_tab_tasks = self._make_mini_button(
@@ -1602,13 +1792,15 @@ class IKAgentDashboard:
             bg=THEME["bg_recessed"],
             hover_bg=THEME["bg_hover"],
             fg=THEME["text_muted"],
+            padx=self._s(8),
+            pady=self._s(2),
         )
         self.btn_tab_tasks.pack(side=tk.LEFT)
 
         self.entry_priority_search = tk.Entry(
             self._priority_toolbar,
             textvariable=self.priority_search_var,
-            width=18,
+            width=15,
             bg=THEME["bg_input"],
             fg=THEME["text_primary"],
             insertbackground=THEME["text_primary"],
@@ -1616,9 +1808,9 @@ class IKAgentDashboard:
             highlightbackground=THEME["border_strong"],
             highlightcolor=THEME["accent"],
             highlightthickness=1,
-            font=(self.ui_font, 9),
+            font=(self.ui_font, 8),
         )
-        self.entry_priority_search.pack(side=tk.LEFT, padx=(0, 8), ipady=3)
+        self.entry_priority_search.pack(side=tk.LEFT, padx=(0, self._s(8)), ipady=self._s(2))
 
         self.btn_sort_priority = self._make_mini_button(
             self._priority_toolbar,
@@ -1627,8 +1819,8 @@ class IKAgentDashboard:
             bg=THEME["slate"],
             hover_bg=THEME["slate_hover"],
             fg=THEME["text_secondary"],
-            padx=8,
-            pady=3,
+            padx=self._s(8),
+            pady=self._s(2),
         )
         self.btn_sort_priority.pack(side=tk.LEFT)
 
@@ -1657,8 +1849,23 @@ class IKAgentDashboard:
             target.bind("<ButtonRelease-3>", self._on_swipe_end)
 
     def _build_log_page_contents(self, parent: Any) -> None:
+        # Pack footer FIRST at bottom so it is never clipped at medium/compact heights
+        footer = tk.Frame(parent, bg=THEME["bg_surface"], padx=self._s(10), pady=self._s(5))
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Frame(parent, bg=THEME["border"], height=1).pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.log_footer_var = tk.StringVar(value="Watching ik_agent.log + teach_agent.log · 0 lines buffered")
+        tk.Label(
+            footer,
+            textvariable=self.log_footer_var,
+            font=(self.ui_font, 8),
+            fg=THEME["text_muted"],
+            bg=THEME["bg_surface"],
+            anchor="w",
+        ).pack(side=tk.LEFT)
+
         console_row = tk.Frame(parent, bg=THEME["bg_recessed"])
-        console_row.pack(fill=tk.BOTH, expand=True)
+        console_row.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         self.log_box = tk.Text(
             console_row,
@@ -1668,10 +1875,11 @@ class IKAgentDashboard:
             selectbackground=THEME["bg_selected"],
             selectforeground=THEME["text_primary"],
             font=(self.mono_font, 9),
+            height=10,
             relief=tk.FLAT,
             bd=0,
-            padx=12,
-            pady=10,
+            padx=self._s(10),
+            pady=self._s(8),
             wrap=tk.WORD,
             state=tk.DISABLED,
         )
@@ -1692,27 +1900,30 @@ class IKAgentDashboard:
         self.log_box.tag_configure("warning", foreground="#FBBF24")
         self.log_box.tag_configure("error", foreground="#F87171")
 
-        footer = tk.Frame(parent, bg=THEME["bg_surface"], padx=12, pady=5)
-        footer.pack(fill=tk.X)
-        self.log_footer_var = tk.StringVar(value="Watching ik_agent.log · 0 lines buffered")
+    def _build_priority_page_contents(self, parent: Any) -> None:
+        # Pack footer FIRST at bottom so it is never clipped at medium/compact heights
+        footer = tk.Frame(parent, bg=THEME["bg_surface"], padx=self._s(10), pady=self._s(5))
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Frame(parent, bg=THEME["border"], height=1).pack(side=tk.BOTTOM, fill=tk.X)
+
         tk.Label(
             footer,
-            textvariable=self.log_footer_var,
+            textvariable=self.priority_detail_var,
             font=(self.ui_font, 8),
             fg=THEME["text_muted"],
             bg=THEME["bg_surface"],
             anchor="w",
         ).pack(side=tk.LEFT)
 
-    def _build_priority_page_contents(self, parent: Any) -> None:
         table_row = tk.Frame(parent, bg=THEME["bg_recessed"])
-        table_row.pack(fill=tk.BOTH, expand=True)
+        table_row.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         columns = ("rank", "name", "score", "meter", "status")
         self.priority_tree = ttk.Treeview(
             table_row,
             columns=columns,
             show="headings",
+            height=8,
             style="Dark.Treeview",
             selectmode="browse",
         )
@@ -1722,11 +1933,11 @@ class IKAgentDashboard:
         self.priority_tree.heading("meter", text="Priority Weight", anchor="center")
         self.priority_tree.heading("status", text="Status / Cooldown", anchor="w")
 
-        self.priority_tree.column("rank", width=48, minwidth=40, stretch=False, anchor="center")
-        self.priority_tree.column("name", width=210, minwidth=140, stretch=True, anchor="w")
-        self.priority_tree.column("score", width=74, minwidth=64, stretch=False, anchor="e")
-        self.priority_tree.column("meter", width=118, minwidth=90, stretch=False, anchor="center")
-        self.priority_tree.column("status", width=210, minwidth=130, stretch=True, anchor="w")
+        self.priority_tree.column("rank", width=self._s(44), minwidth=self._s(36), stretch=False, anchor="center")
+        self.priority_tree.column("name", width=self._s(195), minwidth=self._s(130), stretch=True, anchor="w")
+        self.priority_tree.column("score", width=self._s(70), minwidth=self._s(58), stretch=False, anchor="e")
+        self.priority_tree.column("meter", width=self._s(112), minwidth=self._s(88), stretch=False, anchor="center")
+        self.priority_tree.column("status", width=self._s(200), minwidth=self._s(120), stretch=True, anchor="w")
 
         self.priority_tree.tag_configure("score_high", foreground="#4ADE80")
         self.priority_tree.tag_configure("score_mid", foreground="#60A5FA")
@@ -1745,17 +1956,6 @@ class IKAgentDashboard:
         self.priority_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.priority_tree.bind("<<TreeviewSelect>>", self._on_priority_row_selected)
-
-        footer = tk.Frame(parent, bg=THEME["bg_surface"], padx=12, pady=5)
-        footer.pack(fill=tk.X)
-        tk.Label(
-            footer,
-            textvariable=self.priority_detail_var,
-            font=(self.ui_font, 8),
-            fg=THEME["text_muted"],
-            bg=THEME["bg_surface"],
-            anchor="w",
-        ).pack(side=tk.LEFT)
 
     def _on_swipe_start(self, evt: Any) -> None:
         self._swipe_start_x = float(evt.x_root)
@@ -1883,14 +2083,7 @@ class IKAgentDashboard:
             highlightbackground=THEME["border_strong"],
             highlightthickness=1,
         )
-        try:
-            bx = self._vision_box.winfo_rootx()
-            by = self._vision_box.winfo_rooty() + self._vision_box.winfo_height() + 4
-            popup.geometry(f"274x{min(280, 32 + len(VISION_MODELS) * 26)}+{bx}+{by}")
-        except Exception:
-            pass
-
-        head = tk.Frame(popup, bg=THEME["bg_header"], padx=8, pady=4)
+        head = tk.Frame(popup, bg=THEME["bg_header"], padx=self._s(8), pady=self._s(4))
         head.pack(fill=tk.X)
         tk.Label(
             head,
@@ -1905,7 +2098,7 @@ class IKAgentDashboard:
             mid = spec["id"]
             is_sel = mid == current_id
             row_bg = THEME["bg_selected"] if is_sel else THEME["bg_surface"]
-            item = tk.Frame(popup, bg=row_bg, padx=6, pady=2)
+            item = tk.Frame(popup, bg=row_bg, padx=self._s(6), pady=self._s(2))
             item.pack(fill=tk.X)
 
             lbl_btn = tk.Button(
@@ -1921,6 +2114,8 @@ class IKAgentDashboard:
                 bd=0,
                 highlightthickness=0,
                 anchor="w",
+                padx=self._s(4),
+                pady=self._s(2),
                 cursor="hand2",
             )
             lbl_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -1946,10 +2141,28 @@ class IKAgentDashboard:
                 bd=0,
                 highlightthickness=0,
                 width=3,
+                pady=self._s(2),
                 state=dl_state,
                 cursor="hand2" if dl_state == tk.NORMAL else "arrow",
             )
-            dl_btn.pack(side=tk.RIGHT)
+            dl_btn.pack(side=tk.RIGHT, padx=(self._s(6), 0))
+
+        # Auto-measure exact DPI-scaled width & height after packing all items
+        try:
+            popup.update_idletasks()
+            bx = int(self._vision_box.winfo_rootx())
+            by = int(self._vision_box.winfo_rooty()) + int(self._vision_box.winfo_height()) + self._s(3)
+            pop_w = max(int(self._vision_box.winfo_width()), int(popup.winfo_reqwidth()) + self._s(8), self._s(276))
+            pop_h = int(popup.winfo_reqheight()) + self._s(4)
+            scr_w = int(self.root.winfo_screenwidth())
+            scr_h = int(self.root.winfo_screenheight())
+            if bx + pop_w > scr_w - 8:
+                bx = max(8, scr_w - pop_w - 8)
+            if by + pop_h > scr_h - 32:
+                by = max(8, int(self._vision_box.winfo_rooty()) - pop_h - self._s(3))
+            popup.geometry(f"{pop_w}x{pop_h}+{bx}+{by}")
+        except Exception:
+            pass
 
         try:
             popup.bind("<FocusOut>", lambda _e: self._safe_after(120, self._close_vision_dropdown))
@@ -2405,7 +2618,11 @@ class IKAgentDashboard:
                 adb_msg = try_auto_connect_adb(port)
                 self._safe_after(0, lambda m=adb_msg: self._apply_adb_feedback(m))
 
-                py_exe = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
+                py_exe = (
+                    sys.executable
+                    if is_frozen_bundle()
+                    else (VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable)
+                )
                 cmd = build_bot_command(
                     py_exe=py_exe,
                     use_vision=use_vision,
@@ -2466,11 +2683,15 @@ class IKAgentDashboard:
             self.btn_learner.configure(text="👁  Start Gameplay Learner")
             self.append_log("[UI] Stopped Background Gameplay Learner.")
         else:
-            py_exe = VENV_PYTHONW if os.path.exists(VENV_PYTHONW) else sys.executable
+            py_exe = (
+                sys.executable
+                if is_frozen_bundle()
+                else (VENV_PYTHONW if os.path.exists(VENV_PYTHONW) else sys.executable)
+            )
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             try:
                 self.teach_proc = subprocess.Popen(
-                    [py_exe, TEACH_SCRIPT],
+                    build_learner_command(py_exe),
                     cwd=BASE_DIR,
                     creationflags=flags,
                 )
@@ -2499,10 +2720,14 @@ class IKAgentDashboard:
 
         def worker() -> None:
             try:
-                py_exe = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
+                py_exe = (
+                    sys.executable
+                    if is_frozen_bundle()
+                    else (VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable)
+                )
                 flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
                 subprocess.run(
-                    [py_exe, "-c", "from brain_lock import reset_brain; reset_brain()"],
+                    build_reset_brain_command(py_exe),
                     cwd=BASE_DIR,
                     check=True,
                     creationflags=flags,
@@ -2810,7 +3035,43 @@ class IKAgentDashboard:
         self.root.destroy()
 
 
+def dispatch_worker_mode(argv: list[str] | None = None) -> bool:
+    """
+    Executes bundled bot/learner/reset workers when launched from a standalone
+    PyInstaller .exe without requiring Python to be installed on the user's PC.
+    Returns True if a worker mode handled execution, False for normal GUI startup.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        return False
+
+    mode = args[0]
+    if mode not in ("--worker-bot", "--worker-learner", "--worker-reset-brain"):
+        return False
+
+    if BASE_DIR not in sys.path:
+        sys.path.insert(0, BASE_DIR)
+    if os.path.isdir(BASE_DIR):
+        os.chdir(BASE_DIR)
+
+    if mode == "--worker-reset-brain":
+        import brain_lock as _brain_lock  # type: ignore
+
+        _brain_lock.reset_brain()
+        return True
+
+    script_path = BOT_SCRIPT if mode == "--worker-bot" else TEACH_SCRIPT
+    if not os.path.exists(script_path):
+        raise FileNotFoundError(f"Bundled worker script missing: {script_path}")
+
+    sys.argv = [script_path, *args[1:]]
+    runpy.run_path(script_path, run_name="__main__")
+    return True
+
+
 def main() -> None:
+    if dispatch_worker_mode():
+        return
     if tk is None:
         raise RuntimeError("Tkinter is required to launch the IK-Agent desktop UI.")
     _enable_windows_dpi_awareness()

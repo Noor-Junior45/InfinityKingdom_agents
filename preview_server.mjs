@@ -89,7 +89,7 @@ const server = http.createServer((req, res) => {
       const iconBytes = fs.readFileSync(path.join(__dirname, "assets", "ik_agent.png"));
       res.writeHead(200, {
         "Content-Type": "image/png",
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": "no-cache",
       });
       return res.end(iconBytes);
     } catch {

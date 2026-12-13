@@ -230,6 +230,18 @@ class _FakeRoot(_FakeWidget):
     def focus_force(self):
         pass
 
+    def update_idletasks(self):
+        pass
+
+    def winfo_reqwidth(self):
+        return 820
+
+    def winfo_screenwidth(self):
+        return 1920
+
+    def winfo_screenheight(self):
+        return 1080
+
 
 class _FakeStyle:
     def __init__(self, _root=None):
@@ -252,6 +264,8 @@ def _make_fake_tk_modules():
         BOTH="both",
         LEFT="left",
         RIGHT="right",
+        TOP="top",
+        BOTTOM="bottom",
         END="end",
         FLAT="flat",
         WORD="word",
@@ -301,11 +315,45 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(app.sanitize_vision_model("   "), "moondream")
 
     def test_build_bot_command(self):
-        cmd_vis = app.build_bot_command("/venv/python", True, "moondream", reset_first=False)
+        cmd_vis = app.build_bot_command("/venv/python", True, "moondream", reset_first=False, frozen=False)
         self.assertEqual(cmd_vis, ["/venv/python", app.BOT_SCRIPT, "--vision-model", "moondream"])
 
-        cmd_no_vis = app.build_bot_command("/venv/python", False, "moondream", reset_first=True)
+        cmd_no_vis = app.build_bot_command("/venv/python", False, "moondream", reset_first=True, frozen=False)
         self.assertEqual(cmd_no_vis, ["/venv/python", app.BOT_SCRIPT, "--reset-brain", "--no-vision"])
+
+    def test_frozen_standalone_bundle_commands_and_dispatch(self):
+        exe = r"C:\Apps\IK-Agent\IK-Agent.exe"
+        self.assertEqual(
+            app.build_bot_command(exe, True, "qwen2.5vl:7b", reset_first=True, frozen=True),
+            [exe, "--worker-bot", "--reset-brain", "--vision-model", "qwen2.5vl:7b"],
+        )
+        self.assertEqual(
+            app.build_learner_command(exe, frozen=True),
+            [exe, "--worker-learner"],
+        )
+        self.assertEqual(
+            app.build_reset_brain_command(exe, frozen=True),
+            [exe, "--worker-reset-brain"],
+        )
+
+        # In frozen mode, ensure_environment_ready skips venv/pip creation
+        msgs = []
+        with mock.patch.object(app, "is_frozen_bundle", return_value=True), mock.patch(
+            "subprocess.run"
+        ) as mock_run:
+            result = app.ensure_environment_ready(status_callback=msgs.append)
+            self.assertEqual(result, sys.executable)
+            mock_run.assert_not_called()
+            self.assertTrue(any("Standalone" in m for m in msgs))
+
+        # Worker dispatcher ignores normal GUI invocation and routes --worker-bot cleanly
+        self.assertFalse(app.dispatch_worker_mode([]))
+        self.assertFalse(app.dispatch_worker_mode(["--unknown-flag"]))
+        with mock.patch("runpy.run_path") as mock_run_path:
+            handled = app.dispatch_worker_mode(["--worker-bot", "--no-vision"])
+            self.assertTrue(handled)
+            mock_run_path.assert_called_once_with(app.BOT_SCRIPT, run_name="__main__")
+            self.assertEqual(sys.argv, [app.BOT_SCRIPT, "--no-vision"])
 
     def test_extract_stats_handles_all_seven_keys_and_bad_values(self):
         brain = {
@@ -488,6 +536,11 @@ class TestDashboardJourneys(unittest.TestCase):
 
         # Allow daemon bootstrap thread to complete
         time.sleep(0.15)
+
+        # 0. Verify equal Start/Stop button widths, non-overlapping sliding toggle, and centered medium window
+        self.assertEqual(dash.btn_start_bot._width, dash.btn_stop_bot._width)
+        self.assertGreaterEqual(dash.view_toggle._width, 200)
+        self.assertIn("+", root.config.get("geometry", ""))
 
         # 1. Verify stats strip populated from brain_lock snapshot
         self.assertEqual(dash.stat_vars["cycles"].get(), "42")

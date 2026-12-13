@@ -1,6 +1,20 @@
 # Infinity Kingdom Agent (IK-Agent): Autonomous Self-Learning Bot
 
-**Infinity Kingdom Agent** is a 1-click autonomous farming and self-learning automation agent for **Infinity Kingdom** (`com.gtarcade.ioe.global`) running on **BlueStacks**. Designed so anyone can download the repository and start farming immediately, it combines a **Desktop Control Panel (`app.py`)**, **OpenCV template matching**, **RapidOCR (ONNX)**, **clamped Q-score priority learning (`agent_brain.json`)**, **background Imitation Learning (`teach_agent.py`)**, and **local Ollama Vision ("Eyes")** for intelligent recovery.
+**Infinity Kingdom Agent** is a 1-click autonomous farming and self-learning automation agent for **Infinity Kingdom** (`com.gtarcade.ioe.global`) running on **BlueStacks**. Designed so anyone can download the desktop app directly from **GitHub Releases** and start farming immediately, it combines a **Desktop Control Panel (`IK-Agent.exe` / `app.py`)**, **OpenCV template matching**, **RapidOCR (ONNX)**, **clamped Q-score priority learning (`agent_brain.json`)**, **background Imitation Learning (`teach_agent.py`)**, and **local Ollama Vision ("Eyes")** for intelligent recovery.
+
+---
+
+## Download for Windows (No Python Required)
+
+[![Download Latest Release](https://img.shields.io/github/v/release/Noor-Junior45/InfinityKingdom_agents?label=Download%20IK-Agent%20for%20Windows&style=for-the-badge&color=16A34A)](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest)
+
+1. Go to the **[GitHub Releases page](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest)**.
+2. Under **Assets**, download either:
+   * **`IK-Agent-Setup-x64.exe`** *(Recommended)* — Double-click to install with a standard Windows Setup Wizard (creates Start Menu & Desktop shortcuts + clean Uninstaller).
+   * **`IK-Agent-Windows-x64.zip`** *(Portable)* — Unzip anywhere and double-click **`IK-Agent.exe`** (no installation or Python required).
+3. Open **BlueStacks** (with ADB enabled below) and click **▶ Start Bot**.
+
+> **Windows SmartScreen note:** Since open-source builds are unsigned, Windows may show *"Windows protected your PC"* on first run. Click **More info → Run anyway** (or verify the file hash against `SHA256SUMS.txt` on the release page).
 
 ---
 
@@ -114,11 +128,17 @@ wscript.exe .\start_auto_learner.vbs
 .\venv\Scripts\python.exe learn_from_video.py gameplay.mp4 --model moondream
 ```
 
-### 7. Build a Standalone Windows `.exe` Release (Optional)
+### 7. Publish a New Downloadable App Release on GitHub (Automated)
+
+This repository includes a **GitHub Actions** workflow (`.github/workflows/release-windows.yml`) that automatically compiles both **`IK-Agent-Setup-x64.exe`** and **`IK-Agent-Windows-x64.zip`** in the cloud and publishes them to your **GitHub Releases** page:
 
 ```powershell
-.\build_desktop_exe.bat
+# Tag a version and push — GitHub builds and publishes the .exe & .zip automatically
+git tag v1.0.0
+git push origin v1.0.0
 ```
+
+*(You can also trigger a build manually anytime from GitHub → **Actions → Build & Publish Windows Desktop Release → Run workflow**, or build locally on Windows with `.\build_desktop_exe.bat`.)*
 
 ### 8. Stop All Running Bot & Learner Processes
 
@@ -132,6 +152,8 @@ taskkill /F /IM python.exe /IM pythonw.exe
 
 ```text
 InfinityKingdom_agents/
+├── .github/workflows/
+│   └── release-windows.yml       # Auto-builds Setup .exe + Portable .zip on GitHub Releases
 ├── assets/
 │   ├── ik_agent.ico              # Windows desktop shortcut & app icon
 │   └── ik_agent.png              # Cross-platform app icon
@@ -140,6 +162,8 @@ InfinityKingdom_agents/
 ├── docs/
 │   ├── Adb_on.png                # BlueStacks Advanced ADB toggle guide
 │   └── Setting_menu.png          # BlueStacks Settings button guide
+├── installer/
+│   └── IK-Agent-Setup.iss        # Inno Setup Windows wizard installer script
 ├── templates/                    # Cropped 1920x1080 UI reference icons
 │   ├── alliance_help.png
 │   ├── attack_btn.png
@@ -159,11 +183,12 @@ InfinityKingdom_agents/
 │   ├── train_tab.png
 │   ├── upgrade_btn.png
 │   └── world_btn.png
-├── app.py                        # 1-click Tkinter desktop dashboard & auto-installer
+├── app.py                        # 1-click Tkinter desktop dashboard & frozen worker runner
+├── IK-Agent.spec                 # PyInstaller standalone Windows bundle spec
 ├── Install_IK_Agent.bat          # Windows 1-click installer & Desktop shortcut creator
 ├── Install_IK_Agent.sh           # macOS / Linux installer & launcher
 ├── Launch_IK_Agent.bat           # Double-click console-less Windows launcher
-├── build_desktop_exe.bat         # PyInstaller standalone Windows .exe builder
+├── build_desktop_exe.bat         # Local standalone Windows .exe & .zip builder
 ├── bot.py                        # Main autonomous RL + OCR + OpenCV + Vision loop
 ├── teach_agent.py                # Silent background ADB touch-stream learner
 ├── learn_from_video.py           # Offline gameplay video analyzer via Ollama Vision
