@@ -829,9 +829,11 @@ def build_progress_rows(
     """
     Progress Log core table builder (see docs/PROGRESS_LOG_SPEC.md).
 
-    Merges all 15 buildings (#1-#15) and 7 tasks (#16-#22) in fixed numbered order
-    (BUILDING_FIXED_ORDER + TASK_FIXED_ORDER). Rows are NEVER re-sorted when timers
-    start/finish or RL priority scores change.
+    Merges all 15 buildings and 7 tasks into one table with default active-first sorting:
+    - Currently upgrading buildings and active tasks float to the top (soonest finishing first).
+    - Remaining idle/cooldown/blocked buildings and tasks follow in canonical order
+      (BUILDING_FIXED_ORDER + TASK_FIXED_ORDER).
+    - Row numbers (#1, #2, #3, ...) are dynamically assigned from the top based on current order.
     """
     if not brain:
         return []
@@ -854,10 +856,10 @@ def build_progress_rows(
             task_names.append(str(extra))
 
     rows: list[dict[str, Any]] = []
-    idx = 0
+    base_idx = 0
 
     for name in building_names:
-        idx += 1
+        base_idx += 1
         try:
             score = round(float(b_scores.get(name, 0.0)), 2)
         except (TypeError, ValueError):
@@ -883,7 +885,8 @@ def build_progress_rows(
 
         rows.append(
             {
-                "rank": idx,
+                "rank": base_idx,
+                "_base_order": base_idx,
                 "kind": "building",
                 "name": name,
                 "score": score,
@@ -905,7 +908,7 @@ def build_progress_rows(
         )
 
     for name in task_names:
-        idx += 1
+        base_idx += 1
         try:
             score = round(float(t_scores.get(name, 0.0)), 2)
         except (TypeError, ValueError):
@@ -919,7 +922,8 @@ def build_progress_rows(
 
         rows.append(
             {
-                "rank": idx,
+                "rank": base_idx,
+                "_base_order": base_idx,
                 "kind": "task",
                 "name": name,
                 "score": score,
@@ -939,6 +943,19 @@ def build_progress_rows(
                 "eta_text": t_eta,
             }
         )
+
+    # Default sort: active/upgrading buildings & tasks first (soonest remaining first),
+    # followed by remaining items in canonical order; dynamically re-number from #1.
+    rows.sort(
+        key=lambda r: (
+            0 if r["timer_active"] else 1,
+            r["timer_remaining_sec"] if r["timer_active"] else 0,
+            r["_base_order"],
+        )
+    )
+    for display_idx, row in enumerate(rows, start=1):
+        row["rank"] = display_idx
+        row.pop("_base_order", None)
 
     return rows
 

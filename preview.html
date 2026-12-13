@@ -1525,10 +1525,10 @@
       }
 
       const rows = [];
-      let idx = 0;
+      let baseIdx = 0;
 
       for (const name of buildingNames) {
-        idx += 1;
+        baseIdx += 1;
         const score = Number(bScores[name] || 0);
         const [tier, cls] = scoreTier(score);
         const timer = formatTimerRemaining(activeTimers[name]);
@@ -1545,17 +1545,32 @@
         } else if (prereqs.length) {
           statusText = `Needs ${prereqs.slice(0, 2).join(", ")}${prereqs.length > 2 ? "…" : ""}`;
         }
-        rows.push({ rank: idx, kind: "building", name, score, tier, rowClass, statusText, cdActive, cdLabel, prereqs, timer });
+        rows.push({ rank: baseIdx, baseOrder: baseIdx, kind: "building", name, score, tier, rowClass, statusText, cdActive, cdLabel, prereqs, timer });
       }
 
       for (const name of taskNames) {
-        idx += 1;
+        baseIdx += 1;
         const score = Number(tScores[name] || 0);
         const [tier, cls] = scoreTier(score);
         const timer = formatTimerRemaining(activeTimers[name]);
         const statusText = timer.active ? `Active · ${timer.eta}` : "Ready";
         const rowClass = timer.active ? "score-upgrading" : cls;
-        rows.push({ rank: idx, kind: "task", name, score, tier, rowClass, statusText, cdActive: false, cdLabel: "Ready", prereqs: [], timer });
+        rows.push({ rank: baseIdx, baseOrder: baseIdx, kind: "task", name, score, tier, rowClass, statusText, cdActive: false, cdLabel: "Ready", prereqs: [], timer });
+      }
+
+      // Default sort: active/upgrading buildings & tasks on top (soonest remaining first),
+      // then remaining idle items in canonical order; dynamically number #1, #2, #3... from top.
+      rows.sort((a, b) => {
+        const aAct = a.timer.active ? 0 : 1;
+        const bAct = b.timer.active ? 0 : 1;
+        if (aAct !== bAct) return aAct - bAct;
+        if (aAct === 0 && a.timer.rem !== b.timer.rem) return a.timer.rem - b.timer.rem;
+        return a.baseOrder - b.baseOrder;
+      });
+      let idx = 0;
+      for (const r of rows) {
+        idx += 1;
+        r.rank = idx;
       }
 
       const learnedEvents = buildUniqueLearnedEvents(state.brain.learned_events, rows);

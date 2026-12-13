@@ -740,6 +740,39 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertIn("Academy", snap["active_timers"])
                     self.assertIn("Wall", snap["active_timers"])
 
+    def test_progress_rows_default_active_first_sorting_and_dynamic_numbering(self):
+        """Active buildings AND active tasks float to #1, #2, #3... (soonest first), then idle items follow."""
+        now = 20000.0
+        brain = {
+            "building_scores": {name: 5.0 for name in app.BUILDING_FIXED_ORDER},
+            "task_scores": {name: 5.0 for name in app.TASK_FIXED_ORDER},
+            "active_timers": {
+                # Task finishing soonest -> must become #1!
+                "Train Troops": {"started_at": now - 600, "ends_at": now + 300, "duration": 900},
+                # Building finishing second -> must become #2!
+                "Academy": {"started_at": now - 1000, "ends_at": now + 900, "duration": 1900},
+                # Task finishing third -> must become #3!
+                "Academy Research": {"started_at": now - 400, "ends_at": now + 1500, "duration": 1900},
+            },
+        }
+        rows = app.build_progress_rows(brain, now=now)
+        self.assertEqual([r["rank"] for r in rows], list(range(1, len(rows) + 1)))
+        self.assertEqual([r["name"] for r in rows[:5]], ["Train Troops", "Academy", "Academy Research", "Castle", "Wall"])
+        self.assertEqual(rows[0]["rank"], 1)
+        self.assertEqual(rows[1]["rank"], 2)
+        self.assertEqual(rows[2]["rank"], 3)
+        self.assertEqual(rows[3]["rank"], 4)
+
+        # When no timers are active, canonical order starts with #1 Castle .. #16 Alliance Help
+        idle_rows = app.build_progress_rows(
+            {"building_scores": brain["building_scores"], "task_scores": brain["task_scores"], "active_timers": {}},
+            now=now,
+        )
+        self.assertEqual(idle_rows[0]["name"], "Castle")
+        self.assertEqual(idle_rows[0]["rank"], 1)
+        self.assertEqual(idle_rows[15]["name"], "Alliance Help")
+        self.assertEqual(idle_rows[15]["rank"], 16)
+
 
 # --- Strict Constraints Static Audit ---
 
@@ -881,25 +914,25 @@ class TestDashboardJourneys(unittest.TestCase):
             vals = dash.priority_tree.item(cid, "values")
             self.assertNotIn("Recently Learned", str(vals[1]))
 
-        # Row #1 is always Castle (fixed number order, NOT re-sorted even though Academy has an active timer!)
+        # Row #1 is Academy (active timer floats to top and is dynamically numbered #1!)
         first_vals = dash.priority_tree.item(children[0], "values")
         self.assertEqual(first_vals[0], "#1")
-        self.assertEqual(first_vals[1], "Castle")
-        self.assertEqual(first_vals[4], "Needs Wall")
+        self.assertEqual(first_vals[1], "Academy")
+        self.assertIn("%", first_vals[3])
+        self.assertTrue(first_vals[4].startswith("Upgrading · Done "))
 
-        # Row #3 is Academy with its active timer & progress bar
-        third_vals = dash.priority_tree.item(children[2], "values")
-        self.assertEqual(third_vals[0], "#3")
-        self.assertEqual(third_vals[1], "Academy")
-        self.assertIn("%", third_vals[3])
-        self.assertTrue(third_vals[4].startswith("Upgrading · Done "))
+        # Row #2 is Castle (first idle building follows active rows in canonical order)
+        second_vals = dash.priority_tree.item(children[1], "values")
+        self.assertEqual(second_vals[0], "#2")
+        self.assertEqual(second_vals[1], "Castle")
+        self.assertEqual(second_vals[4], "Needs Wall")
 
         # Row #16 is the first merged task (Alliance Help)
         task1_vals = dash.priority_tree.item(children[15], "values")
         self.assertEqual(task1_vals[0], "#16")
         self.assertEqual(task1_vals[1], "Alliance Help")
 
-        # Last rows continue numbering (#23, #24) with guaranteed unique names (never duplicating #2 Wall or #18 Train Troops)
+        # Last rows continue numbering (#23, #24) with guaranteed unique names (never duplicating Wall or Train Troops)
         all_rendered_names = [
             str(dash.priority_tree.item(cid, "values")[1]).replace("  NEW", "").strip().lower()
             for cid in children
@@ -914,8 +947,8 @@ class TestDashboardJourneys(unittest.TestCase):
         self.assertEqual(learned2_vals[0], "#24")
         self.assertEqual(learned2_vals[1], "Train Troops-2  NEW")
 
-        # Select Castle row -> detail footer updates with prerequisites
-        dash.priority_tree.selection_set(children[0])
+        # Select Castle row (#2) -> detail footer updates with prerequisites
+        dash.priority_tree.selection_set(children[1])
         dash._on_priority_row_selected()
         self.assertIn("Prereqs: Wall", dash.priority_detail_var.get())
 

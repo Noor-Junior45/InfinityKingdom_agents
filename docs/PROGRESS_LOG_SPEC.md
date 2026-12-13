@@ -13,22 +13,22 @@ A player running `IK-Agent` in the background should be able to glance at the **
 
 ---
 
-## 2. Fixed Numbered Table Layout (`#1`–`#22` + `#23+`)
+## 2. Active-First Default Sorting & Dynamic Top Numbering (`#1`, `#2`, `#3`... + `#23+`)
 
 The **Progress Log** merges buildings, tasks, and learned events into **one unified table** with 5 columns:
 
 | Column | Purpose |
 | :--- | :--- |
-| **`#`** | Fixed row number (`#1`–`#15` buildings, `#16`–`#22` tasks, `#23+` learned entries). Never put `NEW` in this column. |
-| **`Building / Task`** | Fixed canonical name for `#1`–`#22`. For `#23+`, displays the unique name followed immediately by the **`NEW`** badge (between the name and `Timer`). |
+| **`#`** | Dynamic sequential row number starting at `#1`, `#2`, `#3`... from the top based on current order (`#1`–`#22` buildings/tasks, `#23+` learned entries). Never put `NEW` in this column. |
+| **`Building / Task`** | Canonical name for buildings and tasks. For `#23+`, displays the unique name followed immediately by the **`NEW`** badge (between the name and `Timer`). |
 | **`Timer`** | Live ticking countdown (`01:01:25`, `13m 55s`, `1d 01:00`) for active items, `—` when idle, or `HH:MM` learned timestamp for `#23+`. |
 | **`Progress`** | Live completion bar + `%` (`███████░░░ 77%` in Tkinter / sky-blue fill bar in web preview) for active timers, `—` when idle, or `Learned` pill for `#23+`. |
 | **`Status / Cooldown`** | `Upgrading · Done HH:MM`, `Active · Done HH:MM`, `Cooldown MMm SSs`, `Needs <Prereq>`, `Ready`, or the learned note (`Needed by Castle (+2.5)`). |
 
-### Why Rows `#1`–`#22` Are Never Re-Sorted
-- Every core building (`#1 Castle` through `#15 Iron Mine`) and core task (`#16 Alliance Help` through `#22 Gnome Hunting`) keeps a **permanent row number** (`BUILDING_FIXED_ORDER` and `TASK_FIXED_ORDER` in `app.py` and `preview.html`).
-- Even when `#3 Academy` starts upgrading or its RL priority score changes, it stays at `#3` so muscle memory and visual scanning never jump around.
-- There are intentionally **no** Buildings/Tasks sub-tabs, **no** search bar, **no** sort button, and **no** `Recently Learned` divider heading row.
+### Default Sorting & Dynamic Numbering Rules
+- **Active items always float to the top**: Any currently upgrading building (e.g., `Academy`, `Spearmen Barracks`) OR active task (e.g., `Train Troops`, `Academy Research`) automatically moves to the top, ordered by shortest remaining timer first (tie-broken by canonical order).
+- **Dynamic `#1, #2, #3...` numbering**: Numbers are NOT fixed to specific building IDs—whatever is currently active at the top (even a task!) gets `#1`, `#2`, `#3`, etc., and idle buildings (`Castle` → `Iron Mine`) + idle tasks (`Alliance Help` → `Gnome Hunting`) follow immediately after in their clean canonical order.
+- There are intentionally **no** Buildings/Tasks sub-tabs, **no** search bar, **no** manual sort button, and **no** `Recently Learned` divider heading row.
 
 ---
 
@@ -94,6 +94,7 @@ python3 -m unittest test_app.py -v
 
 Key tests verifying these invariants in `test_app.py`:
 - `test_bot_green_bar_timer_detection_rejects_idle_castle_and_clears_stale`: Verifies green progress bar detection, rejection of idle Castle/Farm/Research cost durations, newly started left-fill green bar detection, and clearing stale Castle timers.
+- `test_progress_rows_default_active_first_sorting_and_dynamic_numbering`: Verifies active buildings and active tasks float to `#1`, `#2`, `#3`... (soonest first) and return to canonical `#1 Castle`..`#16 Alliance Help` order when idle.
 - `test_timer_formatting_progress_bar_and_learned_rows`: Verifies timer formatting, progress bars, `Wall-2` / `Gate Wall` / `Wall-3` / `Academy-2` / `Train Troops-2` unique naming, and identical-event collapsing.
 - `test_brain_lock_active_timers_and_learned_events_whitelist_and_speedup`: Verifies OCR junk rejection, speedup preservation, `Gate Wall` isolation from `building_scores`, and zero-duplicate `learned_events` storage.
-- `test_full_dashboard_lifecycle_stats_priorities_logs_and_controls`: Verifies `Progress Log` toggle label, absence of removed tabs/search/sort/checkbox widgets, fixed `#1`–`#22` ordering, `#23+` unique names with `NEW`, and `OFFLINE` red status badge when stopped.
+- `test_full_dashboard_lifecycle_stats_priorities_logs_and_controls`: Verifies `Progress Log` toggle label, absence of removed tabs/search/sort/checkbox widgets, active-first dynamic `#1`–`#22` ordering, `#23+` unique names with `NEW`, and `OFFLINE` red status badge when stopped.
