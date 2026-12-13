@@ -8,18 +8,30 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Runtime brain state, logs, PID & lock files
+# Runtime brain state, UI prefs, logs, PID & lock files
 agent_brain.json
+launcher_config.json
 *.log
 *.pid
 *.lock
 *.tmp
 
-# Temporary debug screenshots & old memory files
-screen_check.png
+# Desktop packaging artifacts
+build/
+dist/
+*.spec
+
+# Temporary old memory files
 memory.json
 
 # IDE / OS files
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Never ignore image files (.png, .jpg, .jpeg, .webp, .gif)
+!*.png
+!*.jpg
+!*.jpeg
+!*.webp
+!*.gif

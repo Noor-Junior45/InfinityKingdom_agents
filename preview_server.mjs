@@ -1,0 +1,121 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const HOST = "0.0.0.0";
+
+const PREVIEW_HTML_PATH = path.join(__dirname, "preview.html");
+const DEFAULT_BRAIN_PATH = path.join(__dirname, "agent_brain.default.json");
+
+function readDefaultBrain() {
+  try {
+    const raw = fs.readFileSync(DEFAULT_BRAIN_PATH, "utf-8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return parsed;
+    }
+  } catch {
+    // Fall through to embedded fallback schema
+  }
+  return {
+    building_scores: {
+      Castle: 10.0,
+      Wall: 8.5,
+      Academy: 8.0,
+      "Spearmen Barracks": 7.5,
+      "Cavalry Barracks": 7.5,
+      "Bowmen Barracks": 7.5,
+      "Shieldmen Barracks": 7.5,
+      Hospital: 6.5,
+      "Training Ground": 6.0,
+      "Dragon Cave": 6.0,
+      Warehouse: 4.0,
+      Farm: 2.5,
+      Sawmill: 2.5,
+      Quarry: 2.5,
+      "Iron Mine": 2.5,
+    },
+    task_scores: {
+      "Alliance Help": 10.0,
+      "Collect Troops": 9.5,
+      "Train Troops": 9.0,
+      "Academy Research": 8.5,
+      "Heal Wounded": 8.0,
+      "Resource Gathering": 7.5,
+      "Gnome Hunting": 7.0,
+    },
+    prerequisites: {},
+    cooldowns: {},
+    stats: {
+      upgrades_started: 0,
+      troops_trained: 0,
+      research_started: 0,
+      healing_cycles: 0,
+      resources_farmed: 0,
+      gnomes_hunted: 0,
+      cycles: 0,
+    },
+  };
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+
+  if (req.method === "GET" && url.pathname === "/healthz") {
+    return sendJson(res, 200, { ok: true, service: "ik-agent-preview" });
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/brain") {
+    return sendJson(res, 200, readDefaultBrain());
+  }
+
+  if (req.method === "GET" && url.pathname === "/assets/ik_agent.png") {
+    try {
+      const iconBytes = fs.readFileSync(path.join(__dirname, "assets", "ik_agent.png"));
+      res.writeHead(200, {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=3600",
+      });
+      return res.end(iconBytes);
+    } catch {
+      res.writeHead(404);
+      return res.end();
+    }
+  }
+
+  if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+    try {
+      const html = fs.readFileSync(PREVIEW_HTML_PATH, "utf-8");
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      return res.end(html);
+    } catch {
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      return res.end("Preview file missing.");
+    }
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not Found");
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`IK-Agent Control Panel preview listening on http://${HOST}:${PORT}`);
+});

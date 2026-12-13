@@ -1,0 +1,1734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IK-Agent Control Panel — Infinity Kingdom</title>
+  <meta name="description" content="Modern dark-mode desktop launcher UI and live interactive preview for IK-Agent (Infinity Kingdom autonomous farming & learning agent)." />
+  <meta property="og:title" content="IK-Agent Control Panel — Infinity Kingdom" />
+  <meta property="og:description" content="Modern dark-mode desktop launcher UI and live interactive preview for IK-Agent (Infinity Kingdom autonomous farming & learning agent)." />
+  <link rel="icon" type="image/png" href="/assets/ik_agent.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@700;800&family=IBM+Plex+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-canvas: #111319;
+      --bg-header: #181C25;
+      --bg-surface: #161A23;
+      --bg-recessed: #0B0D13;
+      --bg-input: #1D2230;
+      --bg-hover: #232A3B;
+      --bg-selected: #1E3150;
+      --border: #232938;
+      --border-strong: #333D52;
+      --text-primary: #F8FAFC;
+      --text-secondary: #CBD5E1;
+      --text-muted: #7C8BA1;
+      --green: #16A34A;
+      --green-hover: #1BB855;
+      --green-border: #22C55E;
+      --red: #DC2626;
+      --red-hover: #EF4444;
+      --red-border: #F87171;
+      --blue: #2563EB;
+      --blue-hover: #3B82F6;
+      --blue-border: #60A5FA;
+      --sky: #0284C7;
+      --sky-hover: #0EA5E9;
+      --sky-border: #38BDF8;
+      --slate: #283244;
+      --slate-hover: #334155;
+      --slate-border: #475569;
+      --disabled-bg: #1A1F2B;
+      --disabled-border: #262D3D;
+      --disabled-fg: #556278;
+      --success: #22C55E;
+      --success-soft: #11291D;
+      --warning: #F59E0B;
+      --warning-soft: #2B2213;
+      --danger: #EF4444;
+      --danger-soft: #2C161A;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: #090B10;
+      color: var(--text-primary);
+      font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .mono {
+      font-family: "IBM Plex Mono", "Consolas", monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Full-bleed responsive desktop frame centered neatly */
+    .stage {
+      min-height: 100vh;
+      display: flex;
+      align-items: stretch;
+      justify-content: center;
+      padding: 18px;
+    }
+
+    .window-shell {
+      width: 100%;
+      max-width: 1040px;
+      min-height: calc(100vh - 36px);
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    /* Row 1: Header Bar */
+    header.topbar {
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-family: "Baloo 2", "Baloo", "Plus Jakarta Sans", sans-serif;
+      font-size: 21px;
+      font-weight: 800;
+      letter-spacing: 0.01em;
+      line-height: 1.15;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .status-badge {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 6px 12px;
+      border-radius: 5px;
+      white-space: nowrap;
+    }
+
+    .status-ready { background: var(--success-soft); color: var(--success); }
+    .status-active { background: var(--success-soft); color: var(--success); }
+    .status-stopped { background: #1F2430; color: var(--text-muted); }
+    .status-warn { background: var(--warning-soft); color: var(--warning); }
+
+    /* Main Workspace Body */
+    main.body {
+      flex: 1;
+      padding: 14px 20px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 0;
+    }
+
+    /* Row 2: Compact Inline Settings Bar */
+    .settings-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .settings-left {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      flex: 1;
+    }
+
+    .field-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .field-label {
+      font-size: 13px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    input.text-input {
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      color: var(--text-primary);
+      padding: 6px 10px;
+      font-size: 13px;
+      height: 34px;
+      transition: border-color 140ms ease, background-color 140ms ease;
+    }
+
+    input.text-input:focus {
+      outline: none;
+      border-color: var(--blue-border);
+      background: #22293A;
+    }
+
+    input.text-input:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    input.port-input { width: 78px; }
+
+    /* Compact Ollama Vision Agent Dropdown + Inline Download Box */
+    .vision-picker {
+      position: relative;
+      display: inline-flex;
+      align-items: stretch;
+      height: 34px;
+      width: 248px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      transition: border-color 140ms ease, opacity 140ms ease;
+    }
+
+    .vision-picker:focus-within,
+    .vision-picker.open {
+      border-color: var(--blue-border);
+    }
+
+    .vision-picker.disabled {
+      opacity: 0.45;
+      pointer-events: none;
+    }
+
+    .vision-trigger {
+      flex: 1;
+      min-width: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      padding: 0 8px 0 9px;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 11px;
+      text-align: left;
+    }
+
+    .vision-trigger-text {
+      display: flex;
+      align-items: baseline;
+      gap: 4px;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    .vision-name {
+      font-weight: 600;
+      color: var(--text-primary);
+      font-size: 11px;
+    }
+
+    .vision-ram {
+      color: var(--text-muted);
+      font-size: 10.5px;
+      font-family: "IBM Plex Mono", monospace;
+    }
+
+    .vision-chevron {
+      width: 12px;
+      height: 12px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+      transition: transform 150ms ease;
+    }
+
+    .vision-picker.open .vision-chevron {
+      transform: rotate(180deg);
+    }
+
+    .vision-dl-btn {
+      width: 34px;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 255, 255, 0.03);
+      border: none;
+      border-left: 1px solid var(--border-strong);
+      border-radius: 0 5px 5px 0;
+      color: var(--sky-border);
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease;
+      font-size: 10px;
+      font-weight: 700;
+      font-family: "IBM Plex Mono", monospace;
+    }
+
+    .vision-dl-btn:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.14);
+      color: #FFFFFF;
+    }
+
+    .vision-dl-btn.installed {
+      color: var(--success);
+      background: rgba(34, 197, 94, 0.09);
+      cursor: default;
+    }
+
+    .vision-dl-btn.downloading {
+      color: var(--warning);
+      background: rgba(245, 158, 11, 0.1);
+      cursor: wait;
+    }
+
+    .vision-menu {
+      position: absolute;
+      top: calc(100% + 5px);
+      left: 0;
+      width: 286px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.6);
+      z-index: 40;
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .vision-picker.open .vision-menu {
+      display: flex;
+    }
+
+    .vision-menu-head {
+      padding: 6px 10px;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--text-muted);
+    }
+
+    .vision-menu-list {
+      max-height: 244px;
+      overflow-y: auto;
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .vision-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 7px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background-color 110ms ease;
+    }
+
+    .vision-option:hover {
+      background: var(--bg-hover);
+    }
+
+    .vision-option.selected {
+      background: var(--bg-selected);
+    }
+
+    .vision-opt-info {
+      display: flex;
+      align-items: baseline;
+      gap: 5px;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    .vision-opt-name {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .vision-opt-ram {
+      font-size: 10px;
+      color: var(--text-muted);
+      font-family: "IBM Plex Mono", monospace;
+    }
+
+    .vision-opt-dl {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      min-width: 26px;
+      height: 22px;
+      padding: 0 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-recessed);
+      color: var(--sky-border);
+      cursor: pointer;
+      flex-shrink: 0;
+      font-size: 10px;
+      font-family: "IBM Plex Mono", monospace;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+
+    .vision-opt-dl:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--sky-border);
+      color: #FFFFFF;
+    }
+
+    .vision-opt-dl.installed {
+      border-color: rgba(34, 197, 94, 0.35);
+      background: var(--success-soft);
+      color: var(--success);
+      cursor: default;
+    }
+
+    .vision-opt-dl.downloading {
+      border-color: rgba(245, 158, 11, 0.4);
+      background: var(--warning-soft);
+      color: var(--warning);
+      cursor: wait;
+    }
+
+    label.check-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    label.check-wrap input[type="checkbox"] {
+      accent-color: var(--blue-hover);
+      width: 15px;
+      height: 15px;
+      cursor: pointer;
+    }
+
+    /* High-Craft Buttons (Upgraded Quality + Clean Disabled State) */
+    button.btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 9px 18px;
+      cursor: pointer;
+      white-space: nowrap;
+      position: relative;
+      transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease, box-shadow 140ms ease;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 6px rgba(0, 0, 0, 0.25);
+    }
+
+    button.btn:active:not(:disabled) {
+      transform: translateY(1px);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+    }
+
+    button.btn:focus-visible {
+      outline: 2px solid var(--blue-border);
+      outline-offset: 2px;
+    }
+
+    button.btn:disabled {
+      background: var(--disabled-bg) !important;
+      border-color: var(--disabled-border) !important;
+      color: var(--disabled-fg) !important;
+      box-shadow: none !important;
+      cursor: not-allowed;
+    }
+
+    .btn-green {
+      background: linear-gradient(180deg, #1DB954 0%, #159442 100%);
+      border-color: var(--green-border);
+      color: #FFFFFF;
+    }
+    .btn-green:hover:not(:disabled) {
+      background: linear-gradient(180deg, #22CA5E 0%, #17A34A 100%);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 4px 12px rgba(22, 163, 74, 0.28);
+    }
+
+    .btn-red {
+      background: linear-gradient(180deg, #E53535 0%, #C51F1F 100%);
+      border-color: var(--red-border);
+      color: #FFFFFF;
+    }
+    .btn-red:hover:not(:disabled) {
+      background: linear-gradient(180deg, #F04444 0%, #D42626 100%);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.2), 0 4px 12px rgba(220, 38, 38, 0.28);
+    }
+    #btnStopBot:disabled {
+      background: linear-gradient(180deg, #B91C1C 0%, #991B1B 100%) !important;
+      border-color: #DC2626 !important;
+      color: #FEE2E2 !important;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 2px 6px rgba(185, 28, 28, 0.22) !important;
+      opacity: 0.9;
+    }
+    #btnStartBot,
+    #btnStopBot {
+      width: 142px;
+      min-width: 142px;
+      padding-left: 14px;
+      padding-right: 14px;
+    }
+
+    .btn-sky {
+      background: linear-gradient(180deg, #0EA5E9 0%, #027DBB 100%);
+      border-color: var(--sky-border);
+      color: #FFFFFF;
+    }
+    .btn-sky:hover:not(:disabled) {
+      background: linear-gradient(180deg, #22B4F5 0%, #038DD1 100%);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 4px 12px rgba(2, 132, 199, 0.28);
+    }
+
+    .btn-blue {
+      background: linear-gradient(180deg, #3474F6 0%, #2157D5 100%);
+      border-color: var(--blue-border);
+      color: #FFFFFF;
+    }
+    .btn-blue:hover:not(:disabled) {
+      background: linear-gradient(180deg, #4382FF 0%, #2762E6 100%);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 4px 12px rgba(37, 99, 235, 0.3);
+    }
+
+    .btn-slate {
+      background: linear-gradient(180deg, #313D52 0%, #252F40 100%);
+      border-color: var(--slate-border);
+      color: var(--text-primary);
+    }
+    .btn-slate:hover:not(:disabled) {
+      background: linear-gradient(180deg, #3B4961 0%, #2C374C 100%);
+    }
+
+    .btn-sm {
+      padding: 6px 12px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+
+    /* Row 3: Action Buttons Row */
+    .actions-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .actions-row .spacer { flex: 1; }
+
+    /* Row 4: Compact Live Stats Strip */
+    .stats-bar {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .stats-line {
+      font-size: 12px;
+      color: var(--text-secondary);
+      letter-spacing: 0.01em;
+    }
+
+    .stats-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .sync-label {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* Row 5: Single-Row Sliding Switcher + Contextual Tools */
+    .switcher-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: nowrap;
+      min-height: 36px;
+    }
+
+    .switcher-left {
+      display: flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+
+    /* Animated Sliding Pill Switch */
+    .slide-switch {
+      position: relative;
+      display: inline-grid;
+      grid-template-columns: 1fr 1fr;
+      width: 244px;
+      height: 34px;
+      background: var(--bg-recessed);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 3px;
+      user-select: none;
+      touch-action: pan-y;
+      flex-shrink: 0;
+    }
+
+    .slide-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: calc(50% - 3px);
+      height: calc(100% - 6px);
+      background: linear-gradient(180deg, #3474F6 0%, #2157D5 100%);
+      border: 1px solid var(--blue-border);
+      border-radius: 6px;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+    }
+
+    .slide-switch[data-view="priority"] .slide-thumb {
+      transform: translateX(100%);
+    }
+
+    .slide-opt {
+      position: relative;
+      z-index: 1;
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      border-radius: 6px;
+      transition: color 180ms ease;
+      white-space: nowrap;
+    }
+
+    .slide-opt.active { color: #FFFFFF; }
+    .slide-opt:hover:not(.active) { color: var(--text-secondary); }
+
+    /* Contextual Toolbar Controls */
+    .context-tools {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      flex-wrap: nowrap;
+      min-width: 0;
+    }
+
+    .context-tools.hidden { display: none; }
+
+    .mini-seg {
+      display: inline-flex;
+      background: var(--bg-recessed);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .mini-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 4px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .mini-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .mini-btn.active { background: var(--bg-selected); color: var(--text-primary); }
+
+    input.mini-search {
+      height: 29px;
+      width: 154px;
+      font-size: 12px;
+      padding: 4px 9px;
+    }
+
+    /* Row 6: Full-Width Horizontal Sliding Viewport (One View at a Time) */
+    .slide-viewport {
+      flex: 1;
+      min-height: 360px;
+      background: var(--bg-recessed);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      touch-action: pan-y;
+    }
+
+    .slide-track {
+      display: flex;
+      flex-direction: row;
+      width: 200%;
+      flex: 1;
+      min-height: 0;
+      transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform;
+    }
+
+    .slide-track.dragging { transition: none; }
+
+    .slide-page {
+      flex: 0 0 50%;
+      width: 50%;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .log-console {
+      flex: 1;
+      padding: 12px 14px;
+      overflow-y: auto;
+      max-height: calc(100vh - 340px);
+      min-height: 320px;
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .log-line { word-break: break-word; }
+    .log-ts { color: var(--text-muted); margin-right: 6px; }
+    .log-info { color: #E2E8F0; }
+    .log-system { color: #60A5FA; }
+    .log-success { color: #4ADE80; }
+    .log-warning { color: #FBBF24; }
+    .log-error { color: #F87171; }
+
+    .table-scroll {
+      flex: 1;
+      overflow-y: auto;
+      max-height: calc(100vh - 340px);
+      min-height: 320px;
+    }
+
+    table.priority-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    table.priority-table thead th {
+      position: sticky;
+      top: 0;
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 11px;
+      font-weight: 700;
+      text-align: left;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      z-index: 1;
+    }
+
+    table.priority-table th.num, table.priority-table td.num { text-align: right; }
+    table.priority-table th.center, table.priority-table td.center { text-align: center; }
+
+    table.priority-table tbody tr {
+      border-bottom: 1px solid rgba(35, 41, 56, 0.6);
+      cursor: pointer;
+      transition: background-color 100ms ease;
+    }
+
+    table.priority-table tbody tr:hover { background: var(--bg-hover); }
+    table.priority-table tbody tr.selected { background: var(--bg-selected); }
+    table.priority-table tbody td { padding: 8px 12px; white-space: nowrap; }
+
+    .score-high { color: #4ADE80; }
+    .score-mid { color: #60A5FA; }
+    .score-low { color: #CBD5E1; }
+    .score-neg { color: #F87171; }
+    .score-cooldown { color: #FBBF24; }
+    .text-muted-cell { color: var(--text-muted); }
+
+    .page-footer {
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border);
+      padding: 7px 14px;
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .page-footer > span:first-child {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .page-footer > span:last-child {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    /* Dark Scrollbar */
+    .log-console::-webkit-scrollbar, .table-scroll::-webkit-scrollbar { width: 9px; }
+    .log-console::-webkit-scrollbar-track, .table-scroll::-webkit-scrollbar-track { background: var(--bg-recessed); }
+    .log-console::-webkit-scrollbar-thumb, .table-scroll::-webkit-scrollbar-thumb {
+      background: #2B3447;
+      border-radius: 5px;
+    }
+    .log-console::-webkit-scrollbar-thumb:hover, .table-scroll::-webkit-scrollbar-thumb:hover { background: #3D4B66; }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 14, 0.74);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+
+    .modal-backdrop.open { display: flex; }
+
+    .modal-dialog {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 20px 22px;
+      width: 100%;
+      max-width: 420px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+    }
+
+    .modal-dialog.modal-wide { max-width: 580px; }
+
+    .modal-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 8px;
+    }
+
+    .modal-body {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-bottom: 16px;
+    }
+
+    .checklist-box {
+      background: var(--bg-recessed);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 14px;
+    }
+
+    .checklist-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .checklist-row:last-child { border-bottom: none; }
+
+    .checklist-title { font-size: 12px; font-weight: 700; color: var(--text-primary); }
+    .checklist-desc { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+    .checklist-desc.ok { color: var(--success); }
+
+    .setup-hint { font-size: 11px; color: var(--text-muted); margin-bottom: 12px; }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .modal-actions-spread {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="window-shell">
+      <!-- Row 1: Header Bar -->
+      <header class="topbar">
+        <div class="brand-group">
+          <img src="/assets/ik_agent.png" alt="IK-Agent icon" class="brand-icon" />
+          <span class="brand-title">Infinity Kingdom Agent</span>
+        </div>
+        <div class="header-right">
+          <span id="statusBadge" class="status-badge status-ready">READY</span>
+        </div>
+      </header>
+
+      <main class="body">
+        <!-- Row 2: Inline Settings Row -->
+        <section class="settings-row" aria-label="ADB and Vision settings">
+          <div class="settings-left">
+            <div class="field-group">
+              <label for="adbPortInput" class="field-label">ADB Port:</label>
+              <input id="adbPortInput" type="text" class="text-input port-input mono" value="5555" />
+            </div>
+            <label class="check-wrap">
+              <input id="useVisionCheck" type="checkbox" checked />
+              <span>Ollama Vision Eyes</span>
+            </label>
+            <div id="visionPicker" class="vision-picker">
+              <input id="visionModelInput" type="hidden" value="moondream" />
+              <button id="visionDropdownBtn" type="button" class="vision-trigger" aria-haspopup="listbox" aria-expanded="false" title="Select Ollama vision agent">
+                <span id="visionSelectedLabel" class="vision-trigger-text">
+                  <span class="vision-name">Moondream</span>
+                  <span class="vision-ram">- 4GB RAM</span>
+                </span>
+                <svg class="vision-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="4 6 8 10 12 6"></polyline>
+                </svg>
+              </button>
+              <button id="btnDownloadVision" type="button" class="vision-dl-btn" title="Download selected vision agent (ollama pull)" aria-label="Download selected vision agent">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M8 2.5v7.5"></path>
+                  <polyline points="4.75 7.25 8 10.5 11.25 7.25"></polyline>
+                  <path d="M2.5 12.5v.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-.5"></path>
+                </svg>
+              </button>
+              <div id="visionDropdownMenu" class="vision-menu" role="listbox" aria-label="Available Ollama vision agents">
+                <div class="vision-menu-head">
+                  <span>Ollama Vision Agents</span>
+                  <span id="visionInstalledCount" class="mono">0 downloaded</span>
+                </div>
+                <div id="visionOptionList" class="vision-menu-list"></div>
+              </div>
+            </div>
+          </div>
+          <button id="btnConnectAdb" type="button" class="btn btn-blue btn-sm">Connect BlueStacks ADB</button>
+        </section>
+
+        <!-- Row 3: Action Buttons Row -->
+        <section class="actions-row" aria-label="Primary bot controls">
+          <button id="btnStartBot" type="button" class="btn btn-green">▶  Start Bot</button>
+          <button id="btnStopBot" type="button" class="btn btn-red" disabled>■  Stop Bot</button>
+          <button id="btnToggleLearner" type="button" class="btn btn-sky">👁  Start Gameplay Learner</button>
+          <span class="spacer"></span>
+          <button id="btnResetBrain" type="button" class="btn btn-slate">↺  Reset Brain</button>
+        </section>
+
+        <!-- Row 4: Compact Live Stats Strip -->
+        <section class="stats-bar" aria-label="Live brain statistics">
+          <div id="statsLine" class="stats-line mono">Cycles: 0  |  Upgrades: 0  |  Troops: 0  |  Research: 0  |  Heals: 0  |  Farmed: 0  |  Gnomes: 0</div>
+          <div class="stats-right">
+            <span id="statsSync" class="sync-label mono">Synced --:--:--</span>
+            <button id="btnRefreshBrain" type="button" class="btn btn-slate btn-sm">Refresh</button>
+          </div>
+        </section>
+
+        <!-- Row 5: Single-Row Sliding Toggle + Contextual Controls -->
+        <section class="switcher-row" aria-label="View switcher and active panel tools">
+          <div class="switcher-left">
+            <div id="slideSwitch" class="slide-switch" data-view="logs" role="tablist" aria-label="Switch between Live Logs and Priority Viewer">
+              <div class="slide-thumb" aria-hidden="true"></div>
+              <button id="optLogs" type="button" role="tab" aria-selected="true" class="slide-opt active">Live Logs</button>
+              <button id="optPriority" type="button" role="tab" aria-selected="false" class="slide-opt">Priority Viewer</button>
+            </div>
+          </div>
+
+          <!-- Log Controls (same row, no duplicate log-source switchers) -->
+          <div id="logTools" class="context-tools">
+            <div class="mini-seg" role="group" aria-label="Log level filter">
+              <button type="button" class="mini-btn active" data-level="all">All</button>
+              <button type="button" class="mini-btn" data-level="info">Info</button>
+              <button type="button" class="mini-btn" data-level="warning">Warn</button>
+              <button type="button" class="mini-btn" data-level="error">Err</button>
+            </div>
+            <label class="check-wrap" style="font-size:12px;">
+              <input id="autoScrollCheck" type="checkbox" checked />
+              <span>Auto-scroll</span>
+            </label>
+            <button id="btnClearLogs" type="button" class="btn btn-slate btn-sm">Clear</button>
+          </div>
+
+          <!-- Priority Controls (same row) -->
+          <div id="priorityTools" class="context-tools hidden">
+            <div class="mini-seg" role="tablist" aria-label="Priority category">
+              <button id="tabBuildings" type="button" role="tab" aria-selected="true" class="mini-btn active">Buildings</button>
+              <button id="tabTasks" type="button" role="tab" aria-selected="false" class="mini-btn">Tasks</button>
+            </div>
+            <input id="prioritySearch" type="text" class="text-input mini-search" placeholder="Filter buildings..." aria-label="Filter priorities" />
+            <button id="btnSortPriority" type="button" class="btn btn-slate btn-sm">Sort: High → Low</button>
+          </div>
+        </section>
+
+        <!-- Row 6: Full-Width Horizontal Sliding Viewport (One View at a Time) -->
+        <section id="slideViewport" class="slide-viewport" aria-label="Active workspace view">
+          <div id="slideTrack" class="slide-track">
+            <!-- Slide 1: Live Logs -->
+            <div class="slide-page" aria-label="Live Logs Panel">
+              <div id="logBox" class="log-console mono" role="log" aria-live="polite"></div>
+              <div class="page-footer">
+                <span id="logFooter">Watching ik_agent.log · 0 lines buffered</span>
+                <span>Tip: Swipe left or click Priority Viewer to inspect Q-scores</span>
+              </div>
+            </div>
+
+            <!-- Slide 2: Priority Viewer -->
+            <div class="slide-page" aria-label="Priority Viewer Panel">
+              <div class="table-scroll">
+                <table class="priority-table">
+                  <thead>
+                    <tr>
+                      <th class="center" style="width:52px">#</th>
+                      <th id="colNameHeader">Building</th>
+                      <th class="num" style="width:82px">Score</th>
+                      <th class="center" style="width:128px">Priority Weight</th>
+                      <th id="colStatusHeader">Status / Cooldown</th>
+                    </tr>
+                  </thead>
+                  <tbody id="priorityBody"></tbody>
+                </table>
+              </div>
+              <div class="page-footer">
+                <span id="priorityDetail">Loading priorities from agent_brain.default.json...</span>
+                <span>Tip: Swipe right or click Live Logs to return</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Reset Brain Modal -->
+  <div id="resetModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="resetModalTitle">
+    <div class="modal-dialog">
+      <h3 id="resetModalTitle" class="modal-title">Reset Brain</h3>
+      <p class="modal-body">Reset agent_brain.json back to default priorities from agent_brain.default.json and zero all stats?</p>
+      <div class="modal-actions">
+        <button id="btnCancelReset" type="button" class="btn btn-slate btn-sm">Cancel</button>
+        <button id="btnConfirmReset" type="button" class="btn btn-red btn-sm">Reset Brain</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const VISION_MODELS = [
+      { id: "moondream", name: "Moondream", ram: "4GB RAM", size: "1.7 GB" },
+      { id: "qwen2.5vl:3b", name: "Qwen2.5-VL 3B", ram: "8GB RAM", size: "3.2 GB" },
+      { id: "llava:7b", name: "LLaVA 7B", ram: "8GB RAM", size: "4.7 GB" },
+      { id: "minicpm-v", name: "MiniCPM-V", ram: "8GB RAM", size: "5.5 GB" },
+      { id: "qwen2.5vl:7b", name: "Qwen2.5-VL 7B", ram: "16GB RAM", size: "6.0 GB" },
+      { id: "llama3.2-vision:11b", name: "Llama 3.2 Vision", ram: "16GB RAM", size: "7.9 GB" },
+      { id: "gemma3:12b", name: "Gemma 3 Vision", ram: "16GB RAM", size: "8.1 GB" },
+      { id: "llava:13b", name: "LLaVA 13B", ram: "16GB RAM", size: "8.0 GB" },
+      { id: "qwen2.5vl:32b", name: "Qwen2.5-VL 32B", ram: "32GB RAM", size: "21.0 GB" },
+    ];
+
+    const DOWNLOAD_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5"></path><polyline points="4.75 7.25 8 10.5 11.25 7.25"></polyline><path d="M2.5 12.5v.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-.5"></path></svg>`;
+    const CHECK_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.5 11.5 12.5 4.5"></polyline></svg>`;
+
+    const STAT_DEFS = [
+      ["cycles", "Cycles"],
+      ["upgrades_started", "Upgrades"],
+      ["troops_trained", "Troops"],
+      ["research_started", "Research"],
+      ["healing_cycles", "Heals"],
+      ["resources_farmed", "Farmed"],
+      ["gnomes_hunted", "Gnomes"],
+    ];
+
+    const state = {
+      defaultBrain: null,
+      brain: null,
+      botRunning: false,
+      botTimer: null,
+      learnerRunning: false,
+      activeView: "logs",
+      priorityTab: "buildings",
+      sortMode: "score_desc",
+      selectedName: null,
+      logLevel: "all",
+      logs: [],
+      selectedVisionModel: "moondream",
+      downloadedVisionModels: new Set(),
+      downloadingVisionModels: new Map(),
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function nowStamp() {
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+
+    function timeOnly() {
+      return nowStamp().split(" ")[1];
+    }
+
+    function sanitizePort(raw) {
+      const s = String(raw || "").trim();
+      if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        if (n >= 1 && n <= 65535) return [String(n), true];
+      }
+      return ["5555", false];
+    }
+
+    function sanitizeModel(raw) {
+      const s = String(raw || "").trim();
+      if (!s || s.startsWith("-") || !/^[A-Za-z0-9._:/-]{1,64}$/.test(s)) return "moondream";
+      return s;
+    }
+
+    function scoreBar(score) {
+      const clamped = Math.max(-5, Math.min(10, Number(score) || 0));
+      const filled = Math.max(0, Math.min(8, Math.round(((clamped + 5) / 15) * 8)));
+      return "█".repeat(filled) + "░".repeat(8 - filled);
+    }
+
+    function scoreTier(score) {
+      if (score >= 8.0) return ["High", "score-high"];
+      if (score >= 4.5) return ["Medium", "score-mid"];
+      if (score >= 0.0) return ["Low", "score-low"];
+      return ["Penalized", "score-neg"];
+    }
+
+    function formatCooldown(expirySec) {
+      if (!expirySec) return [false, "Ready"];
+      const rem = Math.floor(expirySec - Date.now() / 1000);
+      if (rem <= 0) return [false, "Ready"];
+      const mins = Math.floor(rem / 60);
+      const secs = rem % 60;
+      return [true, mins > 0 ? `Cooldown ${mins}m ${String(secs).padStart(2, "0")}s` : `Cooldown ${secs}s`];
+    }
+
+    function classifyLog(line) {
+      const up = line.toUpperCase();
+      if (up.includes("[ERROR]") || up.includes("FAILED") || up.includes("EXCEPTION")) return "error";
+      if (up.includes("[WARNING]") || up.includes("[WARN]") || up.includes("COOLDOWN")) return "warning";
+      if (up.includes("[LEARNED") || up.includes("UPGRADE STARTED") || up.includes("CONNECTED TO") || up.includes("READY")) return "success";
+      if (up.includes("[UI]") || up.includes("[ADB]") || up.includes("[SETUP]")) return "system";
+      return "info";
+    }
+
+    function appendLog(line, source = "bot") {
+      const formatted = source === "learner" && !line.includes("[LEARNER]")
+        ? line.replace(/(\[INFO\]|\[WARNING\]|\[ERROR\])/, "[LEARNER]")
+        : line;
+      const entry = { text: formatted, level: classifyLog(formatted) };
+      state.logs.push(entry);
+      if (state.logs.length > 2000) state.logs.shift();
+      renderLogs();
+    }
+
+    function filterLogs(entries) {
+      if (state.logLevel === "all") return entries;
+      if (state.logLevel === "info") return entries.filter((e) => ["info", "success", "system"].includes(e.level));
+      return entries.filter((e) => e.level === state.logLevel);
+    }
+
+    function renderLogs() {
+      const box = $("logBox");
+      const all = state.logs;
+      const visible = filterLogs(all);
+      box.innerHTML = "";
+      for (const entry of visible) {
+        const div = document.createElement("div");
+        div.className = "log-line";
+        const m = entry.text.match(/^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(.*)$/);
+        if (m) {
+          const ts = document.createElement("span");
+          ts.className = "log-ts";
+          ts.textContent = m[1];
+          const msg = document.createElement("span");
+          msg.className = `log-${entry.level}`;
+          msg.textContent = m[2];
+          div.append(ts, msg);
+        } else {
+          const msg = document.createElement("span");
+          msg.className = `log-${entry.level}`;
+          msg.textContent = entry.text;
+          div.append(msg);
+        }
+        box.append(div);
+      }
+      if ($("autoScrollCheck").checked) box.scrollTop = box.scrollHeight;
+      $("logFooter").textContent = state.logLevel === "all"
+        ? `Watching ik_agent.log + teach_agent.log · ${all.length} lines buffered`
+        : `Watching ik_agent.log + teach_agent.log · ${visible.length} of ${all.length} lines (${state.logLevel})`;
+    }
+
+    function renderStats() {
+      const stats = (state.brain && state.brain.stats) || {};
+      const parts = STAT_DEFS.map(([k, label]) => `${label}: ${Number(stats[k] || 0).toLocaleString()}`);
+      $("statsLine").textContent = parts.join("  |  ");
+      $("statsSync").textContent = `Synced ${timeOnly()}`;
+    }
+
+    function renderPriorities() {
+      const tbody = $("priorityBody");
+      tbody.innerHTML = "";
+      if (!state.brain) return;
+
+      const isBuildings = state.priorityTab === "buildings";
+      $("colNameHeader").textContent = isBuildings ? "Building" : "Task";
+      $("colStatusHeader").textContent = isBuildings ? "Status / Cooldown" : "Priority Tier";
+
+      const rawMap = isBuildings ? state.brain.building_scores : state.brain.task_scores;
+      const entries = Object.entries(rawMap || {}).map(([name, sc]) => ({ name, score: Number(sc) }));
+      entries.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name));
+      const rankMap = new Map(entries.map((e, i) => [e.name, i + 1]));
+
+      const query = $("prioritySearch").value.trim().toLowerCase();
+      let rows = entries.map((e) => {
+        const [tier, cls] = scoreTier(e.score);
+        if (isBuildings) {
+          const prereqs = (state.brain.prerequisites && state.brain.prerequisites[e.name]) || [];
+          const [cdActive, cdLabel] = formatCooldown(state.brain.cooldowns && state.brain.cooldowns[e.name]);
+          let statusText = "Ready";
+          let rowClass = cls;
+          if (cdActive) {
+            statusText = cdLabel;
+            rowClass = "score-cooldown";
+          } else if (prereqs.length) {
+            statusText = `Needs ${prereqs.slice(0, 2).join(", ")}${prereqs.length > 2 ? "…" : ""}`;
+          }
+          return { rank: rankMap.get(e.name), name: e.name, score: e.score, tier, rowClass, statusText, cdActive, cdLabel, prereqs };
+        }
+        return { rank: rankMap.get(e.name), name: e.name, score: e.score, tier, rowClass: cls, statusText: tier, cdActive: false, cdLabel: "Ready", prereqs: [] };
+      });
+
+      if (query) {
+        rows = rows.filter((r) => `${r.name} ${r.statusText} ${r.prereqs.join(" ")}`.toLowerCase().includes(query));
+      }
+
+      if (state.sortMode === "score_asc") {
+        rows.sort((a, b) => (a.score - b.score) || a.name.localeCompare(b.name));
+      } else if (state.sortMode === "name_asc") {
+        rows.sort((a, b) => a.name.localeCompare(b.name));
+      } else {
+        rows.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name));
+      }
+
+      if (!rows.length) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td class="center text-muted-cell">—</td><td class="text-muted-cell">No matching entries</td><td class="num text-muted-cell">—</td><td></td><td class="text-muted-cell">Clear filter</td>`;
+        tbody.append(tr);
+        $("priorityDetail").textContent = "No entries match your current filter.";
+        return;
+      }
+
+      let selectedRow = null;
+      let cdCount = 0;
+      let prereqCount = 0;
+
+      for (const r of rows) {
+        if (r.cdActive) cdCount++;
+        if (r.prereqs.length) prereqCount++;
+        const tr = document.createElement("tr");
+        if (r.name === state.selectedName) {
+          tr.classList.add("selected");
+          selectedRow = r;
+        }
+        tr.innerHTML = `
+          <td class="center mono ${r.rowClass}">#${r.rank}</td>
+          <td class="mono ${r.rowClass}">${r.name}</td>
+          <td class="num mono ${r.rowClass}">${r.score.toFixed(2)}</td>
+          <td class="center mono ${r.rowClass}">${scoreBar(r.score)}</td>
+          <td class="mono ${r.rowClass}">${r.statusText}</td>
+        `;
+        tr.addEventListener("click", () => {
+          state.selectedName = r.name;
+          renderPriorities();
+        });
+        tbody.append(tr);
+      }
+
+      if (selectedRow) {
+        $("priorityDetail").textContent = isBuildings
+          ? `${selectedRow.name} · Score ${selectedRow.score.toFixed(2)} (${selectedRow.tier}) · ${selectedRow.cdLabel} · Prereqs: ${selectedRow.prereqs.length ? selectedRow.prereqs.join(", ") : "None"}`
+          : `${selectedRow.name} · Score ${selectedRow.score.toFixed(2)} (${selectedRow.tier} priority)`;
+      } else {
+        $("priorityDetail").textContent = isBuildings
+          ? `${rows.length} buildings · ${cdCount} on cooldown · ${prereqCount} with prerequisites (select a row for details)`
+          : `${rows.length} tasks ranked by learned RL priority [-5.00 to 10.00]`;
+      }
+    }
+
+    function setActiveView(view) {
+      if (view !== "logs" && view !== "priority") return;
+      state.activeView = view;
+      $("slideSwitch").dataset.view = view;
+      $("optLogs").classList.toggle("active", view === "logs");
+      $("optLogs").setAttribute("aria-selected", String(view === "logs"));
+      $("optPriority").classList.toggle("active", view === "priority");
+      $("optPriority").setAttribute("aria-selected", String(view === "priority"));
+
+      $("logTools").classList.toggle("hidden", view !== "logs");
+      $("priorityTools").classList.toggle("hidden", view !== "priority");
+
+      $("slideTrack").style.transform = view === "logs" ? "translateX(0%)" : "translateX(-50%)";
+    }
+
+    // Pointer / Touch Horizontal Swipe Support on Viewport & Toggle Switch
+    function wireSwipeGesture(el, thresholdPx = 48) {
+      let startX = null;
+      let startY = null;
+      let dragging = false;
+
+      el.addEventListener("pointerdown", (e) => {
+        if (e.target.closest("input, button")) return;
+        startX = e.clientX;
+        startY = e.clientY;
+        dragging = true;
+      });
+
+      el.addEventListener("pointermove", (e) => {
+        if (!dragging || startX === null) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+          const base = state.activeView === "logs" ? 0 : -50;
+          const width = $("slideViewport").clientWidth || 800;
+          const deltaPct = Math.max(-50, Math.min(50, (dx / width) * 50));
+          const next = Math.max(-50, Math.min(0, base + deltaPct));
+          $("slideTrack").classList.add("dragging");
+          $("slideTrack").style.transform = `translateX(${next}%)`;
+        }
+      });
+
+      const finish = (e) => {
+        if (!dragging || startX === null) return;
+        const dx = e.clientX - startX;
+        dragging = false;
+        startX = null;
+        startY = null;
+        $("slideTrack").classList.remove("dragging");
+        if (dx <= -thresholdPx) {
+          setActiveView("priority");
+        } else if (dx >= thresholdPx) {
+          setActiveView("logs");
+        } else {
+          setActiveView(state.activeView);
+        }
+      };
+
+      el.addEventListener("pointerup", finish);
+      el.addEventListener("pointercancel", finish);
+    }
+
+    function setBadge(text, cls) {
+      const badge = $("statusBadge");
+      badge.textContent = text;
+      badge.className = `status-badge ${cls}`;
+    }
+
+    function startBot() {
+      if (state.botRunning) return;
+      const [port, valid] = sanitizePort($("adbPortInput").value);
+      if (!valid) {
+        $("adbPortInput").value = port;
+        appendLog(`${nowStamp()} [WARNING] Invalid ADB port entered — using default ${port}.`, "bot");
+      }
+      state.botRunning = true;
+      $("btnStartBot").disabled = true;
+      $("btnStopBot").disabled = false;
+      setBadge("FARMING ACTIVE", "status-active");
+      appendLog(`${nowStamp()} [UI] Started Autonomous Farming Bot.`, "bot");
+      appendLog(`${nowStamp()} [INFO] Connected to 127.0.0.1:${port} (1920x1080) - Agent Ready.`, "bot");
+
+      state.botTimer = setInterval(() => {
+        if (!state.brain) return;
+        state.brain.stats.cycles += 1;
+        state.brain.stats.upgrades_started += 1;
+        state.brain.stats.troops_trained += 2;
+        state.brain.stats.resources_farmed += 1;
+        renderStats();
+        renderPriorities();
+        appendLog(`${nowStamp()} [INFO] Cycle #${state.brain.stats.cycles} complete — Upgrade started on Castle, troops trained.`, "bot");
+      }, 4500);
+    }
+
+    function stopBot() {
+      if (!state.botRunning) return;
+      clearInterval(state.botTimer);
+      state.botTimer = null;
+      state.botRunning = false;
+      $("btnStartBot").disabled = false;
+      $("btnStopBot").disabled = true;
+      setBadge("STOPPED", "status-stopped");
+      appendLog(`${nowStamp()} [UI] Stopped Farming Bot.`, "bot");
+    }
+
+    function toggleLearner() {
+      if (state.learnerRunning) {
+        state.learnerRunning = false;
+        $("btnToggleLearner").textContent = "👁  Start Gameplay Learner";
+        $("btnToggleLearner").className = "btn btn-sky";
+        appendLog(`${nowStamp()} [UI] Stopped Background Gameplay Learner.`, "bot");
+      } else {
+        state.learnerRunning = true;
+        $("btnToggleLearner").textContent = "■  Stop Gameplay Learner";
+        $("btnToggleLearner").className = "btn btn-red";
+        appendLog(`${nowStamp()} [UI] Started Background Gameplay Learner (watching manual play).`, "bot");
+        appendLog(`${nowStamp()} [INFO] Listening to ADB getevent touch stream on 127.0.0.1:5555...`, "learner");
+      }
+    }
+
+    async function init() {
+      const res = await fetch("/api/brain");
+      const data = await res.json();
+      state.defaultBrain = structuredClone(data);
+      state.brain = structuredClone(data);
+      state.brain.stats.cycles = 3;
+      state.brain.prerequisites = { Castle: ["Wall", "Academy"] };
+      state.brain.cooldowns = { Wall: Math.floor(Date.now() / 1000) + 1485 };
+      renderStats();
+      renderPriorities();
+
+      appendLog(`${nowStamp()} [INFO] --- 1. Checking City Claims & Alliance Help ---`, "bot");
+      appendLog(`${nowStamp()} [INFO] --- 2. Checking Building Management (RL Agent) ---`, "bot");
+      appendLog(`${nowStamp()} [INFO] --- 3. Checking Troop Training & Hospital Healing ---`, "bot");
+      appendLog(`${nowStamp()} [INFO] Tapped templates/military_menu.png at (53, 361) [conf: 0.99]`, "bot");
+      appendLog(`${nowStamp()} [INFO] --- 4. Checking Academy Research ---`, "bot");
+      appendLog(`${nowStamp()} [WARNING] Skipping templates/research_menu.png: template larger than screen frame.`, "bot");
+      appendLog(`${nowStamp()} [INFO] --- 5. Checking World Map (Resource Farming & Gnome Hunting) ---`, "bot");
+      appendLog(`${nowStamp()} [INFO] [SMART SLEEP] Shortest builder timer: 3690s. Sleeping 480s...`, "bot");
+      appendLog(`${nowStamp()} [ADB] Connected to 127.0.0.1:5555 via active ADB daemon (port 5037).`, "bot");
+      appendLog(`${nowStamp()} [INFO] Background Gameplay Learner idle. Click Start Gameplay Learner to observe manual taps.`, "learner");
+
+      setInterval(() => {
+        if (state.priorityTab === "buildings") renderPriorities();
+      }, 1000);
+    }
+
+    // Event bindings
+    $("optLogs").addEventListener("click", () => setActiveView("logs"));
+    $("optPriority").addEventListener("click", () => setActiveView("priority"));
+    wireSwipeGesture($("slideViewport"), 52);
+
+    // Allow swiping/dragging directly across the sliding toggle pill
+    (() => {
+      const sw = $("slideSwitch");
+      let sx = null;
+      sw.addEventListener("pointerdown", (e) => { sx = e.clientX; });
+      const endSwipe = (e) => {
+        if (sx === null) return;
+        const dx = e.clientX - sx;
+        sx = null;
+        if (dx >= 24) setActiveView("priority");
+        else if (dx <= -24) setActiveView("logs");
+      };
+      sw.addEventListener("pointerup", endSwipe);
+      sw.addEventListener("pointercancel", () => { sx = null; });
+    })();
+
+    document.addEventListener("keydown", (e) => {
+      if (e.altKey && e.key === "ArrowLeft") setActiveView("logs");
+      if (e.altKey && e.key === "ArrowRight") setActiveView("priority");
+    });
+
+    $("btnStartBot").addEventListener("click", startBot);
+    $("btnStopBot").addEventListener("click", stopBot);
+    $("btnToggleLearner").addEventListener("click", toggleLearner);
+    $("btnRefreshBrain").addEventListener("click", () => {
+      renderStats();
+      renderPriorities();
+      appendLog(`${nowStamp()} [UI] Refreshed agent_brain.json snapshot via brain_lock.load_brain().`, "bot");
+    });
+
+    $("btnConnectAdb").addEventListener("click", () => {
+      const [port, valid] = sanitizePort($("adbPortInput").value);
+      if (!valid) {
+        $("adbPortInput").value = port;
+        appendLog(`${nowStamp()} [WARNING] Invalid ADB port entered — reverted to default ${port}.`, "bot");
+      }
+      const msg = `Connected to 127.0.0.1:${port} via active ADB daemon (port 5037).`;
+      appendLog(`${nowStamp()} [ADB] ${msg}`, "bot");
+    });
+
+    function getVisionModelById(id) {
+      return VISION_MODELS.find((m) => m.id === id) || VISION_MODELS[0];
+    }
+
+    function renderVisionPicker() {
+      const current = getVisionModelById(state.selectedVisionModel);
+      $("visionModelInput").value = current.id;
+      $("visionSelectedLabel").innerHTML = `<span class="vision-name">${current.name}</span><span class="vision-ram">- ${current.ram}</span>`;
+
+      const dlBtn = $("btnDownloadVision");
+      const isInstalled = state.downloadedVisionModels.has(current.id);
+      const pct = state.downloadingVisionModels.get(current.id);
+
+      dlBtn.classList.remove("installed", "downloading");
+      if (isInstalled) {
+        dlBtn.classList.add("installed");
+        dlBtn.innerHTML = CHECK_ICON_SVG;
+        dlBtn.title = `${current.name} is downloaded`;
+        dlBtn.disabled = true;
+      } else if (pct !== undefined) {
+        dlBtn.classList.add("downloading");
+        dlBtn.textContent = `${pct}%`;
+        dlBtn.title = `Downloading ${current.name} (${pct}%)...`;
+        dlBtn.disabled = true;
+      } else {
+        dlBtn.innerHTML = DOWNLOAD_ICON_SVG;
+        dlBtn.title = `Download ${current.name} (${current.size}) via ollama pull ${current.id}`;
+        dlBtn.disabled = false;
+      }
+
+      $("visionInstalledCount").textContent = `${state.downloadedVisionModels.size} downloaded`;
+
+      const list = $("visionOptionList");
+      list.innerHTML = "";
+      for (const m of VISION_MODELS) {
+        const opt = document.createElement("div");
+        opt.className = `vision-option${m.id === current.id ? " selected" : ""}`;
+        opt.setAttribute("role", "option");
+        opt.setAttribute("aria-selected", String(m.id === current.id));
+        opt.dataset.modelId = m.id;
+
+        const info = document.createElement("div");
+        info.className = "vision-opt-info";
+        info.innerHTML = `<span class="vision-opt-name">${m.name}</span><span class="vision-opt-ram">- ${m.ram}</span>`;
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "vision-opt-dl";
+        const mInstalled = state.downloadedVisionModels.has(m.id);
+        const mPct = state.downloadingVisionModels.get(m.id);
+        if (mInstalled) {
+          btn.classList.add("installed");
+          btn.innerHTML = CHECK_ICON_SVG;
+          btn.title = `${m.name} downloaded`;
+          btn.disabled = true;
+        } else if (mPct !== undefined) {
+          btn.classList.add("downloading");
+          btn.textContent = `${mPct}%`;
+          btn.title = `Downloading ${m.name}...`;
+          btn.disabled = true;
+        } else {
+          btn.innerHTML = DOWNLOAD_ICON_SVG;
+          btn.title = `Download ${m.name} (${m.size})`;
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.selectedVisionModel = m.id;
+            startVisionDownload(m.id);
+          });
+        }
+
+        opt.addEventListener("click", () => {
+          state.selectedVisionModel = m.id;
+          closeVisionDropdown();
+          renderVisionPicker();
+        });
+
+        opt.append(info, btn);
+        list.append(opt);
+      }
+    }
+
+    function openVisionDropdown() {
+      if (!$("useVisionCheck").checked) return;
+      $("visionPicker").classList.add("open");
+      $("visionDropdownBtn").setAttribute("aria-expanded", "true");
+    }
+
+    function closeVisionDropdown() {
+      $("visionPicker").classList.remove("open");
+      $("visionDropdownBtn").setAttribute("aria-expanded", "false");
+    }
+
+    function startVisionDownload(modelId) {
+      const m = getVisionModelById(modelId);
+      if (state.downloadedVisionModels.has(m.id) || state.downloadingVisionModels.has(m.id)) return;
+      state.downloadingVisionModels.set(m.id, 5);
+      renderVisionPicker();
+      appendLog(`${nowStamp()} [OLLAMA] Pulling ${m.name} (${m.id} · ${m.size}) — requires ${m.ram}...`, "bot");
+
+      let progress = 5;
+      const timer = setInterval(() => {
+        progress = Math.min(100, progress + 25);
+        if (progress >= 100) {
+          clearInterval(timer);
+          state.downloadingVisionModels.delete(m.id);
+          state.downloadedVisionModels.add(m.id);
+          renderVisionPicker();
+          appendLog(`${nowStamp()} [OLLAMA] Ready: ${m.name} (${m.id}) downloaded successfully.`, "bot");
+        } else {
+          state.downloadingVisionModels.set(m.id, progress);
+          renderVisionPicker();
+        }
+      }, 450);
+    }
+
+    $("visionDropdownBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if ($("visionPicker").classList.contains("open")) closeVisionDropdown();
+      else openVisionDropdown();
+    });
+
+    $("btnDownloadVision").addEventListener("click", (e) => {
+      e.stopPropagation();
+      startVisionDownload(state.selectedVisionModel);
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("#visionPicker")) closeVisionDropdown();
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeVisionDropdown();
+    });
+
+    $("useVisionCheck").addEventListener("change", () => {
+      const enabled = $("useVisionCheck").checked;
+      $("visionPicker").classList.toggle("disabled", !enabled);
+      if (!enabled) closeVisionDropdown();
+    });
+
+    renderVisionPicker();
+
+    $("tabBuildings").addEventListener("click", () => {
+      state.priorityTab = "buildings";
+      state.selectedName = null;
+      $("tabBuildings").classList.add("active");
+      $("tabTasks").classList.remove("active");
+      renderPriorities();
+    });
+
+    $("tabTasks").addEventListener("click", () => {
+      state.priorityTab = "tasks";
+      state.selectedName = null;
+      $("tabTasks").classList.add("active");
+      $("tabBuildings").classList.remove("active");
+      renderPriorities();
+    });
+
+    $("prioritySearch").addEventListener("input", renderPriorities);
+
+    $("btnSortPriority").addEventListener("click", () => {
+      const order = [
+        ["score_desc", "Sort: High → Low"],
+        ["score_asc", "Sort: Low → High"],
+        ["name_asc", "Sort: Name A–Z"],
+      ];
+      const idx = order.findIndex(([k]) => k === state.sortMode);
+      const [nextMode, nextLabel] = order[(idx + 1) % order.length];
+      state.sortMode = nextMode;
+      $("btnSortPriority").textContent = nextLabel;
+      renderPriorities();
+    });
+
+    document.querySelectorAll("[data-level]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.logLevel = btn.dataset.level;
+        document.querySelectorAll("[data-level]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderLogs();
+      });
+    });
+
+    $("btnClearLogs").addEventListener("click", () => {
+      state.logs = [];
+      renderLogs();
+    });
+
+    $("btnResetBrain").addEventListener("click", () => $("resetModal").classList.add("open"));
+    $("btnCancelReset").addEventListener("click", () => $("resetModal").classList.remove("open"));
+    $("btnConfirmReset").addEventListener("click", () => {
+      $("resetModal").classList.remove("open");
+      const wasRunning = state.botRunning;
+      if (wasRunning) stopBot();
+      state.brain = structuredClone(state.defaultBrain);
+      state.selectedName = null;
+      renderStats();
+      renderPriorities();
+      appendLog(`${nowStamp()} [UI] Brain reset to agent_brain.default.json.`, "bot");
+      if (wasRunning) startBot();
+    });
+
+    init();
+  </script>
+</body>
+</html>

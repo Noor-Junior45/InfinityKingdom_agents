@@ -1,0 +1,615 @@
+import ast
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+import app
+
+
+# --- Minimal Headless Tkinter / ttk Stub for Full Dashboard Journey Testing ---
+
+
+class _FakeVar:
+    def __init__(self, value=""):
+        self._value = value
+        self._traces = []
+
+    def get(self):
+        return self._value
+
+    def set(self, val):
+        self._value = val
+        for cb in list(self._traces):
+            cb("", "", "write")
+
+    def trace_add(self, _mode, callback):
+        self._traces.append(callback)
+
+
+class _FakeWidget:
+    def __init__(self, parent=None, **kwargs):
+        self.parent = parent
+        self.config = dict(kwargs)
+        self.bindings = {}
+
+    def configure(self, **kwargs):
+        self.config.update(kwargs)
+
+    config_widget = configure
+
+    def cget(self, key):
+        return self.config.get(key)
+
+    def pack(self, **_kwargs):
+        return self
+
+    def pack_forget(self):
+        return self
+
+    def place(self, **_kwargs):
+        self.place_info = dict(_kwargs)
+        return self
+
+    def grid(self, **_kwargs):
+        return self
+
+    def columnconfigure(self, *_args, **_kwargs):
+        pass
+
+    def bind(self, event, callback):
+        self.bindings[event] = callback
+
+    def after(self, _delay_ms, _cb):
+        return "job-1"
+
+    def after_cancel(self, _job):
+        pass
+
+    def add(self, _child, **_kwargs):
+        pass
+
+    def set(self, *_args, **_kwargs):
+        pass
+
+
+class _FakeCanvas(_FakeWidget):
+    def __init__(self, parent=None, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.drawn = []
+
+    def delete(self, _tag):
+        self.drawn.clear()
+
+    def create_polygon(self, *args, **kwargs):
+        self.drawn.append(("polygon", args, kwargs))
+        return len(self.drawn)
+
+    def create_text(self, *args, **kwargs):
+        self.drawn.append(("text", args, kwargs))
+        return len(self.drawn)
+
+
+class _FakeText(_FakeWidget):
+    def __init__(self, parent=None, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.content = ""
+        self.tags = {}
+
+    def tag_configure(self, name, **kwargs):
+        self.tags[name] = kwargs
+
+    def insert(self, _index, text, _tag=None):
+        self.content += text
+
+    def delete(self, start, end):
+        if start == "1.0" and end == "end":
+            self.content = ""
+        else:
+            lines = self.content.splitlines(keepends=True)
+            cut = int(str(end).split(".")[0]) - 1
+            self.content = "".join(lines[cut:])
+
+    def index(self, _spec):
+        lines = max(1, len(self.content.splitlines()))
+        return f"{lines}.0"
+
+    def see(self, _index):
+        pass
+
+    def yview(self, *_args):
+        pass
+
+
+class _FakeTreeview(_FakeWidget):
+    def __init__(self, parent=None, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.headings = {}
+        self.columns = {}
+        self.tag_styles = {}
+        self.items = {}
+        self.order = []
+        self._sel = ()
+        self._seq = 0
+
+    def heading(self, col, **kwargs):
+        self.headings[col] = kwargs
+
+    def column(self, col, **kwargs):
+        self.columns[col] = kwargs
+
+    def tag_configure(self, tag, **kwargs):
+        self.tag_styles[tag] = kwargs
+
+    def insert(self, _parent, _index, values=(), tags=()):
+        self._seq += 1
+        iid = f"I{self._seq}"
+        self.items[iid] = {"values": tuple(values), "tags": tuple(tags)}
+        self.order.append(iid)
+        return iid
+
+    def get_children(self):
+        return tuple(self.order)
+
+    def delete(self, iid):
+        self.items.pop(iid, None)
+        if iid in self.order:
+            self.order.remove(iid)
+        if iid in self._sel:
+            self._sel = ()
+
+    def selection(self):
+        return self._sel
+
+    def selection_set(self, iid):
+        self._sel = (iid,)
+
+    def item(self, iid, option=None):
+        data = self.items[iid]
+        return data[option] if option else data
+
+    def yview(self, *_args):
+        return (0.0, 1.0)
+
+    def yview_moveto(self, _pos):
+        pass
+
+
+class _FakeRoot(_FakeWidget):
+    def __init__(self):
+        super().__init__()
+        self.destroyed = False
+        self.protocols = {}
+        self.scheduled = []
+
+    def title(self, text):
+        self.config["title"] = text
+
+    def geometry(self, spec):
+        self.config["geometry"] = spec
+
+    def minsize(self, w, h):
+        self.config["minsize"] = (w, h)
+
+    def protocol(self, name, cb):
+        self.protocols[name] = cb
+
+    def after(self, delay_ms, cb):
+        if delay_ms == 0:
+            cb()
+        else:
+            self.scheduled.append((delay_ms, cb))
+
+    def destroy(self):
+        self.destroyed = True
+
+    def resizable(self, *_args):
+        pass
+
+    def transient(self, *_args):
+        pass
+
+    def iconbitmap(self, *_args):
+        pass
+
+    def iconphoto(self, *_args):
+        pass
+
+    def winfo_exists(self):
+        return not self.destroyed
+
+    def lift(self):
+        pass
+
+    def focus_force(self):
+        pass
+
+
+class _FakeStyle:
+    def __init__(self, _root=None):
+        self.configured = {}
+
+    def theme_use(self, _name):
+        pass
+
+    def configure(self, name, **kwargs):
+        self.configured[name] = kwargs
+
+    def map(self, _name, **_kwargs):
+        pass
+
+
+def _make_fake_tk_modules():
+    fake_tk = types.SimpleNamespace(
+        X="x",
+        Y="y",
+        BOTH="both",
+        LEFT="left",
+        RIGHT="right",
+        END="end",
+        FLAT="flat",
+        WORD="word",
+        NORMAL="normal",
+        DISABLED="disabled",
+        HORIZONTAL="horizontal",
+        VERTICAL="vertical",
+        StringVar=lambda value="": _FakeVar(value),
+        BooleanVar=lambda value=False: _FakeVar(bool(value)),
+        Frame=_FakeWidget,
+        Label=_FakeWidget,
+        Button=_FakeWidget,
+        Entry=_FakeWidget,
+        Checkbutton=_FakeWidget,
+        Text=_FakeText,
+        Canvas=_FakeCanvas,
+        Toplevel=lambda _parent=None: _FakeRoot(),
+        PhotoImage=lambda **_kw: object(),
+    )
+    fake_ttk = types.SimpleNamespace(
+        Style=_FakeStyle,
+        PanedWindow=_FakeWidget,
+        Treeview=_FakeTreeview,
+        Scrollbar=_FakeWidget,
+    )
+    fake_msgbox = types.SimpleNamespace(askyesno=lambda *_a, **_kw: True)
+    return fake_tk, fake_ttk, fake_msgbox
+
+
+# --- Pure Logic Unit Tests ---
+
+
+class TestPureHelpers(unittest.TestCase):
+    def test_sanitize_adb_port(self):
+        self.assertEqual(app.sanitize_adb_port("5555"), ("5555", True))
+        self.assertEqual(app.sanitize_adb_port("  5565 "), ("5565", True))
+        self.assertEqual(app.sanitize_adb_port("0"), ("5555", False))
+        self.assertEqual(app.sanitize_adb_port("70000"), ("5555", False))
+        self.assertEqual(app.sanitize_adb_port("5555; rm -rf /"), ("5555", False))
+        self.assertEqual(app.sanitize_adb_port(""), ("5555", False))
+
+    def test_sanitize_vision_model(self):
+        self.assertEqual(app.sanitize_vision_model("moondream"), "moondream")
+        self.assertEqual(app.sanitize_vision_model("llava:7b"), "llava:7b")
+        self.assertEqual(app.sanitize_vision_model("--evil-flag"), "moondream")
+        self.assertEqual(app.sanitize_vision_model("bad model; whoami"), "moondream")
+        self.assertEqual(app.sanitize_vision_model("   "), "moondream")
+
+    def test_build_bot_command(self):
+        cmd_vis = app.build_bot_command("/venv/python", True, "moondream", reset_first=False)
+        self.assertEqual(cmd_vis, ["/venv/python", app.BOT_SCRIPT, "--vision-model", "moondream"])
+
+        cmd_no_vis = app.build_bot_command("/venv/python", False, "moondream", reset_first=True)
+        self.assertEqual(cmd_no_vis, ["/venv/python", app.BOT_SCRIPT, "--reset-brain", "--no-vision"])
+
+    def test_extract_stats_handles_all_seven_keys_and_bad_values(self):
+        brain = {
+            "stats": {
+                "cycles": 14,
+                "upgrades_started": 5,
+                "troops_trained": 9,
+                "research_started": 3,
+                "healing_cycles": 2,
+                "resources_farmed": 11,
+                "gnomes_hunted": -4,
+            }
+        }
+        stats = app.extract_stats(brain)
+        self.assertEqual(stats["cycles"], 14)
+        self.assertEqual(stats["healing_cycles"], 2)
+        self.assertEqual(stats["gnomes_hunted"], 0)
+        self.assertEqual(len(stats), 7)
+
+    def test_format_cooldown(self):
+        now = 1000.0
+        self.assertEqual(app.format_cooldown(None, now=now), (False, "Ready"))
+        self.assertEqual(app.format_cooldown(999.0, now=now), (False, "Ready"))
+        self.assertEqual(app.format_cooldown(1045.0, now=now), (True, "Cooldown 45s"))
+        self.assertEqual(app.format_cooldown(1000.0 + 185, now=now), (True, "Cooldown 3m 05s"))
+        self.assertEqual(app.format_cooldown(1000.0 + 3720, now=now), (True, "Cooldown 1h 02m"))
+
+    def test_building_rows_ranking_cooldown_prereqs_filter_sort(self):
+        now = 2000.0
+        brain = {
+            "building_scores": {
+                "Castle": 10.0,
+                "Wall": 8.5,
+                "Farm": -1.5,
+                "Academy": 8.0,
+            },
+            "cooldowns": {"Wall": now + 600},
+            "prerequisites": {"Castle": ["Wall", "Academy"]},
+        }
+        rows = app.build_building_rows(brain, now=now)
+        self.assertEqual([r["name"] for r in rows], ["Castle", "Wall", "Academy", "Farm"])
+        self.assertEqual(rows[0]["rank"], 1)
+        self.assertEqual(rows[0]["status_text"], "Needs Wall, Academy")
+        self.assertEqual(rows[1]["cooldown_active"], True)
+        self.assertEqual(rows[1]["tag"], "cooldown")
+        self.assertEqual(rows[3]["tag"], "score_neg")
+
+        filtered = app.build_building_rows(brain, search="acad", now=now)
+        # Matches Academy directly AND Castle (because Academy is a prerequisite of Castle)
+        self.assertEqual([r["name"] for r in filtered], ["Castle", "Academy"])
+
+        asc = app.build_building_rows(brain, sort_mode="score_asc", now=now)
+        self.assertEqual(asc[0]["name"], "Farm")
+
+        alpha = app.build_building_rows(brain, sort_mode="name_asc", now=now)
+        self.assertEqual([r["name"] for r in alpha], ["Academy", "Castle", "Farm", "Wall"])
+
+    def test_task_rows_and_log_classification_and_filtering(self):
+        brain = {"task_scores": {"Alliance Help": 10.0, "Gnome Hunting": 7.0}}
+        trows = app.build_task_rows(brain)
+        self.assertEqual([r["name"] for r in trows], ["Alliance Help", "Gnome Hunting"])
+
+        self.assertEqual(app.classify_log_line("2026-12-13 10:00:00 [ERROR] Boom"), "error")
+        self.assertEqual(app.classify_log_line("2026-12-13 10:00:00 [WARNING] Slow"), "warning")
+        self.assertEqual(app.classify_log_line("[LEARNED BUILDING] 'Wall' -> 9.0"), "success")
+        self.assertEqual(app.classify_log_line("[ADB] Connecting..."), "system")
+
+        entries = [
+            ("line1", "info"),
+            ("line2", "warning"),
+            ("line3", "error"),
+            ("line4", "success"),
+        ]
+        self.assertEqual(len(app.filter_log_lines(entries, "all")), 4)
+        self.assertEqual(len(app.filter_log_lines(entries, "info")), 2)
+        self.assertEqual(len(app.filter_log_lines(entries, "error")), 1)
+
+    def test_launcher_config_roundtrip_and_desktop_shortcut_linux(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "launcher_config.json")
+            self.assertEqual(app.load_launcher_config(cfg_path)["adb_port"], "5555")
+            ok = app.save_launcher_config(
+                {"adb_port": "5565", "use_vision": False, "vision_model": "llava:7b", "autoscroll": False},
+                cfg_path,
+            )
+            self.assertTrue(ok)
+            loaded = app.load_launcher_config(cfg_path)
+            self.assertEqual(loaded["adb_port"], "5565")
+            self.assertEqual(loaded["use_vision"], False)
+            self.assertEqual(loaded["vision_model"], "llava:7b")
+            self.assertEqual(loaded["autoscroll"], False)
+
+            ok_sc, msg_sc = app.create_desktop_shortcut(desktop_dir=tmpdir)
+            self.assertTrue(ok_sc, msg_sc)
+            created = os.listdir(tmpdir)
+            self.assertTrue(any(f.startswith("IK-Agent.") for f in created))
+
+
+# --- Strict Constraints Static Audit ---
+
+
+class TestStrictConstraints(unittest.TestCase):
+    def test_no_direct_open_or_json_dump_of_agent_brain_in_app_py(self):
+        with open(os.path.join(app.BASE_DIR, "app.py"), "r", encoding="utf-8") as f:
+            source = f.read()
+
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                # Must never call json.dump anywhere in app.py
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "dump":
+                    self.fail("app.py must not call json.dump directly")
+                # Every open() call must NOT reference brain paths
+                if isinstance(node.func, ast.Name) and node.func.id == "open":
+                    src_seg = ast.get_source_segment(source, node) or ""
+                    self.assertNotIn("brain", src_seg.lower(), f"Direct open() on brain file found: {src_seg}")
+
+        # Verify required preserved symbols exist
+        for symbol in (
+            "VENV_PYTHON",
+            "VENV_PYTHONW",
+            "CREATE_NO_WINDOW",
+            "ensure_environment_ready",
+            "try_auto_connect_adb",
+            "reset_brain",
+            "load_brain",
+        ):
+            self.assertIn(symbol, source)
+
+    def test_load_brain_safe_uses_brain_lock_subprocess_fallback(self):
+        fake_payload = {"stats": {"cycles": 7}, "building_scores": {"Castle": 10.0}, "task_scores": {}}
+        fake_res = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=json.dumps(fake_payload) + "\n", stderr=""
+        )
+        with mock.patch("os.path.exists", return_value=True), mock.patch(
+            "subprocess.run", return_value=fake_res
+        ) as mock_run:
+            # Force ImportError on brain_lock if psutil isn't installed; otherwise also test fallback
+            with mock.patch.dict(sys.modules, {"brain_lock": None}):
+                result = app.load_brain_safe()
+        self.assertEqual(result, fake_payload)
+        called_cmd = mock_run.call_args[0][0]
+        self.assertEqual(called_cmd[0], app.VENV_PYTHON)
+        self.assertIn("from brain_lock import load_brain", called_cmd[2])
+
+
+# --- End-to-End Headless Dashboard Journey Tests ---
+
+
+class TestDashboardJourneys(unittest.TestCase):
+    def setUp(self):
+        self.fake_tk, self.fake_ttk, self.fake_msgbox = _make_fake_tk_modules()
+        self.patchers = [
+            mock.patch.object(app, "tk", self.fake_tk),
+            mock.patch.object(app, "ttk", self.fake_ttk),
+            mock.patch.object(app, "messagebox", self.fake_msgbox),
+            mock.patch.object(app, "ensure_environment_ready", return_value=app.VENV_PYTHON),
+            mock.patch.object(app, "try_auto_connect_adb", return_value="connected to 127.0.0.1:5555"),
+            mock.patch.object(app, "load_brain_safe", return_value=self._sample_brain()),
+        ]
+        for p in self.patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patchers):
+            p.stop()
+
+    def _sample_brain(self):
+        with open(os.path.join(app.BASE_DIR, "agent_brain.default.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["stats"]["cycles"] = 42
+        data["stats"]["upgrades_started"] = 12
+        data["stats"]["healing_cycles"] = 5
+        data["prerequisites"]["Castle"] = ["Wall"]
+        return data
+
+    def test_full_dashboard_lifecycle_stats_priorities_logs_and_controls(self):
+        root = _FakeRoot()
+        dash = app.IKAgentDashboard(root)
+
+        # Allow daemon bootstrap thread to complete
+        time.sleep(0.15)
+
+        # 1. Verify stats strip populated from brain_lock snapshot
+        self.assertEqual(dash.stat_vars["cycles"].get(), "42")
+        self.assertEqual(dash.stat_vars["upgrades_started"].get(), "12")
+        self.assertEqual(dash.stat_vars["healing_cycles"].get(), "5")
+
+        # 2. Verify all 15 buildings rendered in priority viewer, top is Castle
+        children = dash.priority_tree.get_children()
+        self.assertEqual(len(children), 15)
+        first_vals = dash.priority_tree.item(children[0], "values")
+        self.assertEqual(first_vals[1], "Castle")
+        self.assertEqual(first_vals[4], "Needs Wall")
+
+        # Select row -> detail footer updates with prerequisites
+        dash.priority_tree.selection_set(children[0])
+        dash._on_priority_row_selected()
+        self.assertIn("Prereqs: Wall", dash.priority_detail_var.get())
+
+        # Search filter works reactively
+        dash.priority_search_var.set("barracks")
+        self.assertEqual(len(dash.priority_tree.get_children()), 4)
+        dash.priority_search_var.set("")
+
+        # Switch between Live Logs and Priority Viewer via sliding switcher
+        self.assertEqual(dash._active_view, "logs")
+        dash.switch_main_view("priority")
+        self.assertEqual(dash._active_view, "priority")
+        dash.switch_main_view("logs")
+        self.assertEqual(dash._active_view, "logs")
+
+        # Switch to Tasks tab -> 7 tasks rendered
+        dash._switch_priority_tab("tasks")
+        self.assertEqual(len(dash.priority_tree.get_children()), 7)
+
+        # 3. Verify Bot start/stop & Learner start/stop launch exact commands
+        fake_bot_proc = mock.MagicMock()
+        fake_bot_proc.pid = 4321
+        fake_bot_proc.poll.return_value = None
+
+        with mock.patch("subprocess.Popen", return_value=fake_bot_proc) as mock_popen:
+            dash.start_bot()
+            time.sleep(0.1)
+            self.assertIs(dash.bot_proc, fake_bot_proc)
+            cmd = mock_popen.call_args[0][0]
+            self.assertIn(app.BOT_SCRIPT, cmd)
+            self.assertIn("--vision-model", cmd)
+            self.assertIn("moondream", cmd)
+
+            dash.stop_bot()
+            fake_bot_proc.terminate.assert_called_once()
+            self.assertIsNone(dash.bot_proc)
+
+        fake_teach_proc = mock.MagicMock()
+        fake_teach_proc.pid = 9876
+        fake_teach_proc.poll.return_value = None
+        with mock.patch("subprocess.Popen", return_value=fake_teach_proc) as mock_popen:
+            dash.toggle_learner()
+            self.assertIs(dash.teach_proc, fake_teach_proc)
+            self.assertIn(app.TEACH_SCRIPT, mock_popen.call_args[0][0])
+            dash.toggle_learner()
+            fake_teach_proc.terminate.assert_called_once()
+            self.assertIsNone(dash.teach_proc)
+
+        # 4. Verify Reset Brain invokes brain_lock.reset_brain() via subprocess
+        with mock.patch("subprocess.run") as mock_run:
+            dash.reset_brain_clicked()
+            time.sleep(0.1)
+            reset_cmd = mock_run.call_args[0][0]
+            self.assertEqual(reset_cmd[2], "from brain_lock import reset_brain; reset_brain()")
+
+        # 5. Verify Log filtering, source switching, and truncation recovery
+        dash.append_log("2026-12-13 06:00:00 [ERROR] Sample error", source="bot")
+        dash._switch_log_level("error")
+        self.assertIn("Sample error", dash.log_box.content)
+        dash._switch_log_source("learner")
+        dash.append_log("2026-12-13 06:01:00 [LEARNED BUILDING] 'Wall' -> Priority: 9.5", source="learner")
+        dash._switch_log_level("all")
+        self.assertIn("LEARNED BUILDING", dash.log_box.content)
+
+        with tempfile.NamedTemporaryFile("w+", delete=False, encoding="utf-8") as tmp:
+            tmp.write("2026-12-13 06:02:00 [INFO] Line one\n")
+            tmp_path = tmp.name
+        try:
+            dash.log_pos = 0
+            dash._switch_log_source("bot")
+            dash._tail_log_file(tmp_path, "log_pos", source="bot")
+            self.assertIn("Line one", dash.log_box.content)
+            # Truncate file shorter than log_pos and write new line
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write("2026-12-13 06:03:00 [INFO] Rotated\n")
+            dash._tail_log_file(tmp_path, "log_pos", source="bot")
+            self.assertIn("Rotated", dash.log_box.content)
+        finally:
+            os.unlink(tmp_path)
+
+        # 6. Verify Ollama Vision Eyes starts with zero downloaded models, dropdown selection, and ollama pull download
+        self.assertGreaterEqual(len(app.VISION_MODELS), 8)
+        self.assertEqual(len(dash._downloaded_vision_models), 0)
+        dash.select_vision_model("qwen2.5vl:7b")
+        self.assertEqual(dash.vision_model_var.get(), "qwen2.5vl:7b")
+        self.assertIn("16GB RAM", dash.vision_display_var.get())
+
+        fake_pull = mock.MagicMock()
+        fake_pull.stdout = iter(["pulling manifest\n", "success\n"])
+        fake_pull.wait.return_value = 0
+        with mock.patch("subprocess.Popen", return_value=fake_pull) as mock_pull:
+            dash.download_vision_model("qwen2.5vl:7b")
+            time.sleep(0.1)
+            self.assertEqual(mock_pull.call_args[0][0], ["ollama", "pull", "qwen2.5vl:7b"])
+            self.assertIn("qwen2.5vl:7b", dash._downloaded_vision_models)
+
+        # 7. Verify Setup & Diagnostics modal opens cleanly
+        with mock.patch.object(app, "check_ollama_status", return_value=(True, "Ollama online · 'moondream' installed")):
+            dash.open_setup_modal()
+            self.assertIsNotNone(dash._setup_win)
+
+        # 8. Clean shutdown persists preferences safely
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(app, "LAUNCHER_CONFIG", os.path.join(tmpdir, "launcher_config.json")):
+                dash.on_close()
+        self.assertTrue(root.destroyed)
+
+
+if __name__ == "__main__":
+    unittest.main()
