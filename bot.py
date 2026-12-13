@@ -157,12 +157,16 @@ class IKAutomationAgent:
         items = []
         if result:
             for box, text, conf in result:
-                if float(conf) >= 0.65:
+                raw = text.strip()
+                conf_val = float(conf)
+                # White countdown timers over bright green progress bars often score 0.42-0.64;
+                # keep strict 0.65 threshold for all non-timer text to avoid OCR noise.
+                is_timer_like = bool(re.search(r"\d{1,2}:\d{2}", raw))
+                if conf_val >= 0.65 or (is_timer_like and conf_val >= 0.42):
                     xs = [pt[0] for pt in box]
                     ys = [pt[1] for pt in box]
                     cx = int(sum(xs) / 4)
                     cy = int(sum(ys) / 4)
-                    raw = text.strip()
                     clean = re.sub(r"[\d:]+", "", raw).strip()
                     items.append((clean, raw, cx, cy))
         return items
@@ -324,18 +328,121 @@ class IKAutomationAgent:
             return None
 
     @staticmethod
-    def _parse_timer_seconds(raw_text: str) -> int | None:
+    def _parse_timer_seconds(raw_text: str, allow_mmss: bool = False) -> int | None:
         if not raw_text:
             return None
         match = re.search(r"(?:(\d+)d\s+)?(\d{1,2}):(\d{2}):(\d{2})", raw_text, re.IGNORECASE)
-        if not match:
+        if match:
+            days = int(match.group(1) or 0)
+            h, m, s = int(match.group(2)), int(match.group(3)), int(match.group(4))
+            if m >= 60 or s >= 60:
+                return None
+            total_sec = days * 86400 + h * 3600 + m * 60 + s
+            if 1 <= total_sec <= 14 * 86400:
+                return total_sec
             return None
-        days = int(match.group(1) or 0)
-        h, m, s = int(match.group(2)), int(match.group(3)), int(match.group(4))
-        total_sec = days * 86400 + h * 3600 + m * 60 + s
-        if 30 <= total_sec <= 7 * 86400:
-            return total_sec
+
+        if allow_mmss:
+            mmss = re.search(r"\b(\d{1,2}):(\d{2})\b", raw_text)
+            if mmss:
+                m, s = int(mmss.group(1)), int(mmss.group(2))
+                if m < 60 and s < 60:
+                    total_sec = m * 60 + s
+                    if 1 <= total_sec < 3600:
+                        return total_sec
         return None
+
+    @staticmethod
+    def _is_green_progress_pixel_bgr(b: int, g: int, r: int) -> bool:
+        """True if BGR pixel matches Infinity Kingdom's vivid green progress line/bar."""
+        if g < 100 or (g - r) < 25 or (g - b) < 25:
+            return False
+        cmax = max(r, g, b)
+        cmin = min(r, g, b)
+        return cmax > 0 and (cmax - cmin) * 100 >= cmax * 30
+
+    @classmethod
+    def has_green_progress_bar(
+        cls,
+        screen,
+        cx: int,
+        cy: int,
+        screen_w: int = BASE_WIDTH,
+        screen_h: int = BASE_HEIGHT,
+    ) -> bool:
+        """Detects a horizontal green progress line/bar behind or directly adjacent to (cx, cy).
+
+        Rejects idle rows (cream/parchment/dark backgrounds), sky-blue Upgrade/Train/Research
+        buttons, and small scattered green icons.
+        """
+        if screen is None:
+            return False
+
+        is_ndarray = hasattr(screen, "ndim") and getattr(screen, "ndim", 0) == 3
+        if is_ndarray:
+            h, w = int(screen.shape[0]), int(screen.shape[1])
+        else:
+            try:
+                h = len(screen)
+                w = len(screen[0]) if h > 0 else 0
+            except TypeError:
+                return False
+
+        if h <= 0 or w <= 0:
+            return False
+
+        y1 = max(0, int(cy - 0.032 * h))
+        y2 = min(h, int(cy + 0.038 * h) + 1)
+        x1 = max(0, int(cx - 0.22 * w))
+        x2 = min(w, int(cx + 0.16 * w))
+        # Keep ROI left of far-right action button column when timer sits in the main bar area
+        if cx < int(0.74 * w):
+            x2 = min(x2, int(0.76 * w))
+        if x2 <= x1 or y2 <= y1:
+            return False
+
+        min_bar_width = max(32, int(0.022 * w))
+
+        if is_ndarray:
+            roi = screen[y1:y2, x1:x2]
+            b = roi[:, :, 0].astype(np.int16)
+            g = roi[:, :, 1].astype(np.int16)
+            r = roi[:, :, 2].astype(np.int16)
+            cmax = np.maximum(np.maximum(r, g), b)
+            cmin = np.minimum(np.minimum(r, g), b)
+            mask = (g >= 100) & ((g - r) >= 25) & ((g - b) >= 25) & ((cmax - cmin) * 100 >= cmax * 30)
+            row_counts = mask.sum(axis=1)
+            if int((row_counts >= min_bar_width).sum()) >= 4:
+                return True
+            span_rows = 0
+            for row in mask:
+                xs = np.flatnonzero(row)
+                if xs.size >= 18 and int(xs[-1] - xs[0]) >= min_bar_width:
+                    span_rows += 1
+                    if span_rows >= 4:
+                        return True
+            return False
+
+        # Pure-Python fallback for lightweight list-based test frames
+        solid_rows = 0
+        span_rows = 0
+        for yy in range(y1, y2):
+            row_pixels = screen[yy]
+            green_xs = []
+            for xx in range(x1, x2):
+                px = row_pixels[xx]
+                if cls._is_green_progress_pixel_bgr(int(px[0]), int(px[1]), int(px[2])):
+                    green_xs.append(xx)
+            count = len(green_xs)
+            if count >= min_bar_width:
+                solid_rows += 1
+                if solid_rows >= 4:
+                    return True
+            if count >= 18 and (green_xs[-1] - green_xs[0]) >= min_bar_width:
+                span_rows += 1
+                if span_rows >= 4:
+                    return True
+        return False
 
     @classmethod
     def extract_timers_seconds(cls, ocr_items: list[tuple[str, str, int, int]]) -> list[int]:
@@ -346,19 +453,168 @@ class IKAutomationAgent:
                 timers.append(total_sec)
         return timers
 
-    def extract_row_timers(self, ocr_items: list[tuple[str, str, int, int]]) -> dict[str, int]:
-        """Associates visible HH:MM:SS / Xd HH:MM:SS timers with whitelisted buildings on the same row."""
-        row_timers: dict[str, int] = {}
-        for _, raw, _, cy in ocr_items:
-            total_sec = self._parse_timer_seconds(raw)
+    def _row_has_keyword(
+        self,
+        ocr_items: list[tuple[str, str, int, int]],
+        row_y: int,
+        pattern: re.Pattern,
+        min_x_norm: float = 0.50,
+        y_tol_norm: float = 0.065,
+    ) -> bool:
+        min_x = int(min_x_norm * self.screen_w)
+        y_tol = int(y_tol_norm * self.screen_h)
+        for clean, raw, cx, cy in ocr_items:
+            if cx >= min_x and abs(cy - row_y) <= y_tol:
+                if pattern.search(clean) or pattern.search(raw):
+                    return True
+        return False
+
+    def extract_active_screen_timers(
+        self,
+        screen,
+        ocr_items: list[tuple[str, str, int, int]],
+        idle_button_points: list[tuple[int, int]] | None = None,
+        idle_keywords: tuple[str, ...] = ("upgrade", "train", "research"),
+    ) -> list[int]:
+        """Returns ONLY active countdown timers shown on a green progress bar (or active Speed Up/Free/Help row).
+
+        Explicitly ignores static cost durations displayed next to blue Upgrade/Train/Research buttons.
+        """
+        active_pat = re.compile(r"\b(speed\s*up|free|help|upgrading|training|healing|researching)\b", re.IGNORECASE)
+        idle_pat = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in idle_keywords) + r")\b",
+            re.IGNORECASE,
+        )
+        idle_btn_ys = [by for _, by in (idle_button_points or [])]
+        y_btn_tol = int(0.055 * self.screen_h)
+
+        timers: list[int] = []
+        for _, raw, tx, ty in ocr_items:
+            if not re.search(r"\d{1,2}:\d{2}", raw):
+                continue
+            has_green = self.has_green_progress_bar(screen, tx, ty, self.screen_w, self.screen_h)
+            total_sec = self._parse_timer_seconds(raw, allow_mmss=has_green)
             if total_sec is None:
                 continue
-            b_name = self.identify_building_for_button(ocr_items, cy)
+
+            has_idle_btn = any(abs(ty - by) <= y_btn_tol for by in idle_btn_ys) or self._row_has_keyword(
+                ocr_items, ty, idle_pat, min_x_norm=0.55, y_tol_norm=0.055
+            )
+            has_active_cue = self._row_has_keyword(
+                ocr_items, ty, active_pat, min_x_norm=0.52, y_tol_norm=0.070
+            )
+
+            # Green progress line is the primary ground truth; active Speed Up/Free/Help row
+            # without an idle action button acts as fallback when progress fill is near 0%.
+            if has_green or (has_active_cue and not has_idle_btn):
+                timers.append(total_sec)
+        return timers
+
+    def identify_building_for_timer(
+        self,
+        ocr_items: list[tuple[str, str, int, int]],
+        timer_y: int,
+        upgrade_btn_ys: list[int] | None = None,
+    ) -> str | None:
+        """Matches an active green-bar timer to the whitelisted building on the same row or directly above it."""
+        x2 = int(0.58 * self.screen_w)
+        above_tol = int(0.095 * self.screen_h)
+        below_tol = int(0.055 * self.screen_h)
+        idle_ys = upgrade_btn_ys or []
+        idle_row_tol = int(0.045 * self.screen_h)
+        candidates: list[tuple[float, str]] = []
+
+        for clean, _, cx, cy in ocr_items:
+            if not (0 <= cx <= x2):
+                continue
+            dy = cy - timer_y  # negative means building label is above the green progress line
+            if not (-above_tol <= dy <= below_tol):
+                continue
+            canonical = normalize_building_name(clean)
+            if not canonical:
+                continue
+            # Never borrow a building name from a separate lower/upper row that has an idle Upgrade button
+            if idle_ys and abs(dy) > int(0.038 * self.screen_h):
+                if any(abs(cy - uy) <= idle_row_tol for uy in idle_ys):
+                    continue
+            # Slightly prefer building names directly above or aligned with the green bar
+            penalty = abs(dy) if dy <= 18 else abs(dy) + 25
+            candidates.append((penalty, canonical))
+
+        if candidates:
+            candidates.sort(key=lambda item: item[0])
+            return candidates[0][1]
+        return None
+
+    def extract_row_timers(
+        self,
+        screen,
+        ocr_items: list[tuple[str, str, int, int]],
+        upgrade_buttons: list[tuple[int, int]] | None = None,
+    ) -> tuple[dict[str, int], set[str]]:
+        """Extracts ONLY currently upgrading building timers (green progress line) and reports idle buildings.
+
+        Returns:
+            (active_building_timers, idle_buildings_seen)
+            - active_building_timers: {building_name: remaining_seconds} verified on a green progress bar
+              (or Speed Up / Free / Help row with no Upgrade button).
+            - idle_buildings_seen: whitelisted buildings observed on screen without an active green bar,
+              so stale/false timers (e.g. Castle idle cost duration) can be immediately cleared.
+        """
+        active_pat = re.compile(r"\b(speed\s*up|free|help|upgrading)\b", re.IGNORECASE)
+        upgrade_pat = re.compile(r"\bupgrade\b", re.IGNORECASE)
+
+        upgrade_ys: list[int] = [by for _, by in (upgrade_buttons or [])]
+        for clean, raw, cx, cy in ocr_items:
+            if cx >= int(0.58 * self.screen_w) and (upgrade_pat.search(clean) or upgrade_pat.search(raw)):
+                if not any(abs(cy - uy) < 25 for uy in upgrade_ys):
+                    upgrade_ys.append(cy)
+
+        y_btn_tol = int(0.055 * self.screen_h)
+        row_timers: dict[str, int] = {}
+
+        for _, raw, tx, ty in ocr_items:
+            if not re.search(r"\d{1,2}:\d{2}", raw):
+                continue
+            has_green = self.has_green_progress_bar(screen, tx, ty, self.screen_w, self.screen_h)
+            total_sec = self._parse_timer_seconds(raw, allow_mmss=has_green)
+            if total_sec is None:
+                continue
+
+            has_upgrade_btn = any(abs(ty - uy) <= y_btn_tol for uy in upgrade_ys)
+            has_active_cue = self._row_has_keyword(
+                ocr_items, ty, active_pat, min_x_norm=0.52, y_tol_norm=0.070
+            )
+
+            # Reject static upgrade duration costs on idle rows (no green line + Upgrade button)
+            if not has_green and not (has_active_cue and not has_upgrade_btn):
+                continue
+
+            b_name = self.identify_building_for_timer(ocr_items, ty, upgrade_btn_ys=upgrade_ys)
             if b_name:
                 prev = row_timers.get(b_name)
                 if prev is None or total_sec < prev:
                     row_timers[b_name] = total_sec
-        return row_timers
+
+        # Collect whitelisted buildings confirmed idle (seen with Upgrade button or in building column without active bar)
+        idle_buildings: set[str] = set()
+        for uy in upgrade_ys:
+            b_idle = self.identify_building_for_button(ocr_items, uy)
+            if b_idle and b_idle not in row_timers:
+                idle_buildings.add(b_idle)
+
+        x1_col, x2_col, _, _ = self.scale_region("building_name_col")
+        for clean, _, cx, cy in ocr_items:
+            if x1_col <= cx <= x2_col:
+                canonical = normalize_building_name(clean)
+                if canonical and canonical not in row_timers:
+                    # Only mark idle if we have a valid frame and this building's row has NO green progress bar
+                    if screen is not None and not self.has_green_progress_bar(
+                        screen, int(0.50 * self.screen_w), cy + int(0.025 * self.screen_h), self.screen_w, self.screen_h
+                    ):
+                        idle_buildings.add(canonical)
+
+        return row_timers, idle_buildings
 
     def identify_building_for_button(
         self, ocr_items: list[tuple[str, str, int, int]], btn_y: int
@@ -405,8 +661,9 @@ class IKAutomationAgent:
 
     def _evaluate_upgrade_tap(
         self,
+        before_screen: np.ndarray,
         before_ocr: list[tuple[str, str, int, int]],
-        before_btn_count: int,
+        before_btns: list[tuple[int, int]],
         target_y: int,
     ) -> tuple[str, np.ndarray, list[tuple[str, str, int, int]]]:
         after_screen, after_ocr = self.capture_state()
@@ -428,13 +685,17 @@ class IKAutomationAgent:
         if has_close_btn or has_busy_or_res_text:
             return "busy_or_resources", after_screen, after_ocr
 
-        before_timers = self.extract_timers_seconds(before_ocr)
-        after_timers = self.extract_timers_seconds(after_ocr)
-        new_timer_appeared = len(after_timers) > len(before_timers)
+        before_active_timers = self.extract_active_screen_timers(
+            before_screen, before_ocr, idle_button_points=before_btns
+        )
+        after_active_timers = self.extract_active_screen_timers(
+            after_screen, after_ocr, idle_button_points=after_btns
+        )
+        new_timer_appeared = len(after_active_timers) > len(before_active_timers)
 
         y_tol = int(0.04 * self.screen_h)
         row_btn_still_there = any(abs(by - target_y) < y_tol for _, by in after_btns)
-        btn_disappeared = (len(after_btns) < before_btn_count) and not row_btn_still_there
+        btn_disappeared = (len(after_btns) < len(before_btns)) and not row_btn_still_there
 
         if new_timer_appeared or btn_disappeared:
             return "verified", after_screen, after_ocr
@@ -506,6 +767,7 @@ class IKAutomationAgent:
         boosted_this_cycle: set[str] = set()
         logged_cooldowns: set[str] = set()
         detected_timers: dict[str, int] = {}
+        observed_idle_buildings: set[str] = set()
 
         if not self.find_and_tap(city_screen, "templates/builder_menu.png"):
             return None
@@ -520,14 +782,24 @@ class IKAutomationAgent:
 
             while True:
                 screen, ocr_items = self.capture_state()
-                timers = self.extract_timers_seconds(ocr_items)
-                if timers:
-                    page_min = min(timers)
+                upgrade_buttons = self.find_all_matches(screen, "templates/upgrade_btn.png")
+
+                # Only capture active upgrading timers shown on a green progress line
+                page_active_timers, page_idle = self.extract_row_timers(
+                    screen, ocr_items, upgrade_buttons=upgrade_buttons
+                )
+                detected_timers.update(page_active_timers)
+                observed_idle_buildings.update(page_idle)
+                observed_idle_buildings.difference_update(detected_timers.keys())
+
+                active_page_secs = list(page_active_timers.values()) or self.extract_active_screen_timers(
+                    screen, ocr_items, idle_button_points=upgrade_buttons
+                )
+                if active_page_secs:
+                    page_min = min(active_page_secs)
                     if shortest_timer is None or page_min < shortest_timer:
                         shortest_timer = page_min
-                detected_timers.update(self.extract_row_timers(ocr_items))
 
-                upgrade_buttons = self.find_all_matches(screen, "templates/upgrade_btn.png")
                 if not upgrade_buttons:
                     break
 
@@ -569,25 +841,34 @@ class IKAutomationAgent:
                 time.sleep(1.5)
 
                 outcome, after_screen, after_ocr = self._evaluate_upgrade_tap(
-                    ocr_items, len(upgrade_buttons), uy
+                    screen, ocr_items, upgrade_buttons, uy
                 )
 
                 if outcome == "verified":
-                    after_row_timers = self.extract_row_timers(after_ocr)
+                    after_btns = self.find_all_matches(after_screen, "templates/upgrade_btn.png")
+                    after_row_timers, _ = self.extract_row_timers(
+                        after_screen, after_ocr, upgrade_buttons=after_btns
+                    )
                     detected_timers.update(after_row_timers)
                     verified_timer = after_row_timers.get(b_name)
                     if verified_timer is None:
-                        # Fallback: pick timer on the tapped row if building label shifted
+                        # Fallback: pick green-bar timer on the tapped row if building label shifted
                         y_tol = int(0.078 * self.screen_h)
-                        for _, raw_t, _, ty in after_ocr:
+                        for _, raw_t, tx, ty in after_ocr:
                             if abs(ty - uy) < y_tol:
-                                parsed_t = self._parse_timer_seconds(raw_t)
-                                if parsed_t is not None:
+                                has_green = self.has_green_progress_bar(
+                                    after_screen, tx, ty, self.screen_w, self.screen_h
+                                )
+                                parsed_t = self._parse_timer_seconds(raw_t, allow_mmss=has_green)
+                                if parsed_t is not None and (
+                                    has_green or not any(abs(ty - aby) <= int(0.05 * self.screen_h) for _, aby in after_btns)
+                                ):
                                     verified_timer = parsed_t
                                     break
                     timer_update = {b_name: verified_timer} if verified_timer else None
                     if verified_timer:
                         detected_timers[b_name] = verified_timer
+                        observed_idle_buildings.discard(b_name)
                         if shortest_timer is None or verified_timer < shortest_timer:
                             shortest_timer = verified_timer
                     self.brain = save_brain(
@@ -602,7 +883,11 @@ class IKAutomationAgent:
                     logger.info(f"[REWARD] Verified upgrade for '{b_name}'! New score: {new_score}")
                     time.sleep(0.8)
                     help_screen, help_ocr = self.capture_state()
-                    detected_timers.update(self.extract_row_timers(help_ocr))
+                    help_btns = self.find_all_matches(help_screen, "templates/upgrade_btn.png")
+                    help_timers, _ = self.extract_row_timers(
+                        help_screen, help_ocr, upgrade_buttons=help_btns
+                    )
+                    detected_timers.update(help_timers)
                     self.find_and_tap(help_screen, "templates/alliance_help.png")
                     time.sleep(0.8)
                     upgrades_this_cycle += 1
@@ -651,8 +936,21 @@ class IKAutomationAgent:
             if page < 3:
                 self.swipe_down_list()
 
-        if detected_timers:
-            self.brain = save_brain(active_timers_update=detected_timers)
+        # Sync active green-bar timers AND clear stale timers for buildings observed idle
+        existing_timers = self.brain.get("active_timers", {})
+        timer_updates: dict[str, int] = dict(detected_timers)
+        cleared_buildings: list[str] = []
+        for idle_b in observed_idle_buildings:
+            if idle_b not in detected_timers and idle_b in existing_timers:
+                timer_updates[idle_b] = 0
+                cleared_buildings.append(idle_b)
+
+        if timer_updates:
+            if detected_timers:
+                logger.info(f"[TIMERS] Active green-bar upgrades: {detected_timers}")
+            if cleared_buildings:
+                logger.info(f"[TIMERS] Cleared idle/finished building timers: {sorted(cleared_buildings)}")
+            self.brain = save_brain(active_timers_update=timer_updates)
 
         exit_screen, _ = self.capture_state()
         if self.find_and_tap(exit_screen, "templates/close_btn.png"):
@@ -673,6 +971,7 @@ class IKAutomationAgent:
         time.sleep(1.0)
 
         military_timers: dict[str, int] = {}
+        saw_idle_train = False
 
         for _ in range(5):
             screen, ocr_items = self.capture_state()
@@ -686,7 +985,10 @@ class IKAutomationAgent:
 
         for _ in range(5):
             screen, ocr_items = self.capture_state()
-            train_timers = self.extract_timers_seconds(ocr_items)
+            train_btns = self.find_all_matches(screen, "templates/train_btn.png")
+            train_timers = self.extract_active_screen_timers(
+                screen, ocr_items, idle_button_points=train_btns, idle_keywords=("train",)
+            )
             if train_timers:
                 military_timers["Train Troops"] = min(train_timers)
             if self.find_and_tap(screen, "templates/train_btn.png") or self.tap_text_ocr(
@@ -696,18 +998,28 @@ class IKAutomationAgent:
                 logger.info("Started new troop training queue!")
                 time.sleep(1.2)
             else:
+                if train_btns and not train_timers:
+                    saw_idle_train = True
                 break
 
         screen, ocr_items = self.capture_state()
-        train_timers = self.extract_timers_seconds(ocr_items)
+        train_btns = self.find_all_matches(screen, "templates/train_btn.png")
+        train_timers = self.extract_active_screen_timers(
+            screen, ocr_items, idle_button_points=train_btns, idle_keywords=("train",)
+        )
         if train_timers:
             military_timers["Train Troops"] = min(train_timers)
+        elif saw_idle_train and "Train Troops" not in military_timers:
+            military_timers["Train Troops"] = 0
+
         if self.find_and_tap(screen, "templates/heal_tab.png") or self.tap_text_ocr(
             ocr_items, ["Heal"], "heal_tab_left"
         ):
             time.sleep(1.2)
-            _, heal_ocr = self.capture_state()
-            heal_timers = self.extract_timers_seconds(heal_ocr)
+            heal_screen, heal_ocr = self.capture_state()
+            heal_timers = self.extract_active_screen_timers(
+                heal_screen, heal_ocr, idle_keywords=("heal",)
+            )
             if heal_timers:
                 military_timers["Heal Wounded"] = min(heal_timers)
             if self.tap_text_ocr(heal_ocr, ["Heal", "Collect", "Complete"], "right_action_btns"):
@@ -715,7 +1027,9 @@ class IKAutomationAgent:
                 logger.info("Healed/Collected wounded troops!")
                 time.sleep(1.0)
                 help_screen, help_ocr = self.capture_state()
-                post_heal_timers = self.extract_timers_seconds(help_ocr)
+                post_heal_timers = self.extract_active_screen_timers(
+                    help_screen, help_ocr, idle_keywords=("heal",)
+                )
                 if post_heal_timers:
                     military_timers["Heal Wounded"] = min(post_heal_timers)
                 self.find_and_tap(help_screen, "templates/alliance_help.png")
@@ -739,7 +1053,10 @@ class IKAutomationAgent:
             screen, ocr_items = self.capture_state()
 
         research_timer: int | None = None
-        existing_timers = self.extract_timers_seconds(ocr_items)
+        research_btns = self.find_all_matches(screen, "templates/research_btn.png")
+        existing_timers = self.extract_active_screen_timers(
+            screen, ocr_items, idle_button_points=research_btns, idle_keywords=("research",)
+        )
         if existing_timers:
             research_timer = min(existing_timers)
 
@@ -750,13 +1067,18 @@ class IKAutomationAgent:
             logger.info("[RESEARCH] Started new Academy technology research!")
             time.sleep(1.0)
             help_screen, help_ocr = self.capture_state()
-            post_timers = self.extract_timers_seconds(help_ocr)
+            post_btns = self.find_all_matches(help_screen, "templates/research_btn.png")
+            post_timers = self.extract_active_screen_timers(
+                help_screen, help_ocr, idle_button_points=post_btns, idle_keywords=("research",)
+            )
             if post_timers:
                 research_timer = min(post_timers)
             self.find_and_tap(help_screen, "templates/alliance_help.png")
 
         if research_timer:
             self.brain = save_brain(active_timers_update={"Academy Research": research_timer})
+        elif research_btns and "Academy Research" in self.brain.get("active_timers", {}):
+            self.brain = save_brain(active_timers_update={"Academy Research": 0})
 
         exit_screen, _ = self.capture_state()
         if self.find_and_tap(exit_screen, "templates/close_btn.png"):

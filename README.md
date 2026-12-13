@@ -22,11 +22,11 @@
 ## Key Features
 
 * **1-Click Desktop Dashboard (`app.py`, `Install_IK_Agent.bat`, & `Launch_IK_Agent.bat`)**:
-  * Automatically creates a virtual environment, installs dependencies on first run, locates BlueStacks `HD-Adb.exe`, connects ADB, and displays live stats, unified logs, and a sliding **Live Logs ⟷ Priority Viewer** panel.
-* **Self-Learning Priority Brain (`agent_brain.json`)**:
-  * Ranks buildings dynamically with priority scores clamped to `[-5.0, 10.0]` across a strict 15-building whitelist.
-  * Detects **Upgrade Condition** pop-ups, extracts missing prerequisite buildings via OCR, boosts prerequisite priority (`+2.5`), and puts blocked buildings on a 30-minute cooldown without penalizing them.
-  * Verifies every upgrade with a post-tap screenshot check before awarding `+1.5` score.
+  * Automatically creates a virtual environment, installs dependencies on first run, locates BlueStacks `HD-Adb.exe`, connects ADB, and displays live stats, unified logs, and a sliding **Live Logs ⟷ Progress Log** panel.
+* **Live Progress Log & Self-Learning Brain (`agent_brain.json`, see [`docs/PROGRESS_LOG_SPEC.md`](docs/PROGRESS_LOG_SPEC.md))**:
+  * Displays all 15 buildings (`#1`–`#15`) and 7 tasks (`#16`–`#22`) in fixed numbered order with live OCR-captured **Timers**, **Progress** bars (`%`), finish ETAs, and cooldowns so you can check game status without opening BlueStacks.
+  * Appends newly learned buildings and patterns (`#23+`) with a `NEW` badge and guaranteed unique names (keeping distinct names like `Gate Wall` or auto-marking `Wall-2`, `Wall-3` so no building is ever duplicated).
+  * Ranks priorities internally with scores clamped to `[-5.0, 10.0]`, detects **Upgrade Condition** pop-ups to boost missing prerequisites (`+2.5`) with a 30-minute cooldown, and verifies every upgrade before awarding `+1.5`.
 * **Silent Background Gameplay Learner (`teach_agent.py`)**:
   * Watches your manual taps over ADB (`getevent -l`) while you play and boosts priorities for buildings and tasks you choose, synced safely via cross-process file locking (`brain_lock.py`).
 * **Local Ollama Vision Eyes (On-Demand Model Dropdown)**:

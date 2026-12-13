@@ -1,3 +1,15 @@
+"""
+Atomic cross-process brain storage for IK-Agent (see GEMINI.md & docs/PROGRESS_LOG_SPEC.md).
+
+Key guarantees:
+- Strict whitelisting & [-5.0, 10.0] clamping for building_scores (15), task_scores (7),
+  prerequisites, and cooldowns (OCR junk is always rejected).
+- Live game timer tracking (active_timers) preserving started_at & max duration across speedups.
+- Zero-duplicate learned_events storage: recognizes distinct secondary buildings in
+  EXTRA_LEARNED_BUILDINGS (e.g. 'Gate Wall' without polluting building_scores), auto-numbers
+  colliding names ('Wall-2', 'Wall-3'), and collapses identical (base_name, note) repeats in place.
+"""
+
 import copy
 import difflib
 import json

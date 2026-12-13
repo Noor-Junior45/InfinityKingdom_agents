@@ -617,6 +617,129 @@ class TestPureHelpers(unittest.TestCase):
             created = os.listdir(tmpdir)
             self.assertTrue(any(f.startswith("IK-Agent.") for f in created))
 
+    def test_bot_green_bar_timer_detection_rejects_idle_castle_and_clears_stale(self):
+        """Verifies bot.py only records timers on green progress lines and ignores idle Upgrade/Research costs."""
+        extra_mods = {}
+        for mod_name in ("cv2", "numpy", "ppadb", "ppadb.client", "rapidocr_onnxruntime", "psutil"):
+            if mod_name not in sys.modules:
+                try:
+                    __import__(mod_name)
+                except ImportError:
+                    if mod_name == "ppadb.client":
+                        extra_mods[mod_name] = types.SimpleNamespace(Client=object)
+                    elif mod_name == "rapidocr_onnxruntime":
+                        extra_mods[mod_name] = types.SimpleNamespace(RapidOCR=object)
+                    elif mod_name == "psutil":
+                        extra_mods[mod_name] = types.SimpleNamespace(pid_exists=lambda _pid: True)
+                    else:
+                        extra_mods[mod_name] = types.SimpleNamespace(ndarray=object)
+
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+
+            # Build a compact 400x225 synthetic BGR frame (scales proportionally with screen_w/screen_h)
+            w, h = 400, 225
+            bg = (48, 56, 68)          # Dark slate UI background (BGR)
+            blue_btn = (250, 190, 90)  # Sky-blue Upgrade/Research button (BGR)
+            green_bar = (65, 210, 85)  # Vivid green progress bar ("green line") (BGR)
+            white = (255, 255, 255)    # White countdown digits drawn over green bar
+
+            frame = [[bg for _ in range(w)] for _ in range(h)]
+
+            def paint_rect(x1, y1, x2, y2, color):
+                for yy in range(max(0, y1), min(h, y2)):
+                    row = frame[yy]
+                    for xx in range(max(0, x1), min(w, x2)):
+                        row[xx] = color
+
+            # Row 1 (y~45): Idle Castle with static cost duration + blue Upgrade button (NO green bar)
+            paint_rect(310, 35, 380, 56, blue_btn)
+            # Tiny decorative 10x10 green icon near Castle row (must NOT trigger horizontal green bar)
+            paint_rect(140, 40, 150, 50, green_bar)
+
+            # Row 2 (y~105): Upgrading Academy with vivid green progress bar + white digits inside
+            paint_rect(140, 102, 260, 114, green_bar)
+            paint_rect(185, 105, 215, 111, white)  # Simulate white timer text splitting the green bar
+
+            # Row 3 (y~160): Newly started Wall upgrade (15% green fill on left of bar, timer centered)
+            paint_rect(140, 157, 175, 168, green_bar)
+
+            # Row 4 (y~200): Idle Farm with blue Upgrade button
+            paint_rect(310, 192, 380, 210, blue_btn)
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = w
+            agent.screen_h = h
+
+            # Direct green-bar pixel checks
+            self.assertFalse(agent.has_green_progress_bar(frame, 200, 45, w, h))   # Idle Castle
+            self.assertFalse(agent.has_green_progress_bar(frame, 345, 45, w, h))   # Blue Upgrade button
+            self.assertTrue(agent.has_green_progress_bar(frame, 200, 108, w, h))   # Upgrading Academy green line
+            self.assertTrue(agent.has_green_progress_bar(frame, 200, 162, w, h))   # Newly started Wall left green fill
+            self.assertFalse(agent.has_green_progress_bar(frame, 200, 200, w, h))  # Idle Farm
+
+            ocr_items = [
+                # Row 1: Castle idle (static cost 01:45:00 + Upgrade button)
+                ("Castle Lv", "Castle Lv.10", 70, 42),
+                ("", "01:45:00", 200, 45),
+                ("Upgrade", "Upgrade", 345, 45),
+                # Row 2: Academy actively upgrading (title slightly above green bar + white timer + Speed Up)
+                ("Academy Lv", "Academy Lv.9", 75, 96),
+                ("", "00:24:10", 200, 108),
+                ("Speed Up", "Speed Up", 345, 105),
+                # Row 3: Wall newly upgrading (short MM:SS timer on green line)
+                ("Wall Lv", "Wall Lv.8", 65, 154),
+                ("", "14:25", 200, 162),
+                # Row 4: Farm idle (static cost 00:18:00 + Upgrade button)
+                ("Farm Lv", "Farm Lv.7", 65, 198),
+                ("", "00:18:00", 200, 200),
+                ("Upgrade", "Upgrade", 345, 200),
+            ]
+            upgrade_buttons = [(345, 45), (345, 200)]
+
+            active_timers, idle_buildings = agent.extract_row_timers(
+                frame, ocr_items, upgrade_buttons=upgrade_buttons
+            )
+            self.assertNotIn("Castle", active_timers)
+            self.assertNotIn("Farm", active_timers)
+            self.assertEqual(active_timers.get("Academy"), 24 * 60 + 10)
+            self.assertEqual(active_timers.get("Wall"), 14 * 60 + 25)
+            self.assertIn("Castle", idle_buildings)
+            self.assertIn("Farm", idle_buildings)
+            self.assertNotIn("Academy", idle_buildings)
+            self.assertNotIn("Wall", idle_buildings)
+
+            # Academy Research screen check: blue Research button with cost 02:05:00 must be ignored
+            research_ocr = [
+                ("Research", "Research", 345, 42),
+                ("", "02:05:00", 345, 48),
+            ]
+            self.assertEqual(
+                agent.extract_active_screen_timers(
+                    frame, research_ocr, idle_button_points=[(345, 45)], idle_keywords=("research",)
+                ),
+                [],
+            )
+
+            # Saving updates clears previously false Castle timer while storing real Academy & Wall timers
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    brain_lock.save_brain(active_timers_update={"Castle": 6300})
+                    updates = dict(active_timers)
+                    for idle_b in idle_buildings:
+                        if idle_b not in active_timers:
+                            updates[idle_b] = 0
+                    snap = brain_lock.save_brain(active_timers_update=updates)
+                    self.assertNotIn("Castle", snap["active_timers"])
+                    self.assertIn("Academy", snap["active_timers"])
+                    self.assertIn("Wall", snap["active_timers"])
+
 
 # --- Strict Constraints Static Audit ---
 

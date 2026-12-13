@@ -1455,6 +1455,11 @@
         .replaceAll('"', "&quot;");
     }
 
+    // Progress Log invariants (1:1 mirror of app.py & docs/PROGRESS_LOG_SPEC.md):
+    // - Single merged table: #1-#15 buildings + #16-#22 tasks in fixed order (never re-sorted).
+    // - #23+ learned events append directly (no divider heading) with NEW badge right after the name.
+    // - Zero duplicate names: distinct buildings keep their name (e.g. Gate Wall), colliding names
+    //   auto-number (-2, -3, ...), and identical (stem, note) repeats refresh timestamp in place.
     function stripNumericSuffix(name) {
       const text = String(name || "").trim();
       const match = text.match(/^(.*?)-(\d+)$/);
@@ -1783,8 +1788,8 @@
       state.brain.prerequisites = { Castle: ["Wall", "Academy"] };
       state.brain.cooldowns = { Wall: nowSec + 1485 };
       state.brain.active_timers = {
-        Castle: { started_at: nowSec - 6500, ends_at: nowSec + 3690, duration: 10190 },
         Academy: { started_at: nowSec - 2800, ends_at: nowSec + 840, duration: 3640 },
+        "Spearmen Barracks": { started_at: nowSec - 4100, ends_at: nowSec + 1890, duration: 5990 },
         "Train Troops": { started_at: nowSec - 1200, ends_at: nowSec + 980, duration: 2180 },
         "Academy Research": { started_at: nowSec - 1900, ends_at: nowSec + 2850, duration: 4750 },
       };

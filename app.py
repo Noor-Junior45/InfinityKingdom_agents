@@ -662,7 +662,7 @@ def build_building_rows(
     sort_mode: str = "score_desc",
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Builds sorted, filtered building priority rows for the Priority Viewer."""
+    """Helper for building priority analysis/testing; Progress Log UI uses fixed-order build_progress_rows()."""
     if not brain or not isinstance(brain.get("building_scores"), dict):
         return []
 
@@ -826,7 +826,13 @@ def build_progress_rows(
     brain: dict[str, Any] | None,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Builds merged Buildings (#1-#15) + Tasks (#16-#22) in fixed numbered order (never re-sorted)."""
+    """
+    Progress Log core table builder (see docs/PROGRESS_LOG_SPEC.md).
+
+    Merges all 15 buildings (#1-#15) and 7 tasks (#16-#22) in fixed numbered order
+    (BUILDING_FIXED_ORDER + TASK_FIXED_ORDER). Rows are NEVER re-sorted when timers
+    start/finish or RL priority scores change.
+    """
     if not brain:
         return []
 
@@ -1370,7 +1376,7 @@ class RoundedButton:
 class SlidingViewToggle:
     """
     Smooth animated sliding toggle switch for switching between
-    'Live Logs' and 'Priority Viewer' via click or horizontal swipe drag.
+    'Live Logs' and 'Progress Log' via click or horizontal swipe drag.
     """
 
     def __init__(
@@ -1567,13 +1573,11 @@ class IKAgentDashboard:
         self._active_log_source = "all"
         self._active_log_level = "all"
 
-        # Sliding viewport & priority viewer state
+        # Sliding viewport & Progress Log state (fixed #1-#22 order + #23+ unique learned rows)
         self._active_view = "logs"  # "logs" | "priority"
-        self._slide_offset = 0.0  # 0.0 = Logs visible, -1.0 = Priority visible
+        self._slide_offset = 0.0  # 0.0 = Live Logs visible, -1.0 = Progress Log visible
         self._slide_anim_job: Any = None
         self._swipe_start_x: float | None = None
-        self._priority_tab = "buildings"
-        self._sort_mode = "timer_asc"
         self._building_row_map: dict[str, dict[str, Any]] = {}
 
         # Load persisted UI preferences
@@ -1594,8 +1598,7 @@ class IKAgentDashboard:
         self.adb_status_var = tk.StringVar(value="Waiting for environment check...")
         self.stats_var = tk.StringVar(value=format_stats_line(extract_stats(None)))
         self.stats_sync_var = tk.StringVar(value="Waiting for sync...")
-        self.priority_search_var = tk.StringVar(value="")
-        self.priority_detail_var = tk.StringVar(value="Loading priorities from agent_brain.json...")
+        self.priority_detail_var = tk.StringVar(value="Loading progress from agent_brain.json...")
         self.autoscroll_var = tk.BooleanVar(value=prefs["autoscroll"])
         self.stat_vars: dict[str, Any] = {
             key: tk.StringVar(value="0") for key, _ in STAT_DEFINITIONS
@@ -2294,7 +2297,6 @@ class IKAgentDashboard:
         self.priority_tree.tag_configure("score_low", foreground="#CBD5E1")
         self.priority_tree.tag_configure("score_neg", foreground="#F87171")
         self.priority_tree.tag_configure("cooldown", foreground="#FBBF24")
-        self.priority_tree.tag_configure("learned_divider", foreground=THEME["text_muted"])
         self.priority_tree.tag_configure("learned_item", foreground="#4ADE80")
         self.priority_tree.tag_configure("empty", foreground=THEME["text_muted"])
 
@@ -2369,7 +2371,6 @@ class IKAgentDashboard:
         step()
 
     def _bind_reactive_traces(self) -> None:
-        self.priority_search_var.trace_add("write", lambda *_: self._render_priority_table())
         self.use_vision_var.trace_add("write", lambda *_: self._update_vision_summary())
         self.vision_model_var.trace_add("write", lambda *_: self._update_vision_summary())
 
