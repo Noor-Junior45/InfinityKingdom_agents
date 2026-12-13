@@ -768,11 +768,12 @@ class IKAutomationAgent:
                 else:
                     self.consecutive_idle_cycles += 1
                     logger.warning(
-                        f"No known templates matched this cycle ({self.consecutive_idle_cycles}/3)."
+                        f"No known templates matched this cycle ({self.consecutive_idle_cycles}/1) — invoking Vision recovery immediately..."
                     )
-                    if self.consecutive_idle_cycles >= 3:
+                    if self.consecutive_idle_cycles >= 1:
                         self.recover_to_city()
                         self.consecutive_idle_cycles = 0
+                        continue  # Immediately start a fresh cycle after recovering!
 
                 if next_builder_timer:
                     sleep_seconds = max(120, min(next_builder_timer + 10, 480))
