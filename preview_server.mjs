@@ -51,6 +51,8 @@ function readDefaultBrain() {
     },
     prerequisites: {},
     cooldowns: {},
+    active_timers: {},
+    learned_events: [],
     stats: {
       upgrades_started: 0,
       troops_trained: 0,

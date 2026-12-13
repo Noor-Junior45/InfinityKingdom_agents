@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ============================================================
-echo   Building Standalone Windows Release (IK-Agent.exe)
+echo   Building Single Windows Installer (IK-Agent-Setup.exe)
 echo ============================================================
 echo.
 
@@ -40,34 +40,40 @@ echo Copying runtime scripts, templates, and assets into dist\IK-Agent\...
 copy /Y bot.py "dist\IK-Agent\" >nul
 copy /Y brain_lock.py "dist\IK-Agent\" >nul
 copy /Y teach_agent.py "dist\IK-Agent\" >nul
+copy /Y learn_from_video.py "dist\IK-Agent\" >nul
 copy /Y agent_brain.default.json "dist\IK-Agent\" >nul
 copy /Y README.md "dist\IK-Agent\" >nul
 xcopy /E /I /Y templates "dist\IK-Agent\templates" >nul
 xcopy /E /I /Y assets "dist\IK-Agent\assets" >nul
 
-echo.
-echo Creating portable ZIP archive (dist\IK-Agent-Windows-x64.zip)...
-if exist "dist\IK-Agent-Windows-x64.zip" del /F /Q "dist\IK-Agent-Windows-x64.zip"
-powershell -NoProfile -Command "Compress-Archive -Path 'dist\IK-Agent\*' -DestinationPath 'dist\IK-Agent-Windows-x64.zip' -Force"
+set "ISCC_EXE="
+where iscc >nul 2>nul && set "ISCC_EXE=iscc"
+if "%ISCC_EXE%"=="" if exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" set "ISCC_EXE=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
-where iscc >nul 2>nul
-if not errorlevel 1 (
-    echo Building Windows Setup Installer (dist\IK-Agent-Setup-x64.exe)...
-    iscc installer\IK-Agent-Setup.iss
+if not "%ISCC_EXE%"=="" (
+    echo.
+    echo Building single Windows installer (dist\IK-Agent-Setup.exe)...
+    "%ISCC_EXE%" installer\IK-Agent-Setup.iss
+    if errorlevel 1 (
+        echo [ERROR] Inno Setup build failed.
+        pause
+        exit /b 1
+    )
+    echo.
+    echo ============================================================
+    echo   Build complete!
+    echo   Single Installer : dist\IK-Agent-Setup.exe
+    echo ============================================================
 ) else (
-    echo [INFO] Inno Setup (iscc) not found locally — skipped Setup.exe.
-    echo        GitHub Actions builds BOTH the portable ZIP and Setup.exe automatically!
+    echo.
+    echo [INFO] Inno Setup 6 was not found locally.
+    echo        Built standalone folder at: dist\IK-Agent\IK-Agent.exe
+    echo        Push a git tag to let GitHub Actions build dist\IK-Agent-Setup.exe automatically!
 )
 
 echo.
-echo ============================================================
-echo   Build complete!
-echo   - Portable ZIP : dist\IK-Agent-Windows-x64.zip
-echo   - App folder   : dist\IK-Agent\IK-Agent.exe
-echo ============================================================
-echo.
 echo To publish automatically on GitHub Releases:
-echo   git tag v1.0.0
-echo   git push origin v1.0.0
+echo   git tag v1.0.1
+echo   git push origin v1.0.1
 echo.
 pause

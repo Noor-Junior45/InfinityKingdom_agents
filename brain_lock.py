@@ -63,6 +63,23 @@ TASK_WHITELIST = [
     "Gnome Hunting",
 ]
 
+EXTRA_LEARNED_BUILDINGS = [
+    "Gate Wall",
+    "Hall of Immortals",
+    "Tower of Knowledge",
+    "Alchemy Lab",
+    "Alliance Hall",
+    "Watchtower",
+    "Wishing Fountain",
+    "Merlin's Tower",
+    "Harbor",
+    "Market",
+    "Forge",
+    "Tavern",
+    "Arena",
+    "Mint",
+]
+
 TASK_KEYWORD_ALIASES = {
     "help": "Alliance Help",
     "collect": "Collect Troops",
@@ -121,6 +138,8 @@ DEFAULT_BRAIN = {
     },
     "prerequisites": {},
     "cooldowns": {},
+    "active_timers": {},
+    "learned_events": [],
     "stats": {
         "upgrades_started": 0,
         "troops_trained": 0,
@@ -131,6 +150,8 @@ DEFAULT_BRAIN = {
         "cycles": 0,
     },
 }
+
+MAX_LEARNED_EVENTS = 25
 
 
 def enforce_single_instance(pid_file: str) -> None:
@@ -220,6 +241,112 @@ def normalize_task_name(raw_text: str) -> str | None:
     return task_map[matches[0]] if matches else None
 
 
+_NUMERIC_SUFFIX_RE = re.compile(r"^(.*?)-(\d+)$")
+
+
+def strip_numeric_suffix(name: str) -> str:
+    """Strips a trailing '-2', '-3', etc. disambiguation suffix from a building/task name."""
+    text = str(name or "").strip()
+    m = _NUMERIC_SUFFIX_RE.match(text)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return text
+
+
+def normalize_extra_building_name(raw_text: str) -> str | None:
+    """Fuzzy-matches distinct secondary Infinity Kingdom buildings (e.g. Gate Wall, Tower of Knowledge)."""
+    if not raw_text:
+        return None
+    base = strip_numeric_suffix(raw_text)
+    cleaned = re.sub(r"[^a-zA-Z'\s]", "", base).strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    compact = re.sub(r"[\s']+", "", lowered)
+    if lowered in IGNORED_TOKENS or compact in IGNORED_TOKENS:
+        return None
+    cutoff = 0.85 if len(compact) < 6 else 0.75
+    extra_map = {b.lower(): b for b in EXTRA_LEARNED_BUILDINGS}
+    compact_map = {re.sub(r"[\s']+", "", b.lower()): b for b in EXTRA_LEARNED_BUILDINGS}
+    matches = difflib.get_close_matches(lowered, extra_map.keys(), n=1, cutoff=cutoff)
+    if matches:
+        return extra_map[matches[0]]
+    matches_c = difflib.get_close_matches(compact, compact_map.keys(), n=1, cutoff=cutoff)
+    if matches_c:
+        return compact_map[matches_c[0]]
+    return None
+
+
+def normalize_learned_name(raw_text: str, kind: str = "building") -> str | None:
+    """Normalizes a learned event label against distinct extra buildings, BUILDING_WHITELIST, or TASK_WHITELIST."""
+    if not raw_text:
+        return None
+    base = strip_numeric_suffix(raw_text)
+    if kind == "task":
+        return normalize_task_name(base)
+    # Check distinct secondary buildings (e.g. 'Gate Wall') before core buildings so they never collapse into 'Wall'
+    extra = normalize_extra_building_name(base)
+    if extra:
+        return extra
+    return normalize_building_name(base) or normalize_task_name(base)
+
+
+def assign_unique_learned_name(base_name: str, used_names_lower: set[str]) -> str:
+    """Returns a guaranteed non-duplicate display name: keeps distinct names as-is, or appends -2, -3, ..."""
+    stem = strip_numeric_suffix(base_name)
+    if not stem:
+        return ""
+    if stem.lower() not in used_names_lower:
+        used_names_lower.add(stem.lower())
+        return stem
+    idx = 2
+    while f"{stem}-{idx}".lower() in used_names_lower:
+        idx += 1
+    unique_name = f"{stem}-{idx}"
+    used_names_lower.add(unique_name.lower())
+    return unique_name
+
+
+def _merge_unique_learned_events(raw_events: list[dict], base_used: set[str] | None = None) -> list[dict]:
+    """Deduplicates identical (base, note) events in place and assigns guaranteed unique names (-2, -3, ...)."""
+    used_lower: set[str] = (
+        set(base_used)
+        if base_used is not None
+        else ({b.lower() for b in BUILDING_WHITELIST} | {t.lower() for t in TASK_WHITELIST})
+    )
+    out: list[dict] = []
+    dedup_index: dict[tuple[str, str], int] = {}
+
+    for ev in raw_events:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind", "building")).lower()
+        raw_name = str(ev.get("name", "")).strip()
+        norm_base = normalize_learned_name(raw_name, kind=kind)
+        if not norm_base:
+            continue
+        if kind not in ("building", "task"):
+            kind = "task" if norm_base in TASK_WHITELIST else "building"
+        note = str(ev.get("note", "Learned")).strip()[:80]
+        try:
+            ev_ts = float(ev.get("ts", time.time()))
+        except (TypeError, ValueError):
+            ev_ts = time.time()
+
+        dedup_key = (norm_base.lower(), note.lower())
+        if dedup_key in dedup_index:
+            # Same building/task + same learned reason: refresh timestamp instead of duplicating
+            existing = out[dedup_index[dedup_key]]
+            existing["ts"] = max(float(existing.get("ts", 0.0)), ev_ts)
+            continue
+
+        unique_name = assign_unique_learned_name(norm_base, used_lower)
+        dedup_index[dedup_key] = len(out)
+        out.append({"name": unique_name, "kind": kind, "note": note, "ts": ev_ts})
+
+    return out[-MAX_LEARNED_EVENTS:]
+
+
 def _write_default_brain_to_target() -> None:
     brain_parent = os.path.dirname(os.path.abspath(BRAIN_FILE))
     if brain_parent:
@@ -275,6 +402,31 @@ def _sanitize_brain_dict(data: dict) -> dict:
             norm_k = normalize_building_name(raw_k)
             if norm_k and isinstance(ts, (int, float)):
                 clean["cooldowns"][norm_k] = float(ts)
+
+    raw_timers = data.get("active_timers", {})
+    if isinstance(raw_timers, dict):
+        now_ts = time.time()
+        for raw_k, entry in raw_timers.items():
+            norm_k = normalize_building_name(raw_k) or normalize_task_name(raw_k)
+            if not norm_k or not isinstance(entry, dict):
+                continue
+            try:
+                started_at = float(entry.get("started_at", 0.0))
+                ends_at = float(entry.get("ends_at", 0.0))
+                duration = max(1, int(entry.get("duration", max(1, int(ends_at - started_at)))))
+            except (TypeError, ValueError):
+                continue
+            # Keep active timers and very recently finished ones (5m grace)
+            if ends_at > now_ts - 300:
+                clean["active_timers"][norm_k] = {
+                    "started_at": started_at,
+                    "ends_at": ends_at,
+                    "duration": duration,
+                }
+
+    raw_events = data.get("learned_events", [])
+    if isinstance(raw_events, list):
+        clean["learned_events"] = _merge_unique_learned_events(raw_events[-MAX_LEARNED_EVENTS * 2 :])
 
     raw_stats = data.get("stats", {})
     if isinstance(raw_stats, dict):
@@ -347,7 +499,14 @@ def _write_brain_unlocked(brain: dict) -> None:
     tmp_file = f"{BRAIN_FILE}.{os.getpid()}.tmp"
     with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(sanitized, f, indent=2)
-    os.replace(tmp_file, BRAIN_FILE)
+    for attempt in range(5):
+        try:
+            os.replace(tmp_file, BRAIN_FILE)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.025 * (attempt + 1))
 
 
 def load_brain() -> dict:
@@ -368,9 +527,12 @@ def save_brain(
     stat_deltas: dict[str, int] | None = None,
     prerequisites_update: dict[str, list[str]] | None = None,
     cooldowns_update: dict[str, float] | None = None,
+    active_timers_update: dict[str, int | float] | None = None,
+    learned_events_append: list[dict[str, object]] | None = None,
 ) -> dict:
     with acquire_brain_lock():
         current = _read_brain_unlocked()
+        now_ts = time.time()
 
         if building_deltas:
             for b_name, delta in building_deltas.items():
@@ -407,6 +569,44 @@ def save_brain(
                 norm_k = normalize_building_name(raw_k)
                 if norm_k:
                     current["cooldowns"][norm_k] = float(expiry_ts)
+
+        if active_timers_update:
+            timers_map = current.setdefault("active_timers", {})
+            for raw_k, rem_sec in active_timers_update.items():
+                norm_k = normalize_building_name(raw_k) or normalize_task_name(raw_k)
+                if not norm_k:
+                    continue
+                try:
+                    rem = int(rem_sec)
+                except (TypeError, ValueError):
+                    continue
+                if rem <= 0:
+                    timers_map.pop(norm_k, None)
+                    continue
+                new_ends = now_ts + rem
+                existing = timers_map.get(norm_k)
+                if isinstance(existing, dict) and float(existing.get("ends_at", 0.0)) > now_ts:
+                    started_at = float(existing.get("started_at", now_ts))
+                    orig_dur = int(existing.get("duration", rem))
+                    duration = max(orig_dur, rem, int(new_ends - started_at))
+                else:
+                    started_at = now_ts
+                    duration = rem
+                timers_map[norm_k] = {
+                    "started_at": started_at,
+                    "ends_at": new_ends,
+                    "duration": max(1, duration),
+                }
+
+        if learned_events_append:
+            combined = list(current.get("learned_events", []))
+            for ev in learned_events_append:
+                if not isinstance(ev, dict):
+                    continue
+                ev_copy = dict(ev)
+                ev_copy.setdefault("ts", now_ts)
+                combined.append(ev_copy)
+            current["learned_events"] = _merge_unique_learned_events(combined)
 
         _write_brain_unlocked(current)
         return current

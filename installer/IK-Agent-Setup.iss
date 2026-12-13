@@ -1,7 +1,7 @@
 ; Inno Setup Installer Script for Infinity Kingdom Agent (IK-Agent)
-; Produces a standard Windows Setup Wizard (IK-Agent-Setup-x64.exe)
-; Installs per-user under %LocalAppData%\Programs\IK-Agent (no Admin UAC required,
-; ensuring agent_brain.json and log files remain writable at runtime).
+; Produces ONE single standalone Windows installer: IK-Agent-Setup.exe
+; Installs per-user under %LocalAppData%\Programs\IK-Agent (no Admin UAC prompt,
+; zero Python setup, automatic Desktop & Start Menu shortcuts, clean Uninstall).
 
 #ifndef AppVersion
   #define AppVersion "1.0.0"
@@ -23,10 +23,14 @@ AppUpdatesURL={#AppURL}/releases
 DefaultDirName={localappdata}\Programs\IK-Agent
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+DisableDirPage=auto
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+CloseApplications=yes
+CloseApplicationsFilter=*.exe
+RestartApplications=no
 OutputDir=..\dist
-OutputBaseFilename=IK-Agent-Setup-x64
+OutputBaseFilename=IK-Agent-Setup
 SetupIconFile=..\assets\ik_agent.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 Compression=lzma2/ultra64

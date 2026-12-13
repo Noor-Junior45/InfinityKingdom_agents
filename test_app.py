@@ -384,23 +384,30 @@ class TestPureHelpers(unittest.TestCase):
             app.enforce_supported_python_version()
 
     def test_frozen_meipass_and_appdata_resolution(self):
-        import brain_lock
+        extra_mods = {}
+        try:
+            import psutil  # noqa: F401
+        except ImportError:
+            extra_mods["psutil"] = types.SimpleNamespace(pid_exists=lambda _pid: True)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            meipass = os.path.join(tmpdir, "_internal")
-            appdata = os.path.join(tmpdir, "Roaming")
-            os.makedirs(meipass, exist_ok=True)
-            with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
-                sys, "_MEIPASS", meipass, create=True
-            ), mock.patch.dict(os.environ, {"APPDATA": appdata}):
-                self.assertEqual(app._resolve_base_dir(), meipass)
-                self.assertEqual(brain_lock.get_bundle_dir(), meipass)
-                data_dir = app._resolve_data_dir()
-                bl_data_dir = brain_lock.get_data_dir()
-                self.assertEqual(data_dir, bl_data_dir)
-                self.assertTrue(os.path.isdir(data_dir))
-                if os.name == "nt":
-                    self.assertEqual(data_dir, os.path.join(appdata, "IK-Agent"))
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                meipass = os.path.join(tmpdir, "_internal")
+                appdata = os.path.join(tmpdir, "Roaming")
+                os.makedirs(meipass, exist_ok=True)
+                with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
+                    sys, "_MEIPASS", meipass, create=True
+                ), mock.patch.dict(os.environ, {"APPDATA": appdata}):
+                    self.assertEqual(app._resolve_base_dir(), meipass)
+                    self.assertEqual(brain_lock.get_bundle_dir(), meipass)
+                    data_dir = app._resolve_data_dir()
+                    bl_data_dir = brain_lock.get_data_dir()
+                    self.assertEqual(data_dir, bl_data_dir)
+                    self.assertTrue(os.path.isdir(data_dir))
+                    if os.name == "nt":
+                        self.assertEqual(data_dir, os.path.join(appdata, "IK-Agent"))
 
     def test_extract_stats_handles_all_seven_keys_and_bad_values(self):
         brain = {
@@ -459,9 +466,121 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual([r["name"] for r in alpha], ["Academy", "Castle", "Farm", "Wall"])
 
     def test_task_rows_and_log_classification_and_filtering(self):
-        brain = {"task_scores": {"Alliance Help": 10.0, "Gnome Hunting": 7.0}}
-        trows = app.build_task_rows(brain)
-        self.assertEqual([r["name"] for r in trows], ["Alliance Help", "Gnome Hunting"])
+        now = 5000.0
+        brain = {
+            "task_scores": {"Alliance Help": 10.0, "Train Troops": 9.0, "Gnome Hunting": 7.0},
+            "active_timers": {
+                "Train Troops": {"started_at": now - 600, "ends_at": now + 600, "duration": 1200}
+            },
+        }
+        trows = app.build_task_rows(brain, sort_mode="timer_asc", now=now)
+        self.assertEqual([r["name"] for r in trows], ["Train Troops", "Alliance Help", "Gnome Hunting"])
+        self.assertTrue(trows[0]["timer_active"])
+        self.assertEqual(trows[0]["timer_text"], "10m 00s")
+        self.assertEqual(trows[0]["progress_pct"], 50)
+        self.assertIn("50%", trows[0]["progress_bar"])
+        self.assertTrue(trows[0]["status_text"].startswith("Active · Done "))
+        self.assertEqual(trows[1]["timer_text"], "—")
+        self.assertEqual(trows[1]["progress_bar"], "—")
+
+    def test_timer_formatting_progress_bar_and_learned_rows(self):
+        now = 10000.0
+        self.assertEqual(app.format_timer_remaining(None, now=now), (False, "—", 0, "", 0))
+        self.assertEqual(
+            app.format_timer_remaining({"started_at": now - 100, "ends_at": now - 1, "duration": 100}, now=now),
+            (False, "—", 0, "", 0),
+        )
+        active, cd, pct, eta, rem = app.format_timer_remaining(
+            {"started_at": now - 2700, "ends_at": now + 900, "duration": 3600}, now=now
+        )
+        self.assertTrue(active)
+        self.assertEqual(cd, "15m 00s")
+        self.assertEqual(pct, 75)
+        self.assertEqual(rem, 900)
+        self.assertTrue(eta.startswith("Done "))
+        self.assertEqual(app.progress_bar(75, True), "██████░░ 75%")
+        self.assertEqual(app.progress_bar(75, False), "—")
+
+        active_h, cd_h, _, _, _ = app.format_timer_remaining(
+            {"started_at": now - 100, "ends_at": now + 3665, "duration": 3765}, now=now
+        )
+        self.assertTrue(active_h)
+        self.assertEqual(cd_h, "01:01:05")
+
+        active_d, cd_d, _, _, _ = app.format_timer_remaining(
+            {"started_at": now - 100, "ends_at": now + 90000, "duration": 90100}, now=now
+        )
+        self.assertTrue(active_d)
+        self.assertEqual(cd_d, "1d 01:00")
+
+        brain = {
+            "learned_events": [
+                {"name": "Wall", "kind": "building", "note": "Needed by Castle (+2.5)", "ts": now - 60},
+                {"name": "Gate Wall", "kind": "building", "note": "New building learned (+2.5)", "ts": now - 45},
+                {"name": "Wall", "kind": "building", "note": "Needed by Castle (+2.5)", "ts": now - 40},
+                {"name": "Wall", "kind": "building", "note": "Learned from your play (+2.5)", "ts": now - 35},
+                {"name": "Train Troops", "kind": "task", "note": "Learned from your play (+1.0)", "ts": now - 30},
+                {"name": "Academy", "kind": "building", "note": "Upgrade verified (+1.5)", "ts": now},
+            ]
+        }
+        b_learned = app.build_learned_rows(brain, kind_filter="building")
+        # Wall -> Wall-2, Gate Wall keeps its distinct name, repeated same-note Wall collapsed, second distinct Wall -> Wall-3, Academy -> Academy-2
+        self.assertEqual([e["name"] for e in b_learned], ["Wall-2", "Gate Wall", "Wall-3", "Academy-2"])
+        t_learned = app.build_learned_rows(brain, kind_filter="task")
+        self.assertEqual([e["name"] for e in t_learned], ["Train Troops-2"])
+
+    def test_brain_lock_active_timers_and_learned_events_whitelist_and_speedup(self):
+        extra_mods = {}
+        try:
+            import psutil  # noqa: F401
+        except ImportError:
+            extra_mods["psutil"] = types.SimpleNamespace(pid_exists=lambda _pid: True)
+
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    # Save valid building + task timer + bogus OCR garbage key
+                    snap1 = brain_lock.save_brain(
+                        active_timers_update={"Castle": 3600, "Train Troops": 900, "Random OCR Junk": 500},
+                        learned_events_append=[
+                            {"name": "Wall", "kind": "building", "note": "Needed by Castle (+2.5)"},
+                            {"name": "Gate Wall", "kind": "building", "note": "New building learned (+2.5)"},
+                            {"name": "Bogus Label", "kind": "building", "note": "Should be ignored"},
+                        ],
+                    )
+                    self.assertIn("Castle", snap1["active_timers"])
+                    self.assertIn("Train Troops", snap1["active_timers"])
+                    self.assertNotIn("Random OCR Junk", snap1["active_timers"])
+                    # Gate Wall must NOT leak into whitelisted building_scores
+                    self.assertNotIn("Gate Wall", snap1["building_scores"])
+                    self.assertEqual([e["name"] for e in snap1["learned_events"]], ["Wall-2", "Gate Wall"])
+
+                    orig_started = snap1["active_timers"]["Castle"]["started_at"]
+                    orig_duration = snap1["active_timers"]["Castle"]["duration"]
+
+                    # Speedup reduces remaining time -> started_at & max duration must be preserved!
+                    # Repeating identical Wall+note deduplicates; distinct Wall+note becomes Wall-3; Academy becomes Academy-2.
+                    snap2 = brain_lock.save_brain(
+                        active_timers_update={"Castle": 2400},
+                        learned_events_append=[
+                            {"name": "Wall", "kind": "building", "note": "Needed by Castle (+2.5)"},
+                            {"name": "Wall", "kind": "building", "note": "Learned from your play (+2.5)"},
+                            {"name": "Academy", "kind": "building", "note": "Upgrade verified (+1.5)"},
+                        ],
+                    )
+                    self.assertEqual(snap2["active_timers"]["Castle"]["started_at"], orig_started)
+                    self.assertGreaterEqual(snap2["active_timers"]["Castle"]["duration"], orig_duration)
+                    self.assertEqual(
+                        [e["name"] for e in snap2["learned_events"]],
+                        ["Wall-2", "Gate Wall", "Wall-3", "Academy-2"],
+                    )
 
         self.assertEqual(app.classify_log_line("2026-12-13 10:00:00 [ERROR] Boom"), "error")
         self.assertEqual(app.classify_log_line("2026-12-13 10:00:00 [WARNING] Slow"), "warning")
@@ -586,10 +705,20 @@ class TestDashboardJourneys(unittest.TestCase):
     def _sample_brain(self):
         with open(os.path.join(app.BASE_DIR, "agent_brain.default.json"), "r", encoding="utf-8") as f:
             data = json.load(f)
+        now = time.time()
         data["stats"]["cycles"] = 42
         data["stats"]["upgrades_started"] = 12
         data["stats"]["healing_cycles"] = 5
         data["prerequisites"]["Castle"] = ["Wall"]
+        data["active_timers"]["Academy"] = {
+            "started_at": now - 1800,
+            "ends_at": now + 1800,
+            "duration": 3600,
+        }
+        data["learned_events"] = [
+            {"name": "Wall", "kind": "building", "note": "Needed by Castle (+2.5)", "ts": now - 60},
+            {"name": "Train Troops", "kind": "task", "note": "Learned from your play (+1.0)", "ts": now - 30},
+        ]
         return data
 
     def test_full_dashboard_lifecycle_stats_priorities_logs_and_controls(self):
@@ -609,33 +738,70 @@ class TestDashboardJourneys(unittest.TestCase):
         self.assertEqual(dash.stat_vars["upgrades_started"].get(), "12")
         self.assertEqual(dash.stat_vars["healing_cycles"].get(), "5")
 
-        # 2. Verify all 15 buildings rendered in priority viewer, top is Castle
+        # 2. Verify Progress Log toggle label, headings, fixed #1-#22 merged order, and bottom Recently Learned
+        self.assertEqual(dash.view_toggle._right_label, "Progress Log")
+        self.assertFalse(hasattr(dash, "chk_vision"))
+        self.assertFalse(hasattr(dash, "btn_tab_buildings"))
+        self.assertFalse(hasattr(dash, "btn_tab_tasks"))
+        self.assertFalse(hasattr(dash, "entry_priority_search"))
+        self.assertFalse(hasattr(dash, "btn_sort_priority"))
+
+        self.assertEqual(dash.priority_tree.headings["name"]["text"], "Building / Task")
+        self.assertEqual(dash.priority_tree.headings["score"]["text"], "Timer")
+        self.assertEqual(dash.priority_tree.headings["meter"]["text"], "Progress")
+        self.assertEqual(dash.priority_tree.headings["status"]["text"], "Status / Cooldown")
+
         children = dash.priority_tree.get_children()
-        self.assertEqual(len(children), 15)
+        # 15 buildings + 7 tasks + 2 merged learned events = 24 rows (no Recently Learned divider row)
+        self.assertEqual(len(children), 24)
+        for cid in children:
+            vals = dash.priority_tree.item(cid, "values")
+            self.assertNotIn("Recently Learned", str(vals[1]))
+
+        # Row #1 is always Castle (fixed number order, NOT re-sorted even though Academy has an active timer!)
         first_vals = dash.priority_tree.item(children[0], "values")
+        self.assertEqual(first_vals[0], "#1")
         self.assertEqual(first_vals[1], "Castle")
         self.assertEqual(first_vals[4], "Needs Wall")
 
-        # Select row -> detail footer updates with prerequisites
+        # Row #3 is Academy with its active timer & progress bar
+        third_vals = dash.priority_tree.item(children[2], "values")
+        self.assertEqual(third_vals[0], "#3")
+        self.assertEqual(third_vals[1], "Academy")
+        self.assertIn("%", third_vals[3])
+        self.assertTrue(third_vals[4].startswith("Upgrading · Done "))
+
+        # Row #16 is the first merged task (Alliance Help)
+        task1_vals = dash.priority_tree.item(children[15], "values")
+        self.assertEqual(task1_vals[0], "#16")
+        self.assertEqual(task1_vals[1], "Alliance Help")
+
+        # Last rows continue numbering (#23, #24) with guaranteed unique names (never duplicating #2 Wall or #18 Train Troops)
+        all_rendered_names = [
+            str(dash.priority_tree.item(cid, "values")[1]).replace("  NEW", "").strip().lower()
+            for cid in children
+        ]
+        self.assertEqual(len(all_rendered_names), len(set(all_rendered_names)))
+
+        learned1_vals = dash.priority_tree.item(children[-2], "values")
+        self.assertEqual(learned1_vals[0], "#23")
+        self.assertEqual(learned1_vals[1], "Wall-2  NEW")
+        self.assertEqual(learned1_vals[3], "Learned")
+        learned2_vals = dash.priority_tree.item(children[-1], "values")
+        self.assertEqual(learned2_vals[0], "#24")
+        self.assertEqual(learned2_vals[1], "Train Troops-2  NEW")
+
+        # Select Castle row -> detail footer updates with prerequisites
         dash.priority_tree.selection_set(children[0])
         dash._on_priority_row_selected()
         self.assertIn("Prereqs: Wall", dash.priority_detail_var.get())
 
-        # Search filter works reactively
-        dash.priority_search_var.set("barracks")
-        self.assertEqual(len(dash.priority_tree.get_children()), 4)
-        dash.priority_search_var.set("")
-
-        # Switch between Live Logs and Priority Viewer via sliding switcher
+        # Switch between Live Logs and Progress Log via sliding switcher
         self.assertEqual(dash._active_view, "logs")
         dash.switch_main_view("priority")
         self.assertEqual(dash._active_view, "priority")
         dash.switch_main_view("logs")
         self.assertEqual(dash._active_view, "logs")
-
-        # Switch to Tasks tab -> 7 tasks rendered
-        dash._switch_priority_tab("tasks")
-        self.assertEqual(len(dash.priority_tree.get_children()), 7)
 
         # 3. Verify Bot start/stop & Learner start/stop launch exact commands
         fake_bot_proc = mock.MagicMock()
@@ -654,6 +820,8 @@ class TestDashboardJourneys(unittest.TestCase):
             dash.stop_bot()
             fake_bot_proc.terminate.assert_called_once()
             self.assertIsNone(dash.bot_proc)
+            self.assertEqual(dash.status_badge.config.get("text"), "OFFLINE")
+            self.assertEqual(dash.status_badge.config.get("fg"), app.THEME["danger"])
 
         fake_teach_proc = mock.MagicMock()
         fake_teach_proc.pid = 9876

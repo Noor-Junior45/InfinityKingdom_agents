@@ -4,17 +4,18 @@
 
 ---
 
-## Download for Windows (No Python Required)
+## Download for Windows (1-Click Direct Download — No Python Needed)
 
-[![Download Latest Release](https://img.shields.io/github/v/release/Noor-Junior45/InfinityKingdom_agents?label=Download%20IK-Agent%20for%20Windows&style=for-the-badge&color=16A34A)](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest)
+[![Download IK-Agent for Windows](https://img.shields.io/badge/⬇%20Download%20IK--Agent%20Setup%20(.exe)-Windows%2010%20%2F%2011%20(64--bit)-16A34A?style=for-the-badge&logo=windows)](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup.exe)
 
-1. Go to the **[GitHub Releases page](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest)**.
-2. Under **Assets**, download either:
-   * **`IK-Agent-Setup-x64.exe`** *(Recommended)* — Double-click to install with a standard Windows Setup Wizard (creates Start Menu & Desktop shortcuts + clean Uninstaller).
-   * **`IK-Agent-Windows-x64.zip`** *(Portable)* — Unzip anywhere and double-click **`IK-Agent.exe`** (no installation or Python required).
-3. Open **BlueStacks** (with ADB enabled below) and click **▶ Start Bot**.
+> Click the green button above to **start downloading `IK-Agent-Setup.exe` immediately** (no need to open Tags or Releases). Everything is bundled inside one installer — no Python, no coding, and no admin password required.
 
-> **Windows SmartScreen note:** Since open-source builds are unsigned, Windows may show *"Windows protected your PC"* on first run. Click **More info → Run anyway** (or verify the file hash against `SHA256SUMS.txt` on the release page).
+### 3-Step Gamer Setup
+1. **Install**: Double-click the downloaded **`IK-Agent-Setup.exe`** and click **Next → Install → Finish**. *(If Windows shows "Windows protected your PC" because the app is open-source/unsigned, click **More info → Run anyway**.)*
+2. **Turn on ADB in BlueStacks**: Follow the two screenshot steps in [BlueStacks Setup](#bluestacks-setup-required-before-running) below.
+3. **Start Farming**: Open **Infinity Kingdom Agent** from your Desktop shortcut, open **Infinity Kingdom** in BlueStacks on your main City screen, and click **▶ Start Bot**.
+
+*(Looking for older versions or SHA-256 verification hashes? See [All Releases](https://github.com/Noor-Junior45/InfinityKingdom_agents/releases).)*
 
 ---
 
@@ -130,12 +131,12 @@ wscript.exe .\start_auto_learner.vbs
 
 ### 7. Publish a New Downloadable App Release on GitHub (Automated)
 
-This repository includes a **GitHub Actions** workflow (`.github/workflows/release-windows.yml`) that automatically compiles both **`IK-Agent-Setup-x64.exe`** and **`IK-Agent-Windows-x64.zip`** in the cloud and publishes them to your **GitHub Releases** page:
+This repository includes a **GitHub Actions** workflow (`.github/workflows/release-windows.yml`) that automatically runs tests, compiles **`IK-Agent-Setup.exe`**, and publishes it as your latest GitHub Release so the direct download button at the top of this README always delivers the newest version:
 
 ```powershell
-# Tag a version and push — GitHub builds and publishes the .exe & .zip automatically
-git tag v1.0.0
-git push origin v1.0.0
+# Tag a version and push — GitHub builds and publishes IK-Agent-Setup.exe automatically
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
 *(You can also trigger a build manually anytime from GitHub → **Actions → Build & Publish Windows Desktop Release → Run workflow**, or build locally on Windows with `.\build_desktop_exe.bat`.)*

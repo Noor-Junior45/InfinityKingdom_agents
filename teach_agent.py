@@ -13,6 +13,7 @@ from brain_lock import (
     enforce_single_instance,
     get_data_dir,
     normalize_building_name,
+    normalize_extra_building_name,
     normalize_task_name,
     save_brain,
 )
@@ -107,16 +108,28 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
         candidates = []
         for t, cx, cy in items:
             if cx < x_col_max and abs(cy - py) < y_tol_row:
+                extra = normalize_extra_building_name(t)
+                if extra:
+                    candidates.append((abs(cy - py), extra, False))
+                    continue
                 canonical = normalize_building_name(t)
                 if canonical:
-                    candidates.append((abs(cy - py), canonical))
+                    candidates.append((abs(cy - py), canonical, True))
 
         if candidates:
             candidates.sort(key=lambda x: x[0])
-            building_name = candidates[0][1]
-            updated = save_brain(building_deltas={building_name: 2.5})
-            new_score = updated["building_scores"].get(building_name, 0.0)
-            logger.info(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
+            _, building_name, is_whitelisted = candidates[0]
+            updated = save_brain(
+                building_deltas={building_name: 2.5} if is_whitelisted else None,
+                learned_events_append=[
+                    {"name": building_name, "kind": "building", "note": "Learned from your play (+2.5)"}
+                ],
+            )
+            if is_whitelisted:
+                new_score = updated["building_scores"].get(building_name, 0.0)
+                logger.info(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
+            else:
+                logger.info(f"[LEARNED BUILDING] Distinct building '{building_name}' recorded.")
             return
 
     nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
@@ -124,7 +137,12 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
     if nearest and (abs(nearest[0][1] - px) + abs(nearest[0][2] - py)) < max_dist:
         canonical_task = normalize_task_name(nearest[0][0])
         if canonical_task:
-            updated = save_brain(task_deltas={canonical_task: 1.0})
+            updated = save_brain(
+                task_deltas={canonical_task: 1.0},
+                learned_events_append=[
+                    {"name": canonical_task, "kind": "task", "note": "Learned from your play (+1.0)"}
+                ],
+            )
             new_score = updated["task_scores"].get(canonical_task, 0.0)
             logger.info(f"[LEARNED TASK] '{canonical_task}' at ({px}, {py}) -> Score: {new_score}")
 

@@ -148,7 +148,7 @@
 
     .status-ready { background: var(--success-soft); color: var(--success); }
     .status-active { background: var(--success-soft); color: var(--success); }
-    .status-stopped { background: #1F2430; color: var(--text-muted); }
+    .status-offline, .status-stopped { background: var(--danger-soft); color: var(--danger); }
     .status-warn { background: var(--warning-soft); color: var(--warning); }
 
     /* Main Workspace Body */
@@ -165,6 +165,7 @@
     .settings-row {
       display: flex;
       align-items: center;
+      justify-content: space-between;
       gap: 14px;
       flex-wrap: wrap;
     }
@@ -175,6 +176,13 @@
       gap: 14px;
       flex-wrap: wrap;
       flex: 1;
+    }
+
+    .settings-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
     }
 
     .field-group {
@@ -819,6 +827,7 @@
     table.priority-table tbody tr.selected { background: var(--bg-selected); }
     table.priority-table tbody td { padding: 8px 12px; white-space: nowrap; }
 
+    .score-upgrading { color: #38BDF8; }
     .score-high { color: #4ADE80; }
     .score-mid { color: #60A5FA; }
     .score-low { color: #CBD5E1; }
@@ -826,10 +835,77 @@
     .score-cooldown { color: #FBBF24; }
     .text-muted-cell { color: var(--text-muted); }
 
+    .progress-cell {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      width: 112px;
+    }
+
+    .progress-track {
+      display: block;
+      flex: 1;
+      height: 7px;
+      background: #1C2333;
+      border: 1px solid #2A354D;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      display: block;
+      height: 100%;
+      background: linear-gradient(90deg, #0EA5E9 0%, #38BDF8 100%);
+      border-radius: 3px;
+      transition: width 350ms ease;
+    }
+
+    .progress-pct {
+      font-size: 11px;
+      font-weight: 600;
+      color: #38BDF8;
+      min-width: 30px;
+      text-align: right;
+    }
+
+    tr.learned-item-row td {
+      color: #4ADE80;
+    }
+
+    .learned-name-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .learned-tag {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(34, 197, 94, 0.14);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      color: #4ADE80;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+
+    .learned-badge {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 4px;
+      background: rgba(34, 197, 94, 0.12);
+      color: #4ADE80;
+      font-size: 10.5px;
+      font-weight: 600;
+    }
+
     .page-footer {
       background: var(--bg-surface);
       border-top: 1px solid var(--border);
-      padding: 7px 14px;
+      height: 30px;
+      padding: 0 14px;
       font-size: 11px;
       color: var(--text-muted);
       display: flex;
@@ -849,6 +925,47 @@
     .page-footer > span:last-child {
       flex-shrink: 0;
       white-space: nowrap;
+    }
+
+    .page-footer > span:only-child {
+      margin-left: auto;
+    }
+
+    .btn-footer-clear {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 20px;
+      padding: 0 8px;
+      border-radius: 4px;
+      border: 1px solid rgba(239, 68, 68, 0.28);
+      background: rgba(239, 68, 68, 0.08);
+      color: #F87171;
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, transform 90ms ease;
+    }
+
+    .btn-footer-clear:hover {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: #FCA5A5;
+    }
+
+    .btn-footer-clear:active {
+      transform: translateY(0.5px);
+      background: rgba(220, 38, 38, 0.26);
+    }
+
+    .btn-footer-clear svg {
+      width: 11px;
+      height: 11px;
+      flex-shrink: 0;
     }
 
     /* Dark Scrollbar */
@@ -955,14 +1072,8 @@
         <section class="settings-row" aria-label="ADB and Vision settings">
           <div class="settings-left">
             <div class="field-group">
-              <label for="adbPortInput" class="field-label">ADB Port:</label>
-              <input id="adbPortInput" type="text" class="text-input port-input mono" value="5555" />
-            </div>
-            <label class="check-wrap">
-              <input id="useVisionCheck" type="checkbox" checked />
-              <span>Ollama Vision Eyes</span>
-            </label>
-            <div id="visionPicker" class="vision-picker">
+              <span class="field-label">Ollama Vision Eyes:</span>
+              <div id="visionPicker" class="vision-picker">
               <input id="visionModelInput" type="hidden" value="moondream" />
               <button id="visionDropdownBtn" type="button" class="vision-trigger" aria-haspopup="listbox" aria-expanded="false" title="Select Ollama vision agent">
                 <span id="visionSelectedLabel" class="vision-trigger-text">
@@ -987,16 +1098,23 @@
                 </div>
                 <div id="visionOptionList" class="vision-menu-list"></div>
               </div>
+              </div>
             </div>
           </div>
-          <button id="btnConnectAdb" type="button" class="btn btn-blue btn-sm">Connect BlueStacks ADB</button>
+          <div class="settings-right">
+            <div class="field-group">
+              <label for="adbPortInput" class="field-label">ADB Port:</label>
+              <input id="adbPortInput" type="text" class="text-input port-input mono" value="5555" />
+            </div>
+            <button id="btnConnectAdb" type="button" class="btn btn-blue btn-sm">Connect BlueStacks ADB</button>
+          </div>
         </section>
 
         <!-- Row 3: Action Buttons Row -->
         <section class="actions-row" aria-label="Primary bot controls">
           <button id="btnStartBot" type="button" class="btn btn-green">▶  Start Bot</button>
           <button id="btnStopBot" type="button" class="btn btn-red" disabled>■  Stop Bot</button>
-          <button id="btnToggleLearner" type="button" class="btn btn-sky">👁  Start Gameplay Learner</button>
+          <button id="btnToggleLearner" type="button" class="btn btn-sky">👁  Start Learner</button>
           <span class="spacer"></span>
           <button id="btnResetBrain" type="button" class="btn btn-slate">↺  Reset Brain</button>
         </section>
@@ -1013,10 +1131,10 @@
         <!-- Row 5: Single-Row Sliding Toggle + Contextual Controls -->
         <section class="switcher-row" aria-label="View switcher and active panel tools">
           <div class="switcher-left">
-            <div id="slideSwitch" class="slide-switch" data-view="logs" role="tablist" aria-label="Switch between Live Logs and Priority Viewer">
+            <div id="slideSwitch" class="slide-switch" data-view="logs" role="tablist" aria-label="Switch between Live Logs and Progress Log">
               <div class="slide-thumb" aria-hidden="true"></div>
               <button id="optLogs" type="button" role="tab" aria-selected="true" class="slide-opt active">Live Logs</button>
-              <button id="optPriority" type="button" role="tab" aria-selected="false" class="slide-opt">Priority Viewer</button>
+              <button id="optPriority" type="button" role="tab" aria-selected="false" class="slide-opt">Progress Log</button>
             </div>
           </div>
 
@@ -1032,18 +1150,10 @@
               <input id="autoScrollCheck" type="checkbox" checked />
               <span>Auto-scroll</span>
             </label>
-            <button id="btnClearLogs" type="button" class="btn btn-slate btn-sm">Clear</button>
           </div>
 
-          <!-- Priority Controls (same row) -->
-          <div id="priorityTools" class="context-tools hidden">
-            <div class="mini-seg" role="tablist" aria-label="Priority category">
-              <button id="tabBuildings" type="button" role="tab" aria-selected="true" class="mini-btn active">Buildings</button>
-              <button id="tabTasks" type="button" role="tab" aria-selected="false" class="mini-btn">Tasks</button>
-            </div>
-            <input id="prioritySearch" type="text" class="text-input mini-search" placeholder="Filter buildings..." aria-label="Filter priorities" />
-            <button id="btnSortPriority" type="button" class="btn btn-slate btn-sm">Sort: High → Low</button>
-          </div>
+          <!-- Progress Log Controls (clean, no tabs/search/sort) -->
+          <div id="priorityTools" class="context-tools hidden"></div>
         </section>
 
         <!-- Row 6: Full-Width Horizontal Sliding Viewport (One View at a Time) -->
@@ -1053,21 +1163,28 @@
             <div class="slide-page" aria-label="Live Logs Panel">
               <div id="logBox" class="log-console mono" role="log" aria-live="polite"></div>
               <div class="page-footer">
-                <span id="logFooter">Watching ik_agent.log · 0 lines buffered</span>
-                <span>Tip: Swipe left or click Priority Viewer to inspect Q-scores</span>
+                <button id="btnClearLogs" type="button" class="btn-footer-clear" title="Clear console logs">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 4.25h11"></path>
+                    <path d="M6 4.25V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.25"></path>
+                    <path d="M4.25 4.25l.65 8.3a1 1 0 0 0 1 .95h4.2a1 1 0 0 0 1-.95l.65-8.3"></path>
+                  </svg>
+                  <span>Clear Logs</span>
+                </button>
+                <span>Tip: Swipe left or click Progress Log to check live timers</span>
               </div>
             </div>
 
-            <!-- Slide 2: Priority Viewer -->
-            <div class="slide-page" aria-label="Priority Viewer Panel">
+            <!-- Slide 2: Progress Log -->
+            <div class="slide-page" aria-label="Progress Log Panel">
               <div class="table-scroll">
                 <table class="priority-table">
                   <thead>
                     <tr>
                       <th class="center" style="width:52px">#</th>
-                      <th id="colNameHeader">Building</th>
-                      <th class="num" style="width:82px">Score</th>
-                      <th class="center" style="width:128px">Priority Weight</th>
+                      <th id="colNameHeader">Building / Task</th>
+                      <th class="center" style="width:98px">Timer</th>
+                      <th class="center" style="width:138px">Progress</th>
                       <th id="colStatusHeader">Status / Cooldown</th>
                     </tr>
                   </thead>
@@ -1075,7 +1192,7 @@
                 </table>
               </div>
               <div class="page-footer">
-                <span id="priorityDetail">Loading priorities from agent_brain.default.json...</span>
+                <span id="priorityDetail">Loading live timers from agent_brain.default.json...</span>
                 <span>Tip: Swipe right or click Live Logs to return</span>
               </div>
             </div>
@@ -1123,6 +1240,34 @@
       ["gnomes_hunted", "Gnomes"],
     ];
 
+    const BUILDING_FIXED_ORDER = [
+      "Castle",
+      "Wall",
+      "Academy",
+      "Spearmen Barracks",
+      "Cavalry Barracks",
+      "Bowmen Barracks",
+      "Shieldmen Barracks",
+      "Hospital",
+      "Training Ground",
+      "Dragon Cave",
+      "Warehouse",
+      "Farm",
+      "Sawmill",
+      "Quarry",
+      "Iron Mine",
+    ];
+
+    const TASK_FIXED_ORDER = [
+      "Alliance Help",
+      "Collect Troops",
+      "Train Troops",
+      "Academy Research",
+      "Heal Wounded",
+      "Resource Gathering",
+      "Gnome Hunting",
+    ];
+
     const state = {
       defaultBrain: null,
       brain: null,
@@ -1131,7 +1276,7 @@
       learnerRunning: false,
       activeView: "logs",
       priorityTab: "buildings",
-      sortMode: "score_desc",
+      sortMode: "timer_asc",
       selectedName: null,
       logLevel: "all",
       logs: [],
@@ -1240,9 +1385,6 @@
         box.append(div);
       }
       if ($("autoScrollCheck").checked) box.scrollTop = box.scrollHeight;
-      $("logFooter").textContent = state.logLevel === "all"
-        ? `Watching ik_agent.log + teach_agent.log · ${all.length} lines buffered`
-        : `Watching ik_agent.log + teach_agent.log · ${visible.length} of ${all.length} lines (${state.logLevel})`;
     }
 
     function renderStats() {
@@ -1252,77 +1394,194 @@
       $("statsSync").textContent = `Synced ${timeOnly()}`;
     }
 
+    function formatTimerRemaining(timerEntry) {
+      if (!timerEntry || typeof timerEntry !== "object") {
+        return { active: false, text: "—", pct: 0, eta: "", rem: 0 };
+      }
+      const nowSec = Date.now() / 1000;
+      const endsAt = Number(timerEntry.ends_at || 0);
+      const startedAt = Number(timerEntry.started_at || 0);
+      const duration = Math.max(1, Number(timerEntry.duration || Math.max(1, endsAt - startedAt)));
+      const rem = Math.floor(endsAt - nowSec);
+      if (rem <= 0) {
+        return { active: false, text: "—", pct: 0, eta: "", rem: 0 };
+      }
+      let text = "";
+      if (rem >= 86400) {
+        const d = Math.floor(rem / 86400);
+        const h = Math.floor((rem % 86400) / 3600);
+        const m = Math.floor((rem % 3600) / 60);
+        text = `${d}d ${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+      } else if (rem >= 3600) {
+        const h = Math.floor(rem / 3600);
+        const m = Math.floor((rem % 3600) / 60);
+        const s = rem % 60;
+        text = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+      } else {
+        const m = Math.floor(rem / 60);
+        const s = rem % 60;
+        text = m > 0 ? `${m}m ${String(s).padStart(2, "0")}s` : `${s}s`;
+      }
+      const elapsed = Math.max(0, duration - rem);
+      const pct = Math.max(1, Math.min(99, Math.round((elapsed / duration) * 100)));
+      const endDate = new Date(endsAt * 1000);
+      const eta = `Done ${String(endDate.getHours()).padStart(2, "0")}:${String(endDate.getMinutes()).padStart(2, "0")}`;
+      return { active: true, text, pct, eta, rem };
+    }
+
+    function formatClockShort(tsSec) {
+      if (!tsSec) return "Now";
+      const d = new Date(tsSec * 1000);
+      return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    }
+
+    function renderProgressCell(timer) {
+      if (!timer.active) {
+        return `<span class="text-muted-cell">—</span>`;
+      }
+      return `
+        <span class="progress-cell" title="${timer.pct}% complete · ${timer.eta}">
+          <span class="progress-track"><span class="progress-fill" style="width:${timer.pct}%"></span></span>
+          <span class="progress-pct">${timer.pct}%</span>
+        </span>
+      `;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    function stripNumericSuffix(name) {
+      const text = String(name || "").trim();
+      const match = text.match(/^(.*?)-(\d+)$/);
+      return match && match[1].trim() ? match[1].trim() : text;
+    }
+
+    function assignUniqueName(rawName, usedLower) {
+      const stem = stripNumericSuffix(rawName);
+      if (!stem) return "";
+      if (!usedLower.has(stem.toLowerCase())) {
+        usedLower.add(stem.toLowerCase());
+        return stem;
+      }
+      let n = 2;
+      while (usedLower.has(`${stem}-${n}`.toLowerCase())) {
+        n += 1;
+      }
+      const unique = `${stem}-${n}`;
+      usedLower.add(unique.toLowerCase());
+      return unique;
+    }
+
+    function buildUniqueLearnedEvents(rawEvents, baseRows) {
+      const usedLower = new Set(baseRows.map((r) => String(r.name || "").trim().toLowerCase()));
+      const dedupIndex = new Map();
+      const out = [];
+      for (const ev of rawEvents || []) {
+        if (!ev || !ev.name) continue;
+        const stem = stripNumericSuffix(ev.name);
+        if (!stem) continue;
+        const note = String(ev.note || "Learned").trim();
+        const ts = Number(ev.ts || 0);
+        const key = `${stem.toLowerCase()}::${note.toLowerCase()}`;
+        if (dedupIndex.has(key)) {
+          const prev = out[dedupIndex.get(key)];
+          if (ts >= prev.ts) prev.ts = ts;
+          continue;
+        }
+        const uniqueName = assignUniqueName(stem, usedLower);
+        dedupIndex.set(key, out.length);
+        out.push({ ...ev, name: uniqueName, note, ts });
+      }
+      return out;
+    }
+
     function renderPriorities() {
       const tbody = $("priorityBody");
       tbody.innerHTML = "";
       if (!state.brain) return;
 
-      const isBuildings = state.priorityTab === "buildings";
-      $("colNameHeader").textContent = isBuildings ? "Building" : "Task";
-      $("colStatusHeader").textContent = isBuildings ? "Status / Cooldown" : "Priority Tier";
+      const bScores = state.brain.building_scores || {};
+      const tScores = state.brain.task_scores || {};
+      const activeTimers = state.brain.active_timers || {};
 
-      const rawMap = isBuildings ? state.brain.building_scores : state.brain.task_scores;
-      const entries = Object.entries(rawMap || {}).map(([name, sc]) => ({ name, score: Number(sc) }));
-      entries.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name));
-      const rankMap = new Map(entries.map((e, i) => [e.name, i + 1]));
+      const buildingNames = BUILDING_FIXED_ORDER.filter((n) => Object.prototype.hasOwnProperty.call(bScores, n));
+      for (const extra of Object.keys(bScores)) {
+        if (!buildingNames.includes(extra)) buildingNames.push(extra);
+      }
 
-      const query = $("prioritySearch").value.trim().toLowerCase();
-      let rows = entries.map((e) => {
-        const [tier, cls] = scoreTier(e.score);
-        if (isBuildings) {
-          const prereqs = (state.brain.prerequisites && state.brain.prerequisites[e.name]) || [];
-          const [cdActive, cdLabel] = formatCooldown(state.brain.cooldowns && state.brain.cooldowns[e.name]);
-          let statusText = "Ready";
-          let rowClass = cls;
-          if (cdActive) {
-            statusText = cdLabel;
-            rowClass = "score-cooldown";
-          } else if (prereqs.length) {
-            statusText = `Needs ${prereqs.slice(0, 2).join(", ")}${prereqs.length > 2 ? "…" : ""}`;
-          }
-          return { rank: rankMap.get(e.name), name: e.name, score: e.score, tier, rowClass, statusText, cdActive, cdLabel, prereqs };
+      const taskNames = TASK_FIXED_ORDER.filter((n) => Object.prototype.hasOwnProperty.call(tScores, n));
+      for (const extra of Object.keys(tScores)) {
+        if (!taskNames.includes(extra)) taskNames.push(extra);
+      }
+
+      const rows = [];
+      let idx = 0;
+
+      for (const name of buildingNames) {
+        idx += 1;
+        const score = Number(bScores[name] || 0);
+        const [tier, cls] = scoreTier(score);
+        const timer = formatTimerRemaining(activeTimers[name]);
+        const prereqs = (state.brain.prerequisites && state.brain.prerequisites[name]) || [];
+        const [cdActive, cdLabel] = formatCooldown(state.brain.cooldowns && state.brain.cooldowns[name]);
+        let statusText = "Ready";
+        let rowClass = cls;
+        if (timer.active) {
+          statusText = `Upgrading · ${timer.eta}`;
+          rowClass = "score-upgrading";
+        } else if (cdActive) {
+          statusText = cdLabel;
+          rowClass = "score-cooldown";
+        } else if (prereqs.length) {
+          statusText = `Needs ${prereqs.slice(0, 2).join(", ")}${prereqs.length > 2 ? "…" : ""}`;
         }
-        return { rank: rankMap.get(e.name), name: e.name, score: e.score, tier, rowClass: cls, statusText: tier, cdActive: false, cdLabel: "Ready", prereqs: [] };
-      });
-
-      if (query) {
-        rows = rows.filter((r) => `${r.name} ${r.statusText} ${r.prereqs.join(" ")}`.toLowerCase().includes(query));
+        rows.push({ rank: idx, kind: "building", name, score, tier, rowClass, statusText, cdActive, cdLabel, prereqs, timer });
       }
 
-      if (state.sortMode === "score_asc") {
-        rows.sort((a, b) => (a.score - b.score) || a.name.localeCompare(b.name));
-      } else if (state.sortMode === "name_asc") {
-        rows.sort((a, b) => a.name.localeCompare(b.name));
-      } else {
-        rows.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name));
+      for (const name of taskNames) {
+        idx += 1;
+        const score = Number(tScores[name] || 0);
+        const [tier, cls] = scoreTier(score);
+        const timer = formatTimerRemaining(activeTimers[name]);
+        const statusText = timer.active ? `Active · ${timer.eta}` : "Ready";
+        const rowClass = timer.active ? "score-upgrading" : cls;
+        rows.push({ rank: idx, kind: "task", name, score, tier, rowClass, statusText, cdActive: false, cdLabel: "Ready", prereqs: [], timer });
       }
 
-      if (!rows.length) {
+      const learnedEvents = buildUniqueLearnedEvents(state.brain.learned_events, rows);
+
+      if (!rows.length && !learnedEvents.length) {
         const tr = document.createElement("tr");
-        tr.innerHTML = `<td class="center text-muted-cell">—</td><td class="text-muted-cell">No matching entries</td><td class="num text-muted-cell">—</td><td></td><td class="text-muted-cell">Clear filter</td>`;
+        tr.innerHTML = `<td class="center text-muted-cell">—</td><td class="text-muted-cell">No tracked items</td><td class="center text-muted-cell">—</td><td class="center text-muted-cell">—</td><td class="text-muted-cell">Pending</td>`;
         tbody.append(tr);
-        $("priorityDetail").textContent = "No entries match your current filter.";
+        $("priorityDetail").textContent = "No progress data loaded yet.";
         return;
       }
 
       let selectedRow = null;
+      let activeCount = 0;
       let cdCount = 0;
-      let prereqCount = 0;
 
       for (const r of rows) {
+        if (r.timer.active) activeCount++;
         if (r.cdActive) cdCount++;
-        if (r.prereqs.length) prereqCount++;
         const tr = document.createElement("tr");
         if (r.name === state.selectedName) {
           tr.classList.add("selected");
           selectedRow = r;
         }
+        const timerClass = r.timer.active ? "score-upgrading" : "text-muted-cell";
         tr.innerHTML = `
           <td class="center mono ${r.rowClass}">#${r.rank}</td>
-          <td class="mono ${r.rowClass}">${r.name}</td>
-          <td class="num mono ${r.rowClass}">${r.score.toFixed(2)}</td>
-          <td class="center mono ${r.rowClass}">${scoreBar(r.score)}</td>
-          <td class="mono ${r.rowClass}">${r.statusText}</td>
+          <td class="mono ${r.rowClass}">${escapeHtml(r.name)}</td>
+          <td class="center mono ${timerClass}">${escapeHtml(r.timer.text)}</td>
+          <td class="center mono">${renderProgressCell(r.timer)}</td>
+          <td class="mono ${r.rowClass}">${escapeHtml(r.statusText)}</td>
         `;
         tr.addEventListener("click", () => {
           state.selectedName = r.name;
@@ -1331,14 +1590,41 @@
         tbody.append(tr);
       }
 
-      if (selectedRow) {
-        $("priorityDetail").textContent = isBuildings
-          ? `${selectedRow.name} · Score ${selectedRow.score.toFixed(2)} (${selectedRow.tier}) · ${selectedRow.cdLabel} · Prereqs: ${selectedRow.prereqs.length ? selectedRow.prereqs.join(", ") : "None"}`
-          : `${selectedRow.name} · Score ${selectedRow.score.toFixed(2)} (${selectedRow.tier} priority)`;
+      for (const ev of learnedEvents) {
+        idx += 1;
+        const evTr = document.createElement("tr");
+        evTr.className = "learned-item-row";
+        const evKey = `learned:${ev.name}:${ev.ts}`;
+        if (state.selectedName === evKey) {
+          evTr.classList.add("selected");
+          selectedRow = { isLearned: true, ...ev };
+        }
+        evTr.innerHTML = `
+          <td class="center mono">#${idx}</td>
+          <td class="mono"><span class="learned-name-wrap"><span>${escapeHtml(ev.name)}</span><span class="learned-tag">NEW</span></span></td>
+          <td class="center mono">${escapeHtml(formatClockShort(ev.ts))}</td>
+          <td class="center mono"><span class="learned-badge">Learned</span></td>
+          <td class="mono">${escapeHtml(ev.note || "Learned")}</td>
+        `;
+        evTr.addEventListener("click", () => {
+          state.selectedName = evKey;
+          renderPriorities();
+        });
+        tbody.append(evTr);
+      }
+
+      if (selectedRow && selectedRow.isLearned) {
+        $("priorityDetail").textContent = `Learned at ${formatClockShort(selectedRow.ts)} · ${selectedRow.name} · ${selectedRow.note}`;
+      } else if (selectedRow) {
+        const tInfo = selectedRow.timer.active
+          ? `Timer ${selectedRow.timer.text} (${selectedRow.timer.pct}% · ${selectedRow.timer.eta})`
+          : "No active timer";
+        $("priorityDetail").textContent = selectedRow.kind === "building"
+          ? `#${selectedRow.rank} ${selectedRow.name} · ${tInfo} · Priority ${selectedRow.score.toFixed(2)} · ${selectedRow.cdLabel} · Prereqs: ${selectedRow.prereqs.length ? selectedRow.prereqs.join(", ") : "None"}`
+          : `#${selectedRow.rank} ${selectedRow.name} · ${tInfo} · Priority ${selectedRow.score.toFixed(2)} (${selectedRow.tier})`;
       } else {
-        $("priorityDetail").textContent = isBuildings
-          ? `${rows.length} buildings · ${cdCount} on cooldown · ${prereqCount} with prerequisites (select a row for details)`
-          : `${rows.length} tasks ranked by learned RL priority [-5.00 to 10.00]`;
+        const learnedSuffix = learnedEvents.length ? ` · ${learnedEvents.length} learned` : "";
+        $("priorityDetail").textContent = `${rows.length} items · ${activeCount} active timer(s) · ${cdCount} on cooldown${learnedSuffix}`;
       }
     }
 
@@ -1426,13 +1712,28 @@
 
       state.botTimer = setInterval(() => {
         if (!state.brain) return;
+        const nowSec = Math.floor(Date.now() / 1000);
         state.brain.stats.cycles += 1;
         state.brain.stats.upgrades_started += 1;
         state.brain.stats.troops_trained += 2;
         state.brain.stats.resources_farmed += 1;
+        state.brain.active_timers = state.brain.active_timers || {};
+        state.brain.active_timers["Hospital"] = {
+          started_at: nowSec - 180,
+          ends_at: nowSec + 1620,
+          duration: 1800,
+        };
+        state.brain.learned_events = state.brain.learned_events || [];
+        state.brain.learned_events.push({
+          name: "Hospital",
+          kind: "building",
+          note: "Upgrade verified (+1.5)",
+          ts: nowSec,
+        });
+        if (state.brain.learned_events.length > 25) state.brain.learned_events.shift();
         renderStats();
         renderPriorities();
-        appendLog(`${nowStamp()} [INFO] Cycle #${state.brain.stats.cycles} complete — Upgrade started on Castle, troops trained.`, "bot");
+        appendLog(`${nowStamp()} [INFO] Cycle #${state.brain.stats.cycles} complete — Upgrade started on Hospital (27m 00s), troops trained.`, "bot");
       }, 4500);
     }
 
@@ -1443,33 +1744,55 @@
       state.botRunning = false;
       $("btnStartBot").disabled = false;
       $("btnStopBot").disabled = true;
-      setBadge("STOPPED", "status-stopped");
+      setBadge("OFFLINE", "status-offline");
       appendLog(`${nowStamp()} [UI] Stopped Farming Bot.`, "bot");
     }
 
     function toggleLearner() {
       if (state.learnerRunning) {
         state.learnerRunning = false;
-        $("btnToggleLearner").textContent = "👁  Start Gameplay Learner";
+        $("btnToggleLearner").textContent = "👁  Start Learner";
         $("btnToggleLearner").className = "btn btn-sky";
         appendLog(`${nowStamp()} [UI] Stopped Background Gameplay Learner.`, "bot");
       } else {
         state.learnerRunning = true;
-        $("btnToggleLearner").textContent = "■  Stop Gameplay Learner";
+        $("btnToggleLearner").textContent = "■  Stop Learner";
         $("btnToggleLearner").className = "btn btn-red";
         appendLog(`${nowStamp()} [UI] Started Background Gameplay Learner (watching manual play).`, "bot");
         appendLog(`${nowStamp()} [INFO] Listening to ADB getevent touch stream on 127.0.0.1:5555...`, "learner");
+        if (state.brain) {
+          state.brain.learned_events = state.brain.learned_events || [];
+          state.brain.learned_events.push({
+            name: "Cavalry Barracks",
+            kind: "building",
+            note: "Learned from your play (+2.5)",
+            ts: Math.floor(Date.now() / 1000),
+          });
+          renderPriorities();
+        }
       }
     }
 
     async function init() {
       const res = await fetch("/api/brain");
       const data = await res.json();
+      const nowSec = Math.floor(Date.now() / 1000);
       state.defaultBrain = structuredClone(data);
       state.brain = structuredClone(data);
       state.brain.stats.cycles = 3;
       state.brain.prerequisites = { Castle: ["Wall", "Academy"] };
-      state.brain.cooldowns = { Wall: Math.floor(Date.now() / 1000) + 1485 };
+      state.brain.cooldowns = { Wall: nowSec + 1485 };
+      state.brain.active_timers = {
+        Castle: { started_at: nowSec - 6500, ends_at: nowSec + 3690, duration: 10190 },
+        Academy: { started_at: nowSec - 2800, ends_at: nowSec + 840, duration: 3640 },
+        "Train Troops": { started_at: nowSec - 1200, ends_at: nowSec + 980, duration: 2180 },
+        "Academy Research": { started_at: nowSec - 1900, ends_at: nowSec + 2850, duration: 4750 },
+      };
+      state.brain.learned_events = [
+        { name: "Wall", kind: "building", note: "Needed by Castle (+2.5)", ts: nowSec - 420 },
+        { name: "Gate Wall", kind: "building", note: "New building learned (+2.5)", ts: nowSec - 180 },
+        { name: "Wall", kind: "building", note: "Learned from your play (+2.5)", ts: nowSec - 120 },
+      ];
       renderStats();
       renderPriorities();
 
@@ -1480,12 +1803,12 @@
       appendLog(`${nowStamp()} [INFO] --- 4. Checking Academy Research ---`, "bot");
       appendLog(`${nowStamp()} [WARNING] Skipping templates/research_menu.png: template larger than screen frame.`, "bot");
       appendLog(`${nowStamp()} [INFO] --- 5. Checking World Map (Resource Farming & Gnome Hunting) ---`, "bot");
-      appendLog(`${nowStamp()} [INFO] [SMART SLEEP] Shortest builder timer: 3690s. Sleeping 480s...`, "bot");
+      appendLog(`${nowStamp()} [INFO] [SMART SLEEP] Shortest builder timer: 840s. Sleeping 480s...`, "bot");
       appendLog(`${nowStamp()} [ADB] Connected to 127.0.0.1:5555 via active ADB daemon (port 5037).`, "bot");
-      appendLog(`${nowStamp()} [INFO] Background Gameplay Learner idle. Click Start Gameplay Learner to observe manual taps.`, "learner");
+      appendLog(`${nowStamp()} [INFO] Background Gameplay Learner idle. Click Start Learner to observe manual taps.`, "learner");
 
       setInterval(() => {
-        if (state.priorityTab === "buildings") renderPriorities();
+        renderPriorities();
       }, 1000);
     }
 
@@ -1616,7 +1939,6 @@
     }
 
     function openVisionDropdown() {
-      if (!$("useVisionCheck").checked) return;
       $("visionPicker").classList.add("open");
       $("visionDropdownBtn").setAttribute("aria-expanded", "true");
     }
@@ -1668,44 +1990,7 @@
       if (e.key === "Escape") closeVisionDropdown();
     });
 
-    $("useVisionCheck").addEventListener("change", () => {
-      const enabled = $("useVisionCheck").checked;
-      $("visionPicker").classList.toggle("disabled", !enabled);
-      if (!enabled) closeVisionDropdown();
-    });
-
     renderVisionPicker();
-
-    $("tabBuildings").addEventListener("click", () => {
-      state.priorityTab = "buildings";
-      state.selectedName = null;
-      $("tabBuildings").classList.add("active");
-      $("tabTasks").classList.remove("active");
-      renderPriorities();
-    });
-
-    $("tabTasks").addEventListener("click", () => {
-      state.priorityTab = "tasks";
-      state.selectedName = null;
-      $("tabTasks").classList.add("active");
-      $("tabBuildings").classList.remove("active");
-      renderPriorities();
-    });
-
-    $("prioritySearch").addEventListener("input", renderPriorities);
-
-    $("btnSortPriority").addEventListener("click", () => {
-      const order = [
-        ["score_desc", "Sort: High → Low"],
-        ["score_asc", "Sort: Low → High"],
-        ["name_asc", "Sort: Name A–Z"],
-      ];
-      const idx = order.findIndex(([k]) => k === state.sortMode);
-      const [nextMode, nextLabel] = order[(idx + 1) % order.length];
-      state.sortMode = nextMode;
-      $("btnSortPriority").textContent = nextLabel;
-      renderPriorities();
-    });
 
     document.querySelectorAll("[data-level]").forEach((btn) => {
       btn.addEventListener("click", () => {

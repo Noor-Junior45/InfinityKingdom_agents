@@ -145,6 +145,34 @@ STAT_DEFINITIONS = [
     ("gnomes_hunted", "Gnomes"),
 ]
 
+BUILDING_FIXED_ORDER = [
+    "Castle",
+    "Wall",
+    "Academy",
+    "Spearmen Barracks",
+    "Cavalry Barracks",
+    "Bowmen Barracks",
+    "Shieldmen Barracks",
+    "Hospital",
+    "Training Ground",
+    "Dragon Cave",
+    "Warehouse",
+    "Farm",
+    "Sawmill",
+    "Quarry",
+    "Iron Mine",
+]
+
+TASK_FIXED_ORDER = [
+    "Alliance Help",
+    "Collect Troops",
+    "Train Troops",
+    "Academy Research",
+    "Heal Wounded",
+    "Resource Gathering",
+    "Gnome Hunting",
+]
+
 # Catalog of Ollama Vision Eyes models (none come pre-downloaded by default)
 VISION_MODELS: list[dict[str, str]] = [
     {"id": "moondream", "name": "Moondream", "ram": "4GB RAM", "size": "1.7 GB"},
@@ -255,28 +283,39 @@ def ensure_environment_ready(status_callback=None) -> str:
 
 
 def find_bluestacks_adb() -> str | None:
-    """Finds HD-Adb.exe via Windows Registry or common drive letters."""
+    """Finds HD-Adb.exe via Windows Registry (BlueStacks 5 / MSI App Player) or common drives."""
     if os.name == "nt":
         try:
             import winreg
 
-            for key_path in [
+            hives = (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER)
+            reg_keys = (
                 r"SOFTWARE\BlueStacks_nxt",
                 r"SOFTWARE\WOW6432Node\BlueStacks_nxt",
-            ]:
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
-                    install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
-                    candidate = os.path.join(install_dir, "HD-Adb.exe")
-                    if os.path.exists(candidate):
-                        return candidate
+                r"SOFTWARE\BlueStacks_msi5",
+                r"SOFTWARE\WOW6432Node\BlueStacks_msi5",
+                r"SOFTWARE\BlueStacks_nxt_cn",
+            )
+            for hive in hives:
+                for key_path in reg_keys:
+                    try:
+                        with winreg.OpenKey(hive, key_path) as key:
+                            install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
+                            candidate = os.path.join(str(install_dir), "HD-Adb.exe")
+                            if os.path.exists(candidate):
+                                return candidate
+                    except OSError:
+                        continue
         except Exception:
             pass
 
-        for drive in ["C:", "D:", "E:", "F:"]:
-            for sub in [
+        for drive in ("C:", "D:", "E:", "F:", "G:"):
+            for sub in (
                 r"\Program Files\BlueStacks_nxt\HD-Adb.exe",
                 r"\Program Files (x86)\BlueStacks_nxt\HD-Adb.exe",
-            ]:
+                r"\Program Files\BlueStacks_msi5\HD-Adb.exe",
+                r"\Program Files (x86)\BlueStacks_msi5\HD-Adb.exe",
+            ):
                 candidate = drive + sub
                 if os.path.exists(candidate):
                     return candidate
@@ -294,7 +333,7 @@ def try_auto_connect_adb(adb_port: str = "5555") -> str:
                 [adb_bin, "connect", f"127.0.0.1:{adb_port}"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=12,
                 creationflags=flags,
             )
             out = (res.stdout + res.stderr).strip()
@@ -484,6 +523,139 @@ def score_bar(score: float, width: int = 8) -> str:
     return ("█" * filled) + ("░" * (width - filled))
 
 
+def format_timer_remaining(
+    timer_entry: dict[str, Any] | None, now: float | None = None
+) -> tuple[bool, str, int, str, int]:
+    """Formats an active upgrade/task timer into (is_active, countdown, pct, eta_text, rem_sec)."""
+    if not isinstance(timer_entry, dict):
+        return False, "—", 0, "", 0
+    try:
+        ends_at = float(timer_entry.get("ends_at", 0.0))
+        started_at = float(timer_entry.get("started_at", 0.0))
+        duration = max(1, int(timer_entry.get("duration", max(1, int(ends_at - started_at)))))
+    except (TypeError, ValueError):
+        return False, "—", 0, "", 0
+
+    current = time.time() if now is None else now
+    remaining = int(ends_at - current)
+    if remaining <= 0:
+        return False, "—", 0, "", 0
+
+    if remaining >= 86400:
+        days, rem_d = divmod(remaining, 86400)
+        hours, rem_h = divmod(rem_d, 3600)
+        mins = rem_h // 60
+        countdown = f"{days}d {hours:02d}:{mins:02d}"
+    elif remaining >= 3600:
+        hours, rem_h = divmod(remaining, 3600)
+        mins, secs = divmod(rem_h, 60)
+        countdown = f"{hours:02d}:{mins:02d}:{secs:02d}"
+    else:
+        mins, secs = divmod(remaining, 60)
+        countdown = f"{mins}m {secs:02d}s" if mins > 0 else f"{secs}s"
+
+    elapsed = max(0.0, float(duration) - float(remaining))
+    pct = max(1, min(99, int(round((elapsed / float(duration)) * 100.0))))
+    eta_text = f"Done {time.strftime('%H:%M', time.localtime(ends_at))}"
+    return True, countdown, pct, eta_text, remaining
+
+
+def progress_bar(pct: int, is_active: bool, width: int = 8) -> str:
+    """Renders a compact completion progress bar + percentage for active timers."""
+    if not is_active:
+        return "—"
+    clamped = max(0, min(100, int(pct)))
+    filled = max(0, min(width, round((clamped / 100.0) * width)))
+    return f"{'█' * filled}{'░' * (width - filled)} {clamped:>2d}%"
+
+
+_NUMERIC_SUFFIX_RE = re.compile(r"^(.*?)-(\d+)$")
+
+
+def _strip_numeric_suffix(name: str) -> str:
+    text = str(name or "").strip()
+    m = _NUMERIC_SUFFIX_RE.match(text)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return text
+
+
+def assign_unique_display_name(raw_name: str, used_names_lower: set[str]) -> str:
+    """Guarantees a non-duplicate row name: keeps distinct names as-is, or appends -2, -3, ..."""
+    stem = _strip_numeric_suffix(raw_name)
+    if not stem:
+        return ""
+    if stem.lower() not in used_names_lower:
+        used_names_lower.add(stem.lower())
+        return stem
+    idx = 2
+    while f"{stem}-{idx}".lower() in used_names_lower:
+        idx += 1
+    unique_name = f"{stem}-{idx}"
+    used_names_lower.add(unique_name.lower())
+    return unique_name
+
+
+def build_learned_rows(
+    brain: dict[str, Any] | None,
+    kind_filter: str | None = None,
+    search: str = "",
+    existing_names: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Returns deduplicated learned events with guaranteed unique names to append to Progress Log."""
+    if not brain or not isinstance(brain.get("learned_events"), list):
+        return []
+    query = search.strip().lower()
+    if existing_names is None:
+        used_lower = {n.lower() for n in BUILDING_FIXED_ORDER} | {n.lower() for n in TASK_FIXED_ORDER}
+    else:
+        used_lower = {str(n).strip().lower() for n in existing_names if str(n).strip()}
+
+    out: list[dict[str, Any]] = []
+    dedup_index: dict[tuple[str, str], int] = {}
+
+    for ev in brain["learned_events"]:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind", "building")).lower()
+        if kind_filter and kind != kind_filter:
+            continue
+        raw_name = str(ev.get("name", "")).strip()
+        note = str(ev.get("note", "Learned")).strip()
+        if not raw_name:
+            continue
+        try:
+            ev_ts = float(ev.get("ts", 0.0))
+        except (TypeError, ValueError):
+            ev_ts = 0.0
+        time_text = time.strftime("%H:%M", time.localtime(ev_ts)) if ev_ts > 0 else "Now"
+
+        stem = _strip_numeric_suffix(raw_name)
+        dedup_key = (stem.lower(), note.lower())
+        if dedup_key in dedup_index:
+            existing_row = out[dedup_index[dedup_key]]
+            if ev_ts >= existing_row["ts"]:
+                existing_row["ts"] = ev_ts
+                existing_row["time_text"] = time_text
+            continue
+
+        unique_name = assign_unique_display_name(stem, used_lower)
+        if query and query not in f"{unique_name} {note} learned".lower():
+            continue
+        dedup_index[dedup_key] = len(out)
+        out.append(
+            {
+                "name": unique_name,
+                "kind": kind,
+                "note": note,
+                "ts": ev_ts,
+                "time_text": time_text,
+                "is_learned": True,
+            }
+        )
+    return out
+
+
 def build_building_rows(
     brain: dict[str, Any] | None,
     search: str = "",
@@ -497,6 +669,7 @@ def build_building_rows(
     current = time.time() if now is None else now
     cooldowns = brain.get("cooldowns", {}) if isinstance(brain.get("cooldowns"), dict) else {}
     prereqs = brain.get("prerequisites", {}) if isinstance(brain.get("prerequisites"), dict) else {}
+    active_timers = brain.get("active_timers", {}) if isinstance(brain.get("active_timers"), dict) else {}
 
     all_items: list[tuple[str, float]] = []
     for name, raw_score in brain["building_scores"].items():
@@ -513,14 +686,15 @@ def build_building_rows(
     for name, score in all_items:
         b_prereqs = [str(p) for p in prereqs.get(name, []) if p]
         cd_active, cd_label = format_cooldown(cooldowns.get(name), now=current)
-
-        if query:
-            haystack = " ".join([name, cd_label, *b_prereqs]).lower()
-            if query not in haystack:
-                continue
+        t_active, t_text, t_pct, t_eta, t_rem = format_timer_remaining(
+            active_timers.get(name), now=current
+        )
 
         tier_label, tag = score_tier(score)
-        if cd_active:
+        if t_active:
+            status_text = f"Upgrading · {t_eta}"
+            row_tag = "upgrading"
+        elif cd_active:
             status_text = cd_label
             row_tag = "cooldown"
         elif b_prereqs:
@@ -529,6 +703,11 @@ def build_building_rows(
         else:
             status_text = "Ready"
             row_tag = tag
+
+        if query:
+            haystack = " ".join([name, status_text, cd_label, t_text, *b_prereqs]).lower()
+            if query not in haystack:
+                continue
 
         rows.append(
             {
@@ -543,10 +722,25 @@ def build_building_rows(
                 "cooldown_active": cd_active,
                 "cooldown_label": cd_label,
                 "prerequisites": b_prereqs,
+                "timer_active": t_active,
+                "timer_text": t_text,
+                "timer_remaining_sec": t_rem,
+                "progress_pct": t_pct,
+                "progress_bar": progress_bar(t_pct, t_active),
+                "eta_text": t_eta,
             }
         )
 
-    if sort_mode == "score_asc":
+    if sort_mode == "timer_asc":
+        rows.sort(
+            key=lambda r: (
+                0 if r["timer_active"] else 1,
+                r["timer_remaining_sec"] if r["timer_active"] else 0,
+                -r["score"],
+                r["name"].lower(),
+            )
+        )
+    elif sort_mode == "score_asc":
         rows.sort(key=lambda r: (r["score"], r["name"].lower()))
     elif sort_mode == "name_asc":
         rows.sort(key=lambda r: r["name"].lower())
@@ -560,10 +754,14 @@ def build_task_rows(
     brain: dict[str, Any] | None,
     search: str = "",
     sort_mode: str = "score_desc",
+    now: float | None = None,
 ) -> list[dict[str, Any]]:
     """Builds sorted, filtered task priority rows from brain['task_scores']."""
     if not brain or not isinstance(brain.get("task_scores"), dict):
         return []
+
+    current = time.time() if now is None else now
+    active_timers = brain.get("active_timers", {}) if isinstance(brain.get("active_timers"), dict) else {}
 
     all_items: list[tuple[str, float]] = []
     for name, raw_score in brain["task_scores"].items():
@@ -579,7 +777,12 @@ def build_task_rows(
     rows: list[dict[str, Any]] = []
     for name, score in all_items:
         tier_label, tag = score_tier(score)
-        if query and query not in f"{name} {tier_label}".lower():
+        t_active, t_text, t_pct, t_eta, t_rem = format_timer_remaining(
+            active_timers.get(name), now=current
+        )
+        status_text = f"Active · {t_eta}" if t_active else tier_label
+        row_tag = "upgrading" if t_active else tag
+        if query and query not in f"{name} {status_text} {tier_label} {t_text}".lower():
             continue
         rows.append(
             {
@@ -589,17 +792,147 @@ def build_task_rows(
                 "score_text": f"{score:>5.2f}",
                 "bar": score_bar(score),
                 "tier": tier_label,
-                "tag": tag,
-                "status_text": tier_label,
+                "tag": row_tag,
+                "status_text": status_text,
+                "timer_active": t_active,
+                "timer_text": t_text,
+                "timer_remaining_sec": t_rem,
+                "progress_pct": t_pct,
+                "progress_bar": progress_bar(t_pct, t_active),
+                "eta_text": t_eta,
             }
         )
 
-    if sort_mode == "score_asc":
+    if sort_mode == "timer_asc":
+        rows.sort(
+            key=lambda r: (
+                0 if r["timer_active"] else 1,
+                r["timer_remaining_sec"] if r["timer_active"] else 0,
+                -r["score"],
+                r["name"].lower(),
+            )
+        )
+    elif sort_mode == "score_asc":
         rows.sort(key=lambda r: (r["score"], r["name"].lower()))
     elif sort_mode == "name_asc":
         rows.sort(key=lambda r: r["name"].lower())
     else:
         rows.sort(key=lambda r: (-r["score"], r["name"].lower()))
+
+    return rows
+
+
+def build_progress_rows(
+    brain: dict[str, Any] | None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Builds merged Buildings (#1-#15) + Tasks (#16-#22) in fixed numbered order (never re-sorted)."""
+    if not brain:
+        return []
+
+    current = time.time() if now is None else now
+    b_scores = brain.get("building_scores", {}) if isinstance(brain.get("building_scores"), dict) else {}
+    t_scores = brain.get("task_scores", {}) if isinstance(brain.get("task_scores"), dict) else {}
+    cooldowns = brain.get("cooldowns", {}) if isinstance(brain.get("cooldowns"), dict) else {}
+    prereqs = brain.get("prerequisites", {}) if isinstance(brain.get("prerequisites"), dict) else {}
+    active_timers = brain.get("active_timers", {}) if isinstance(brain.get("active_timers"), dict) else {}
+
+    building_names = [n for n in BUILDING_FIXED_ORDER if n in b_scores]
+    for extra in b_scores:
+        if extra not in building_names:
+            building_names.append(str(extra))
+
+    task_names = [n for n in TASK_FIXED_ORDER if n in t_scores]
+    for extra in t_scores:
+        if extra not in task_names:
+            task_names.append(str(extra))
+
+    rows: list[dict[str, Any]] = []
+    idx = 0
+
+    for name in building_names:
+        idx += 1
+        try:
+            score = round(float(b_scores.get(name, 0.0)), 2)
+        except (TypeError, ValueError):
+            score = 0.0
+        b_prereqs = [str(p) for p in prereqs.get(name, []) if p]
+        cd_active, cd_label = format_cooldown(cooldowns.get(name), now=current)
+        t_active, t_text, t_pct, t_eta, t_rem = format_timer_remaining(
+            active_timers.get(name), now=current
+        )
+        tier_label, tag = score_tier(score)
+        if t_active:
+            status_text = f"Upgrading · {t_eta}"
+            row_tag = "upgrading"
+        elif cd_active:
+            status_text = cd_label
+            row_tag = "cooldown"
+        elif b_prereqs:
+            status_text = f"Needs {', '.join(b_prereqs[:2])}" + ("…" if len(b_prereqs) > 2 else "")
+            row_tag = tag
+        else:
+            status_text = "Ready"
+            row_tag = tag
+
+        rows.append(
+            {
+                "rank": idx,
+                "kind": "building",
+                "name": name,
+                "score": score,
+                "score_text": f"{score:>5.2f}",
+                "bar": score_bar(score),
+                "tier": tier_label,
+                "tag": row_tag,
+                "status_text": status_text,
+                "cooldown_active": cd_active,
+                "cooldown_label": cd_label,
+                "prerequisites": b_prereqs,
+                "timer_active": t_active,
+                "timer_text": t_text,
+                "timer_remaining_sec": t_rem,
+                "progress_pct": t_pct,
+                "progress_bar": progress_bar(t_pct, t_active),
+                "eta_text": t_eta,
+            }
+        )
+
+    for name in task_names:
+        idx += 1
+        try:
+            score = round(float(t_scores.get(name, 0.0)), 2)
+        except (TypeError, ValueError):
+            score = 0.0
+        tier_label, tag = score_tier(score)
+        t_active, t_text, t_pct, t_eta, t_rem = format_timer_remaining(
+            active_timers.get(name), now=current
+        )
+        status_text = f"Active · {t_eta}" if t_active else "Ready"
+        row_tag = "upgrading" if t_active else tag
+
+        rows.append(
+            {
+                "rank": idx,
+                "kind": "task",
+                "name": name,
+                "score": score,
+                "score_text": f"{score:>5.2f}",
+                "bar": score_bar(score),
+                "tier": tier_label,
+                "tag": row_tag,
+                "status_text": status_text,
+                "cooldown_active": False,
+                "cooldown_label": "Ready",
+                "prerequisites": [],
+                "timer_active": t_active,
+                "timer_text": t_text,
+                "timer_remaining_sec": t_rem,
+                "progress_pct": t_pct,
+                "progress_bar": progress_bar(t_pct, t_active),
+                "eta_text": t_eta,
+            }
+        )
 
     return rows
 
@@ -1240,7 +1573,7 @@ class IKAgentDashboard:
         self._slide_anim_job: Any = None
         self._swipe_start_x: float | None = None
         self._priority_tab = "buildings"
-        self._sort_mode = "score_desc"
+        self._sort_mode = "timer_asc"
         self._building_row_map: dict[str, dict[str, Any]] = {}
 
         # Load persisted UI preferences
@@ -1528,42 +1861,11 @@ class IKAgentDashboard:
 
         tk.Label(
             row,
-            text="ADB Port:",
+            text="Ollama Vision Eyes:",
             fg=THEME["text_secondary"],
             bg=THEME["bg_canvas"],
             font=(self.ui_font, 9),
         ).pack(side=tk.LEFT)
-
-        self.entry_adb_port = tk.Entry(
-            row,
-            textvariable=self.adb_port_var,
-            width=6,
-            bg=THEME["bg_input"],
-            fg=THEME["text_primary"],
-            insertbackground=THEME["text_primary"],
-            relief=tk.FLAT,
-            highlightbackground=THEME["border_strong"],
-            highlightcolor=THEME["accent"],
-            highlightthickness=1,
-            font=(self.mono_font, 9),
-        )
-        self.entry_adb_port.pack(side=tk.LEFT, padx=(self._s(6), self._s(12)), ipady=self._s(3))
-
-        self.chk_vision = tk.Checkbutton(
-            row,
-            text="Ollama Vision Eyes",
-            variable=self.use_vision_var,
-            fg=THEME["text_secondary"],
-            bg=THEME["bg_canvas"],
-            selectcolor=THEME["bg_input"],
-            activebackground=THEME["bg_canvas"],
-            activeforeground=THEME["text_primary"],
-            font=(self.ui_font, 9),
-            bd=0,
-            highlightthickness=0,
-            cursor="hand2",
-        )
-        self.chk_vision.pack(side=tk.LEFT)
 
         self._vision_box = tk.Frame(
             row,
@@ -1635,6 +1937,29 @@ class IKAgentDashboard:
         )
         self.btn_connect_adb.pack(side=tk.RIGHT)
 
+        self.entry_adb_port = tk.Entry(
+            row,
+            textvariable=self.adb_port_var,
+            width=6,
+            bg=THEME["bg_input"],
+            fg=THEME["text_primary"],
+            insertbackground=THEME["text_primary"],
+            relief=tk.FLAT,
+            highlightbackground=THEME["border_strong"],
+            highlightcolor=THEME["accent"],
+            highlightthickness=1,
+            font=(self.mono_font, 9),
+        )
+        self.entry_adb_port.pack(side=tk.RIGHT, padx=(self._s(6), self._s(10)), ipady=self._s(3))
+
+        tk.Label(
+            row,
+            text="ADB Port:",
+            fg=THEME["text_secondary"],
+            bg=THEME["bg_canvas"],
+            font=(self.ui_font, 9),
+        ).pack(side=tk.RIGHT)
+
     def _build_action_buttons_row(self, parent: Any) -> None:
         controls = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(6))
         controls.pack(fill=tk.X)
@@ -1649,8 +1974,8 @@ class IKAgentDashboard:
         stop_w = _measure_text(btn_font, "■  Stop Bot", self._dpi_scale)[0]
         equal_pair_w = max(self._s(124), max(start_w, stop_w) + btn_pad_x * 2)
 
-        learner_start_w = _measure_text(btn_font, "👁  Start Gameplay Learner", self._dpi_scale)[0]
-        learner_stop_w = _measure_text(btn_font, "■  Stop Gameplay Learner", self._dpi_scale)[0]
+        learner_start_w = _measure_text(btn_font, "👁  Start Learner", self._dpi_scale)[0]
+        learner_stop_w = _measure_text(btn_font, "■  Stop Learner", self._dpi_scale)[0]
         learner_min_w = max(learner_start_w, learner_stop_w) + btn_pad_x * 2
 
         self.btn_start_bot = RoundedButton(
@@ -1697,7 +2022,7 @@ class IKAgentDashboard:
 
         self.btn_learner = RoundedButton(
             controls,
-            text="👁  Start Gameplay Learner",
+            text="👁  Start Learner",
             command=self.toggle_learner,
             bg=THEME["sky"],
             hover_bg=THEME["sky_hover"],
@@ -1779,7 +2104,7 @@ class IKAgentDashboard:
         self.view_toggle = SlidingViewToggle(
             row,
             left_label="Live Logs",
-            right_label="Priority Viewer",
+            right_label="Progress Log",
             on_change=self.switch_main_view,
             font=(self.ui_font, 8, "bold"),
             pad_x=self._s(15),
@@ -1829,75 +2154,10 @@ class IKAgentDashboard:
             bd=0,
             highlightthickness=0,
             cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(0, self._s(6)))
+        ).pack(side=tk.LEFT)
 
-        self.btn_clear_logs = self._make_mini_button(
-            self._log_toolbar,
-            text="Clear",
-            command=self.clear_logs,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            fg=THEME["text_secondary"],
-            padx=self._s(9),
-            pady=self._s(2),
-        )
-        self.btn_clear_logs.pack(side=tk.LEFT)
-
-        # Priority contextual controls (packed only when Priority Viewer is active)
+        # Progress Log contextual toolbar (kept clean with no tabs, search, or sort controls)
         self._priority_toolbar = tk.Frame(self._context_toolbar_host, bg=THEME["bg_canvas"])
-
-        p_seg = tk.Frame(self._priority_toolbar, bg=THEME["bg_recessed"], padx=2, pady=2)
-        p_seg.pack(side=tk.LEFT, padx=(0, self._s(8)))
-        self.btn_tab_buildings = self._make_mini_button(
-            p_seg,
-            text="Buildings",
-            command=lambda: self._switch_priority_tab("buildings"),
-            bg=THEME["bg_selected"],
-            hover_bg=THEME["bg_hover"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 8, "bold"),
-            padx=self._s(8),
-            pady=self._s(2),
-        )
-        self.btn_tab_buildings.pack(side=tk.LEFT, padx=(0, 2))
-        self.btn_tab_tasks = self._make_mini_button(
-            p_seg,
-            text="Tasks",
-            command=lambda: self._switch_priority_tab("tasks"),
-            bg=THEME["bg_recessed"],
-            hover_bg=THEME["bg_hover"],
-            fg=THEME["text_muted"],
-            padx=self._s(8),
-            pady=self._s(2),
-        )
-        self.btn_tab_tasks.pack(side=tk.LEFT)
-
-        self.entry_priority_search = tk.Entry(
-            self._priority_toolbar,
-            textvariable=self.priority_search_var,
-            width=15,
-            bg=THEME["bg_input"],
-            fg=THEME["text_primary"],
-            insertbackground=THEME["text_primary"],
-            relief=tk.FLAT,
-            highlightbackground=THEME["border_strong"],
-            highlightcolor=THEME["accent"],
-            highlightthickness=1,
-            font=(self.ui_font, 8),
-        )
-        self.entry_priority_search.pack(side=tk.LEFT, padx=(0, self._s(8)), ipady=self._s(2))
-
-        self.btn_sort_priority = self._make_mini_button(
-            self._priority_toolbar,
-            text="Sort: High → Low",
-            command=self._cycle_priority_sort,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            fg=THEME["text_secondary"],
-            padx=self._s(8),
-            pady=self._s(2),
-        )
-        self.btn_sort_priority.pack(side=tk.LEFT)
 
     def _build_sliding_viewport(self, parent: Any) -> None:
         # Clipped stage showing exactly ONE full-width view at a time with horizontal slide animation
@@ -1924,20 +2184,34 @@ class IKAgentDashboard:
             target.bind("<ButtonRelease-3>", self._on_swipe_end)
 
     def _build_log_page_contents(self, parent: Any) -> None:
-        # Pack footer FIRST at bottom so it is never clipped at medium/compact heights
-        footer = tk.Frame(parent, bg=THEME["bg_surface"], padx=self._s(10), pady=self._s(5))
+        # Compact footer matching Progress Log footer height with inline Clear Logs button
+        footer = tk.Frame(parent, bg=THEME["bg_surface"], padx=self._s(10), pady=self._s(4))
         footer.pack(side=tk.BOTTOM, fill=tk.X)
         tk.Frame(parent, bg=THEME["border"], height=1).pack(side=tk.BOTTOM, fill=tk.X)
 
-        self.log_footer_var = tk.StringVar(value="Watching ik_agent.log + teach_agent.log · 0 lines buffered")
+        clear_wrap = tk.Frame(footer, bg="#4C222B", padx=1, pady=1)
+        clear_wrap.pack(side=tk.LEFT)
+        self.btn_clear_logs = self._make_mini_button(
+            clear_wrap,
+            text="✕ Clear Logs",
+            command=self.clear_logs,
+            bg="#24161B",
+            hover_bg="#3A1D24",
+            fg="#F87171",
+            font=(self.ui_font, 8, "bold"),
+            padx=self._s(7),
+            pady=0,
+        )
+        self.btn_clear_logs.pack(side=tk.LEFT)
+
         tk.Label(
             footer,
-            textvariable=self.log_footer_var,
+            text="Tip: Right-drag left or click Progress Log",
             font=(self.ui_font, 8),
             fg=THEME["text_muted"],
             bg=THEME["bg_surface"],
-            anchor="w",
-        ).pack(side=tk.LEFT)
+            anchor="e",
+        ).pack(side=tk.RIGHT)
 
         console_row = tk.Frame(parent, bg=THEME["bg_recessed"])
         console_row.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -2003,22 +2277,25 @@ class IKAgentDashboard:
             selectmode="browse",
         )
         self.priority_tree.heading("rank", text="#", anchor="center")
-        self.priority_tree.heading("name", text="Building", anchor="w")
-        self.priority_tree.heading("score", text="Score", anchor="e")
-        self.priority_tree.heading("meter", text="Priority Weight", anchor="center")
+        self.priority_tree.heading("name", text="Building / Task", anchor="w")
+        self.priority_tree.heading("score", text="Timer", anchor="center")
+        self.priority_tree.heading("meter", text="Progress", anchor="center")
         self.priority_tree.heading("status", text="Status / Cooldown", anchor="w")
 
         self.priority_tree.column("rank", width=self._s(44), minwidth=self._s(36), stretch=False, anchor="center")
-        self.priority_tree.column("name", width=self._s(195), minwidth=self._s(130), stretch=True, anchor="w")
-        self.priority_tree.column("score", width=self._s(70), minwidth=self._s(58), stretch=False, anchor="e")
-        self.priority_tree.column("meter", width=self._s(112), minwidth=self._s(88), stretch=False, anchor="center")
-        self.priority_tree.column("status", width=self._s(200), minwidth=self._s(120), stretch=True, anchor="w")
+        self.priority_tree.column("name", width=self._s(182), minwidth=self._s(125), stretch=True, anchor="w")
+        self.priority_tree.column("score", width=self._s(92), minwidth=self._s(74), stretch=False, anchor="center")
+        self.priority_tree.column("meter", width=self._s(132), minwidth=self._s(108), stretch=False, anchor="center")
+        self.priority_tree.column("status", width=self._s(190), minwidth=self._s(125), stretch=True, anchor="w")
 
+        self.priority_tree.tag_configure("upgrading", foreground="#38BDF8")
         self.priority_tree.tag_configure("score_high", foreground="#4ADE80")
         self.priority_tree.tag_configure("score_mid", foreground="#60A5FA")
         self.priority_tree.tag_configure("score_low", foreground="#CBD5E1")
         self.priority_tree.tag_configure("score_neg", foreground="#F87171")
         self.priority_tree.tag_configure("cooldown", foreground="#FBBF24")
+        self.priority_tree.tag_configure("learned_divider", foreground=THEME["text_muted"])
+        self.priority_tree.tag_configure("learned_item", foreground="#4ADE80")
         self.priority_tree.tag_configure("empty", foreground=THEME["text_muted"])
 
         tree_scroll = ttk.Scrollbar(
@@ -2100,11 +2377,7 @@ class IKAgentDashboard:
         model_id = sanitize_vision_model(self.vision_model_var.get())
         spec = get_vision_model_spec(model_id)
         self.vision_display_var.set(f"{format_vision_model_label(spec)}  ▾")
-
-        enabled = bool(self.use_vision_var.get())
-        self.entry_vision_model.configure(state=tk.NORMAL if enabled else tk.DISABLED)
-        if not enabled:
-            self._close_vision_dropdown()
+        self.entry_vision_model.configure(state=tk.NORMAL)
 
         if model_id in self._downloaded_vision_models:
             self.btn_download_vision.configure(
@@ -2118,7 +2391,7 @@ class IKAgentDashboard:
             self.btn_download_vision.configure(
                 text="⬇",
                 fg=THEME["sky_border"],
-                state=tk.NORMAL if enabled else tk.DISABLED,
+                state=tk.NORMAL,
             )
 
     def _close_vision_dropdown(self) -> None:
@@ -2137,8 +2410,6 @@ class IKAgentDashboard:
         self._update_vision_summary()
 
     def toggle_vision_dropdown(self) -> None:
-        if not self.use_vision_var.get():
-            return
         if self._vision_popup is not None:
             try:
                 if self._vision_popup.winfo_exists():
@@ -2335,7 +2606,6 @@ class IKAgentDashboard:
 
         if show_in_view and added_visible:
             self._insert_log_entries(added_visible)
-            self._update_log_footer()
 
     def _insert_log_entries(self, entries: list[tuple[str, str]]) -> None:
         self.log_box.configure(state=tk.NORMAL)
@@ -2367,21 +2637,6 @@ class IKAgentDashboard:
         visible = filter_log_lines(self._log_buffers[self._active_log_source], self._active_log_level)
         if visible:
             self._insert_log_entries(visible)
-        self._update_log_footer()
-
-    def _update_log_footer(self) -> None:
-        if self._active_log_source == "all":
-            log_name = "ik_agent.log + teach_agent.log"
-        elif self._active_log_source == "bot":
-            log_name = "ik_agent.log"
-        else:
-            log_name = "teach_agent.log"
-        total = len(self._log_buffers[self._active_log_source])
-        visible = len(filter_log_lines(self._log_buffers[self._active_log_source], self._active_log_level))
-        if self._active_log_level == "all":
-            self.log_footer_var.set(f"Watching {log_name} · {total} lines buffered")
-        else:
-            self.log_footer_var.set(f"Watching {log_name} · {visible} of {total} lines ({self._active_log_level})")
 
     def _switch_log_source(self, source: str) -> None:
         if source not in self._log_buffers or source == self._active_log_source:
@@ -2411,46 +2666,24 @@ class IKAgentDashboard:
             self._log_buffers[self._active_log_source].clear()
         self._rerender_log_box()
 
-    # --- Priority Viewer Helpers ---
-
-    def _switch_priority_tab(self, tab: str) -> None:
-        if tab == self._priority_tab:
-            return
-        self._priority_tab = tab
-        for key, btn in (("buildings", self.btn_tab_buildings), ("tasks", self.btn_tab_tasks)):
-            active = key == tab
-            btn._normal_bg = THEME["bg_selected"] if active else THEME["bg_recessed"]
-            btn.configure(
-                bg=btn._normal_bg,
-                fg=THEME["text_primary"] if active else THEME["text_muted"],
-                font=(self.ui_font, 8, "bold" if active else "normal"),
-            )
-        self.priority_tree.heading("name", text="Building" if tab == "buildings" else "Task", anchor="w")
-        self.priority_tree.heading(
-            "status", text="Status / Cooldown" if tab == "buildings" else "Priority Tier", anchor="w"
-        )
-        self._render_priority_table()
-
-    def _cycle_priority_sort(self) -> None:
-        order = [
-            ("score_desc", "Sort: High → Low"),
-            ("score_asc", "Sort: Low → High"),
-            ("name_asc", "Sort: Name A–Z"),
-        ]
-        idx = next((i for i, (m, _) in enumerate(order) if m == self._sort_mode), 0)
-        next_mode, next_label = order[(idx + 1) % len(order)]
-        self._sort_mode = next_mode
-        self.btn_sort_priority.configure(text=next_label)
-        self._render_priority_table()
+    # --- Progress Log Helpers ---
 
     def _has_active_cooldowns(self) -> bool:
         if not self._last_brain_snapshot:
             return False
-        cooldowns = self._last_brain_snapshot.get("cooldowns")
-        if not isinstance(cooldowns, dict) or not cooldowns:
-            return False
         now = time.time()
-        return any(isinstance(ts, (int, float)) and float(ts) > now for ts in cooldowns.values())
+        cooldowns = self._last_brain_snapshot.get("cooldowns")
+        if isinstance(cooldowns, dict) and any(
+            isinstance(ts, (int, float)) and float(ts) > now for ts in cooldowns.values()
+        ):
+            return True
+        timers = self._last_brain_snapshot.get("active_timers")
+        if isinstance(timers, dict) and any(
+            isinstance(entry, dict) and float(entry.get("ends_at", 0.0)) > now
+            for entry in timers.values()
+        ):
+            return True
+        return False
 
     def _render_priority_table(self) -> None:
         selected_name: str | None = None
@@ -2473,53 +2706,63 @@ class IKAgentDashboard:
             self.priority_tree.insert(
                 "",
                 tk.END,
-                values=("—", "Waiting for agent_brain.json...", "—", "", "Pending"),
+                values=("—", "Waiting for agent_brain.json...", "—", "—", "Pending"),
                 tags=("empty",),
             )
             self.priority_detail_var.set("Brain data will load automatically once environment is ready.")
             return
 
-        query = self.priority_search_var.get()
-        if self._priority_tab == "buildings":
-            rows = build_building_rows(
-                self._last_brain_snapshot,
-                search=query,
-                sort_mode=self._sort_mode,
-            )
-        else:
-            rows = build_task_rows(
-                self._last_brain_snapshot,
-                search=query,
-                sort_mode=self._sort_mode,
-            )
+        rows = build_progress_rows(self._last_brain_snapshot)
+        learned_rows = build_learned_rows(
+            self._last_brain_snapshot,
+            existing_names=[r["name"] for r in rows],
+        )
 
-        if not rows:
+        if not rows and not learned_rows:
             self.priority_tree.insert(
                 "",
                 tk.END,
-                values=("—", "No matching entries", "—", "", "Clear filter"),
+                values=("—", "No tracked items", "—", "—", "Pending"),
                 tags=("empty",),
             )
-            self.priority_detail_var.set("No entries match your current filter.")
+            self.priority_detail_var.set("No progress data loaded yet.")
             return
 
         reselect_id: str | None = None
+        active_timer_count = 0
         cooldown_count = 0
-        prereq_count = 0
         for r in rows:
             iid = self.priority_tree.insert(
                 "",
                 tk.END,
-                values=(f"#{r['rank']}", r["name"], r["score_text"], r["bar"], r["status_text"]),
+                values=(
+                    f"#{r['rank']}",
+                    r["name"],
+                    r["timer_text"],
+                    r["progress_bar"],
+                    r["status_text"],
+                ),
                 tags=(r["tag"],),
             )
             self._building_row_map[iid] = r
             if selected_name and r["name"] == selected_name:
                 reselect_id = iid
+            if r.get("timer_active"):
+                active_timer_count += 1
             if r.get("cooldown_active"):
                 cooldown_count += 1
-            if r.get("prerequisites"):
-                prereq_count += 1
+
+        for offset, ev in enumerate(learned_rows, start=len(rows) + 1):
+            label_with_new = f"{ev['name']}  NEW"
+            iid = self.priority_tree.insert(
+                "",
+                tk.END,
+                values=(f"#{offset}", label_with_new, ev["time_text"], "Learned", ev["note"]),
+                tags=("learned_item",),
+            )
+            self._building_row_map[iid] = ev
+            if selected_name and label_with_new == selected_name:
+                reselect_id = iid
 
         try:
             self.priority_tree.yview_moveto(y_pos)
@@ -2529,12 +2772,11 @@ class IKAgentDashboard:
         if reselect_id:
             self.priority_tree.selection_set(reselect_id)
             self._update_selected_row_detail(reselect_id)
-        elif self._priority_tab == "buildings":
-            self.priority_detail_var.set(
-                f"{len(rows)} buildings · {cooldown_count} on cooldown · {prereq_count} with prerequisites (select a row for details)"
-            )
         else:
-            self.priority_detail_var.set(f"{len(rows)} tasks ranked by learned RL priority [-5.00 to 10.00]")
+            learned_suffix = f" · {len(learned_rows)} learned" if learned_rows else ""
+            self.priority_detail_var.set(
+                f"{len(rows)} items · {active_timer_count} active timer(s) · {cooldown_count} on cooldown{learned_suffix}"
+            )
 
     def _on_priority_row_selected(self, _event: Any = None) -> None:
         sel = self.priority_tree.selection()
@@ -2545,16 +2787,26 @@ class IKAgentDashboard:
         row = self._building_row_map.get(item_id)
         if not row:
             return
-        if self._priority_tab == "buildings":
+        if row.get("is_learned"):
+            self.priority_detail_var.set(
+                f"Learned at {row['time_text']} · {row['name']} · {row['note']}"
+            )
+            return
+        timer_part = (
+            f"Timer {row['timer_text']} ({row['progress_pct']}% · {row['eta_text']})"
+            if row.get("timer_active")
+            else "No active timer"
+        )
+        if row.get("kind") == "building":
             prereqs = row.get("prerequisites") or []
             prereq_str = ", ".join(prereqs) if prereqs else "None"
             self.priority_detail_var.set(
-                f"{row['name']} · Score {row['score_text']} ({row['tier']}) · "
+                f"#{row['rank']} {row['name']} · {timer_part} · Priority {row['score_text'].strip()} · "
                 f"{row['cooldown_label']} · Prereqs: {prereq_str}"
             )
         else:
             self.priority_detail_var.set(
-                f"{row['name']} · Score {row['score_text']} ({row['tier']} priority)"
+                f"#{row['rank']} {row['name']} · {timer_part} · Priority {row['score_text'].strip()} ({row['tier']})"
             )
 
     # --- Environment Bootstrap & Brain Sync ---
@@ -2679,9 +2931,9 @@ class IKAgentDashboard:
             self.adb_port_var.set(port)
             self.append_log(f"[WARNING] Invalid ADB port entered — using default {port}.")
 
-        use_vision = bool(self.use_vision_var.get())
+        use_vision = True
         vision_model = sanitize_vision_model(self.vision_model_var.get())
-        if use_vision and vision_model != self.vision_model_var.get().strip():
+        if vision_model != self.vision_model_var.get().strip():
             self.vision_model_var.set(vision_model)
 
         self._starting_bot = True
@@ -2741,7 +2993,7 @@ class IKAgentDashboard:
         self._starting_bot = False
         self._set_button_enabled(self.btn_start_bot, True)
         self._set_button_enabled(self.btn_stop_bot, False)
-        self._set_badge("STOPPED", THEME["text_muted"], THEME["bg_surface"])
+        self._set_badge("OFFLINE", THEME["danger"], THEME["danger_soft"])
         self.append_log("[UI] Stopped Farming Bot.")
 
     def toggle_learner(self) -> None:
@@ -2755,7 +3007,7 @@ class IKAgentDashboard:
             self.btn_learner.set_palette(
                 THEME["sky"], THEME["sky_hover"], THEME["sky_press"], THEME["sky_border"]
             )
-            self.btn_learner.configure(text="👁  Start Gameplay Learner")
+            self.btn_learner.configure(text="👁  Start Learner")
             self.append_log("[UI] Stopped Background Gameplay Learner.")
         else:
             py_exe = (
@@ -2773,7 +3025,7 @@ class IKAgentDashboard:
                 self.btn_learner.set_palette(
                     THEME["red"], THEME["red_hover"], THEME["red_press"], THEME["red_border"]
                 )
-                self.btn_learner.configure(text="■  Stop Gameplay Learner")
+                self.btn_learner.configure(text="■  Stop Learner")
                 self.append_log("[UI] Started Background Gameplay Learner (watching manual play).")
             except Exception as e:
                 self.append_log(f"[ERROR] Failed to start Gameplay Learner: {e}")
@@ -2875,7 +3127,7 @@ class IKAgentDashboard:
             self.btn_learner.set_palette(
                 THEME["sky"], THEME["sky_hover"], THEME["sky_press"], THEME["sky_border"]
             )
-            self.btn_learner.configure(text="👁  Start Gameplay Learner")
+            self.btn_learner.configure(text="👁  Start Learner")
 
         self._safe_after(POLL_INTERVAL_MS, self._poll_status_and_logs)
 

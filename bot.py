@@ -179,7 +179,14 @@ class IKAutomationAgent:
     def _get_template(self, template_path: str) -> np.ndarray | None:
         if template_path not in self.template_cache:
             resolved_path = self._resolve_template_path(template_path)
-            tpl = cv2.imread(resolved_path, cv2.IMREAD_COLOR)
+            tpl = None
+            if os.path.exists(resolved_path):
+                try:
+                    raw = np.fromfile(resolved_path, dtype=np.uint8)
+                    if raw.size > 0:
+                        tpl = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+                except OSError:
+                    tpl = None
             if tpl is None:
                 logger.warning(f"Missing template file: {resolved_path}")
                 return None
@@ -317,16 +324,41 @@ class IKAutomationAgent:
             return None
 
     @staticmethod
-    def extract_timers_seconds(ocr_items: list[tuple[str, str, int, int]]) -> list[int]:
+    def _parse_timer_seconds(raw_text: str) -> int | None:
+        if not raw_text:
+            return None
+        match = re.search(r"(?:(\d+)d\s+)?(\d{1,2}):(\d{2}):(\d{2})", raw_text, re.IGNORECASE)
+        if not match:
+            return None
+        days = int(match.group(1) or 0)
+        h, m, s = int(match.group(2)), int(match.group(3)), int(match.group(4))
+        total_sec = days * 86400 + h * 3600 + m * 60 + s
+        if 30 <= total_sec <= 7 * 86400:
+            return total_sec
+        return None
+
+    @classmethod
+    def extract_timers_seconds(cls, ocr_items: list[tuple[str, str, int, int]]) -> list[int]:
         timers = []
         for _, raw, _, _ in ocr_items:
-            match = re.search(r"(\d{1,2}):(\d{2}):(\d{2})", raw)
-            if match:
-                h, m, s = map(int, match.groups())
-                total_sec = h * 3600 + m * 60 + s
-                if 30 <= total_sec <= 86400:
-                    timers.append(total_sec)
+            total_sec = cls._parse_timer_seconds(raw)
+            if total_sec is not None:
+                timers.append(total_sec)
         return timers
+
+    def extract_row_timers(self, ocr_items: list[tuple[str, str, int, int]]) -> dict[str, int]:
+        """Associates visible HH:MM:SS / Xd HH:MM:SS timers with whitelisted buildings on the same row."""
+        row_timers: dict[str, int] = {}
+        for _, raw, _, cy in ocr_items:
+            total_sec = self._parse_timer_seconds(raw)
+            if total_sec is None:
+                continue
+            b_name = self.identify_building_for_button(ocr_items, cy)
+            if b_name:
+                prev = row_timers.get(b_name)
+                if prev is None or total_sec < prev:
+                    row_timers[b_name] = total_sec
+        return row_timers
 
     def identify_building_for_button(
         self, ocr_items: list[tuple[str, str, int, int]], btn_y: int
@@ -473,6 +505,7 @@ class IKAutomationAgent:
         shortest_timer: int | None = None
         boosted_this_cycle: set[str] = set()
         logged_cooldowns: set[str] = set()
+        detected_timers: dict[str, int] = {}
 
         if not self.find_and_tap(city_screen, "templates/builder_menu.png"):
             return None
@@ -492,6 +525,7 @@ class IKAutomationAgent:
                     page_min = min(timers)
                     if shortest_timer is None or page_min < shortest_timer:
                         shortest_timer = page_min
+                detected_timers.update(self.extract_row_timers(ocr_items))
 
                 upgrade_buttons = self.find_all_matches(screen, "templates/upgrade_btn.png")
                 if not upgrade_buttons:
@@ -539,14 +573,36 @@ class IKAutomationAgent:
                 )
 
                 if outcome == "verified":
+                    after_row_timers = self.extract_row_timers(after_ocr)
+                    detected_timers.update(after_row_timers)
+                    verified_timer = after_row_timers.get(b_name)
+                    if verified_timer is None:
+                        # Fallback: pick timer on the tapped row if building label shifted
+                        y_tol = int(0.078 * self.screen_h)
+                        for _, raw_t, _, ty in after_ocr:
+                            if abs(ty - uy) < y_tol:
+                                parsed_t = self._parse_timer_seconds(raw_t)
+                                if parsed_t is not None:
+                                    verified_timer = parsed_t
+                                    break
+                    timer_update = {b_name: verified_timer} if verified_timer else None
+                    if verified_timer:
+                        detected_timers[b_name] = verified_timer
+                        if shortest_timer is None or verified_timer < shortest_timer:
+                            shortest_timer = verified_timer
                     self.brain = save_brain(
                         building_deltas={b_name: 1.5},
                         stat_deltas={"upgrades_started": 1},
+                        active_timers_update=timer_update,
+                        learned_events_append=[
+                            {"name": b_name, "kind": "building", "note": "Upgrade verified (+1.5)"}
+                        ],
                     )
                     new_score = self.brain["building_scores"].get(b_name, score)
                     logger.info(f"[REWARD] Verified upgrade for '{b_name}'! New score: {new_score}")
                     time.sleep(0.8)
-                    help_screen, _ = self.capture_state()
+                    help_screen, help_ocr = self.capture_state()
+                    detected_timers.update(self.extract_row_timers(help_ocr))
                     self.find_and_tap(help_screen, "templates/alliance_help.png")
                     time.sleep(0.8)
                     upgrades_this_cycle += 1
@@ -557,10 +613,15 @@ class IKAutomationAgent:
                     prereq_deltas, prereq_list = self.extract_prereq_deltas(
                         after_ocr, b_name, boosted_this_cycle
                     )
+                    learned_prereqs = [
+                        {"name": p_name, "kind": "building", "note": f"Needed by {b_name} (+2.5)"}
+                        for p_name in prereq_deltas
+                    ]
                     self.brain = save_brain(
                         building_deltas=prereq_deltas,
                         prerequisites_update={b_name: prereq_list} if prereq_list else None,
                         cooldowns_update={b_name: time.time() + BLOCKED_COOLDOWN_SECONDS},
+                        learned_events_append=learned_prereqs or None,
                     )
                     logger.info(
                         f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m (score unchanged: {score})."
@@ -590,6 +651,9 @@ class IKAutomationAgent:
             if page < 3:
                 self.swipe_down_list()
 
+        if detected_timers:
+            self.brain = save_brain(active_timers_update=detected_timers)
+
         exit_screen, _ = self.capture_state()
         if self.find_and_tap(exit_screen, "templates/close_btn.png"):
             time.sleep(0.6)
@@ -608,6 +672,8 @@ class IKAutomationAgent:
         self.find_and_tap(screen, "templates/train_tab.png")
         time.sleep(1.0)
 
+        military_timers: dict[str, int] = {}
+
         for _ in range(5):
             screen, ocr_items = self.capture_state()
             if self.find_and_tap(screen, "templates/complete_btn.png") or self.tap_text_ocr(
@@ -620,6 +686,9 @@ class IKAutomationAgent:
 
         for _ in range(5):
             screen, ocr_items = self.capture_state()
+            train_timers = self.extract_timers_seconds(ocr_items)
+            if train_timers:
+                military_timers["Train Troops"] = min(train_timers)
             if self.find_and_tap(screen, "templates/train_btn.png") or self.tap_text_ocr(
                 ocr_items, ["Train"], "right_action_btns"
             ):
@@ -630,17 +699,29 @@ class IKAutomationAgent:
                 break
 
         screen, ocr_items = self.capture_state()
+        train_timers = self.extract_timers_seconds(ocr_items)
+        if train_timers:
+            military_timers["Train Troops"] = min(train_timers)
         if self.find_and_tap(screen, "templates/heal_tab.png") or self.tap_text_ocr(
             ocr_items, ["Heal"], "heal_tab_left"
         ):
             time.sleep(1.2)
             _, heal_ocr = self.capture_state()
+            heal_timers = self.extract_timers_seconds(heal_ocr)
+            if heal_timers:
+                military_timers["Heal Wounded"] = min(heal_timers)
             if self.tap_text_ocr(heal_ocr, ["Heal", "Collect", "Complete"], "right_action_btns"):
                 self.brain = save_brain(stat_deltas={"healing_cycles": 1})
                 logger.info("Healed/Collected wounded troops!")
                 time.sleep(1.0)
-                help_screen, _ = self.capture_state()
+                help_screen, help_ocr = self.capture_state()
+                post_heal_timers = self.extract_timers_seconds(help_ocr)
+                if post_heal_timers:
+                    military_timers["Heal Wounded"] = min(post_heal_timers)
                 self.find_and_tap(help_screen, "templates/alliance_help.png")
+
+        if military_timers:
+            self.brain = save_brain(active_timers_update=military_timers)
 
         back_screen, _ = self.capture_state()
         self.find_and_tap(back_screen, "templates/back_arrow.png")
@@ -657,14 +738,25 @@ class IKAutomationAgent:
             time.sleep(1.0)
             screen, ocr_items = self.capture_state()
 
+        research_timer: int | None = None
+        existing_timers = self.extract_timers_seconds(ocr_items)
+        if existing_timers:
+            research_timer = min(existing_timers)
+
         if self.find_and_tap(screen, "templates/research_btn.png") or self.tap_text_ocr(
             ocr_items, ["Research"], "right_action_btns"
         ):
             self.brain = save_brain(stat_deltas={"research_started": 1})
             logger.info("[RESEARCH] Started new Academy technology research!")
             time.sleep(1.0)
-            help_screen, _ = self.capture_state()
+            help_screen, help_ocr = self.capture_state()
+            post_timers = self.extract_timers_seconds(help_ocr)
+            if post_timers:
+                research_timer = min(post_timers)
             self.find_and_tap(help_screen, "templates/alliance_help.png")
+
+        if research_timer:
+            self.brain = save_brain(active_timers_update={"Academy Research": research_timer})
 
         exit_screen, _ = self.capture_state()
         if self.find_and_tap(exit_screen, "templates/close_btn.png"):
