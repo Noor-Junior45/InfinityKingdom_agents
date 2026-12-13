@@ -11,20 +11,20 @@ from ppadb.client import Client as AdbClient
 from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import (
+    enforce_single_instance,
     load_brain,
     normalize_building_name,
     reset_brain,
     save_brain,
 )
 
-# --- Configuration & Base Resolution Constants (1920x1080) ---
 GAME_PACKAGE = "com.gtarcade.ioe.global"
 BASE_WIDTH = 1920
 BASE_HEIGHT = 1080
 LOG_FILE = "ik_agent.log"
-BLOCKED_COOLDOWN_SECONDS = 30 * 60  # 30 minutes
+BOT_PID_FILE = "bot.pid"
+BLOCKED_COOLDOWN_SECONDS = 30 * 60
 
-# Normalized UI Regions (x_min, x_max, y_min, y_max) relative to 1920x1080
 REGIONS = {
     "building_name_col": (0.0, 0.47, 0.0, 1.0),
     "popup_prereq_box": (0.15, 0.45, 0.27, 0.62),
@@ -120,7 +120,6 @@ class IKAutomationAgent:
         return False
 
     def capture_state(self) -> tuple[np.ndarray, list[tuple[str, str, int, int]]]:
-        """Captures one screenshot and runs OCR once per screen state."""
         raw_png = self.device.screencap()
         img_array = np.frombuffer(raw_png, np.uint8)
         screen = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
@@ -273,7 +272,6 @@ class IKAutomationAgent:
         blocked_building: str,
         boosted_this_cycle: set[str],
     ) -> tuple[dict[str, float], list[str]]:
-        """Extracts valid whitelist prerequisites from Upgrade Condition popup without double-boosting."""
         x1, x2, y1, y2 = self.scale_region("popup_prereq_box")
         prereqs: list[str] = []
         building_deltas: dict[str, float] = {}
@@ -300,21 +298,31 @@ class IKAutomationAgent:
         target_y: int,
     ) -> tuple[str, np.ndarray, list[tuple[str, str, int, int]]]:
         """
-        Returns outcome status ('verified', 'blocked_popup', or 'no_effect'),
-        plus fresh (after_screen, after_ocr) for immediate reuse.
+        Distinguishes:
+        - 'verified': new timer appeared or target Upgrade button disappeared
+        - 'blocked_popup': genuine Upgrade Condition / Prerequisite dialog
+        - 'busy_or_resources': Speed Up / Builder Busy / Insufficient Resources modal
+        - 'no_effect': tap did nothing
         """
         after_screen, after_ocr = self.capture_state()
         after_btns = self.find_all_matches(after_screen, "templates/upgrade_btn.png")
 
-        # 1. Check if an "Upgrade Condition" popup appeared
         has_close_btn = len(self.find_all_matches(after_screen, "templates/close_btn.png")) > 0
         has_condition_text = any(
-            re.search(r"\bcondition\b", clean, re.IGNORECASE) for clean, _, _, _ in after_ocr
+            re.search(r"\b(condition|prerequisite|requires)\b", clean, re.IGNORECASE)
+            for clean, _, _, _ in after_ocr
         )
-        if has_close_btn or has_condition_text:
+        has_busy_or_res_text = any(
+            re.search(r"\b(speed\s*up|insufficient|builder|gems|replenish)\b", clean, re.IGNORECASE)
+            for clean, _, _, _ in after_ocr
+        )
+
+        if has_condition_text:
             return "blocked_popup", after_screen, after_ocr
 
-        # 2. Check if upgrade started (new HH:MM:SS timer or target row's Upgrade button disappeared)
+        if has_close_btn or has_busy_or_res_text:
+            return "busy_or_resources", after_screen, after_ocr
+
         before_timers = self.extract_timers_seconds(before_ocr)
         after_timers = self.extract_timers_seconds(after_ocr)
         new_timer_appeared = len(after_timers) > len(before_timers)
@@ -326,7 +334,6 @@ class IKAutomationAgent:
         if new_timer_appeared or btn_disappeared:
             return "verified", after_screen, after_ocr
 
-        # 3. Tap produced neither a popup nor a started upgrade
         return "no_effect", after_screen, after_ocr
 
     def recover_to_city(self) -> None:
@@ -366,17 +373,19 @@ class IKAutomationAgent:
         logger.info("--- 2. Checking Building Management (RL Agent) ---")
         shortest_timer: int | None = None
         boosted_this_cycle: set[str] = set()
+        logged_cooldowns: set[str] = set()
 
         if not self.find_and_tap(city_screen, "templates/builder_menu.png"):
             return None
 
         time.sleep(1.5)
+        self.brain = load_brain()
         upgrades_this_cycle = 0
+        queues_full = False
 
         for page in range(4):
             attempted_on_page: set[str] = set()
 
-            # Re-capture fresh screen & recompute targets after every single tap on this page
             while True:
                 screen, ocr_items = self.capture_state()
                 timers = self.extract_timers_seconds(ocr_items)
@@ -390,7 +399,6 @@ class IKAutomationAgent:
                     break
 
                 now = time.time()
-                self.brain = load_brain()
                 cooldowns = self.brain.get("cooldowns", {})
 
                 scored_targets: list[tuple[float, str, int, int]] = []
@@ -401,8 +409,10 @@ class IKAutomationAgent:
 
                     cd_until = cooldowns.get(b_name, 0.0)
                     if now < cd_until:
-                        remaining_min = int((cd_until - now) / 60) + 1
-                        logger.info(f"[COOLDOWN] Skipping '{b_name}' ({remaining_min}m remaining).")
+                        if b_name not in logged_cooldowns:
+                            remaining_min = int((cd_until - now) / 60) + 1
+                            logger.info(f"[COOLDOWN] Skipping '{b_name}' ({remaining_min}m remaining).")
+                            logged_cooldowns.add(b_name)
                         attempted_on_page.add(b_name)
                         continue
 
@@ -417,7 +427,6 @@ class IKAutomationAgent:
                 if not scored_targets:
                     break
 
-                # Pick highest-priority candidate from fresh coordinates
                 scored_targets.sort(key=lambda item: item[0], reverse=True)
                 score, b_name, ux, uy = scored_targets[0]
                 attempted_on_page.add(b_name)
@@ -446,7 +455,6 @@ class IKAutomationAgent:
                         break
 
                 elif outcome == "blocked_popup":
-                    # Do NOT subtract score when blocked by Upgrade Condition; set 30-min cooldown & boost prereqs
                     prereq_deltas, prereq_list = self.extract_prereq_deltas(
                         after_ocr, b_name, boosted_this_cycle
                     )
@@ -461,14 +469,24 @@ class IKAutomationAgent:
                     self.find_and_tap(after_screen, "templates/close_btn.png")
                     time.sleep(1.0)
 
+                elif outcome == "busy_or_resources":
+                    logger.info(
+                        f"[INFO] '{b_name}' opened busy-builder or resource modal; closing without penalty."
+                    )
+                    self.find_and_tap(after_screen, "templates/close_btn.png")
+                    time.sleep(1.0)
+                    # If builders are busy, stop scanning remaining pages this cycle
+                    if any(re.search(r"\b(speed\s*up|builder)\b", c, re.IGNORECASE) for c, _, _, _ in after_ocr):
+                        queues_full = True
+                        break
+
                 else:
-                    # Tap had no effect and opened no popup -> penalize -1.5
                     self.brain = save_brain(building_deltas={b_name: -1.5})
                     new_score = self.brain["building_scores"].get(b_name, score)
                     logger.info(f"[PENALTY] Tap had no effect on '{b_name}'. Score -> {new_score}")
                     time.sleep(0.8)
 
-            if upgrades_this_cycle >= 2:
+            if upgrades_this_cycle >= 2 or queues_full:
                 break
 
             if page < 3:
@@ -697,6 +715,8 @@ class IKAutomationAgent:
 
 
 if __name__ == "__main__":
+    enforce_single_instance(BOT_PID_FILE)
+
     parser = argparse.ArgumentParser(description="Infinity Kingdom Autonomous RL/OCR Bot")
     parser.add_argument(
         "--reset-brain",

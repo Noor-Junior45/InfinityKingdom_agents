@@ -4,8 +4,10 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from contextlib import contextmanager
+import psutil
 
 BRAIN_FILE = "agent_brain.json"
 DEFAULT_BRAIN_FILE = "agent_brain.default.json"
@@ -38,6 +40,19 @@ TASK_WHITELIST = [
     "Resource Gathering",
     "Gnome Hunting",
 ]
+
+TASK_KEYWORD_ALIASES = {
+    "help": "Alliance Help",
+    "collect": "Collect Troops",
+    "complete": "Collect Troops",
+    "train": "Train Troops",
+    "research": "Academy Research",
+    "heal": "Heal Wounded",
+    "gather": "Resource Gathering",
+    "attack": "Gnome Hunting",
+    "gnome": "Gnome Hunting",
+    "gnomes": "Gnome Hunting",
+}
 
 IGNORED_TOKENS = {
     "temporary builders left",
@@ -96,12 +111,38 @@ DEFAULT_BRAIN = {
 }
 
 
+def enforce_single_instance(pid_file: str) -> None:
+    """Atomic O_CREAT | O_EXCL PID lock with psutil.pid_exists stale recovery."""
+    current_pid = str(os.getpid())
+    for _ in range(3):
+        try:
+            fd = os.open(pid_file, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            os.write(fd, current_pid.encode("utf-8"))
+            os.close(fd)
+            return
+        except FileExistsError:
+            try:
+                with open(pid_file, "r", encoding="utf-8") as f:
+                    old_pid_str = f.read().strip()
+                old_pid = int(old_pid_str)
+                if old_pid != os.getpid() and psutil.pid_exists(old_pid):
+                    sys.exit(0)  # Active instance already running
+            except (ValueError, OSError):
+                pass
+            # Stale PID file; remove and retry atomic creation
+            try:
+                os.remove(pid_file)
+            except OSError:
+                time.sleep(0.05)
+
+    sys.exit(0)
+
+
 def clamp_score(score: float) -> float:
     return round(max(-5.0, min(10.0, float(score))), 2)
 
 
 def normalize_building_name(raw_text: str) -> str | None:
-    """Fuzzy-matches OCR text against BUILDING_WHITELIST (cutoff 0.85 for len < 6, else 0.75)."""
     if not raw_text:
         return None
 
@@ -135,7 +176,7 @@ def normalize_building_name(raw_text: str) -> str | None:
 
 
 def normalize_task_name(raw_text: str) -> str | None:
-    """Fuzzy-matches OCR text against TASK_WHITELIST; returns canonical task label or None."""
+    """Maps short UI verbs via alias table first, then fuzzy-matches TASK_WHITELIST."""
     if not raw_text:
         return None
     cleaned = re.sub(r"[^a-zA-Z\s]", "", raw_text).strip()
@@ -143,6 +184,11 @@ def normalize_task_name(raw_text: str) -> str | None:
         return None
 
     lowered = cleaned.lower()
+    words = lowered.split()
+    for word in words:
+        if word in TASK_KEYWORD_ALIASES:
+            return TASK_KEYWORD_ALIASES[word]
+
     cutoff = 0.85 if len(lowered) < 6 else 0.75
     task_map = {t.lower(): t for t in TASK_WHITELIST}
     matches = difflib.get_close_matches(lowered, task_map.keys(), n=1, cutoff=cutoff)
@@ -158,22 +204,18 @@ def _ensure_default_files() -> None:
 
 
 def _sanitize_brain_dict(data: dict) -> dict:
-    """Enforces whitelist schemas, clamps scores to [-5, 10], and drops invalid keys."""
     clean = copy.deepcopy(DEFAULT_BRAIN)
 
-    # 1. Building scores (strictly BUILDING_WHITELIST, clamped [-5, 10])
     raw_b_scores = data.get("building_scores", {})
     for b_name in BUILDING_WHITELIST:
         if b_name in raw_b_scores:
             clean["building_scores"][b_name] = clamp_score(raw_b_scores[b_name])
 
-    # 2. Task scores (strictly DEFAULT_BRAIN["task_scores"] keys, clamped [-5, 10])
     raw_t_scores = data.get("task_scores", {})
     for t_name in DEFAULT_BRAIN["task_scores"]:
         if t_name in raw_t_scores:
             clean["task_scores"][t_name] = clamp_score(raw_t_scores[t_name])
 
-    # 3. Prerequisites (both key and values must normalize to BUILDING_WHITELIST)
     raw_prereqs = data.get("prerequisites", {})
     if isinstance(raw_prereqs, dict):
         for raw_k, raw_vals in raw_prereqs.items():
@@ -188,7 +230,6 @@ def _sanitize_brain_dict(data: dict) -> dict:
             if valid_vals:
                 clean["prerequisites"][norm_k] = valid_vals
 
-    # 4. Cooldowns (only valid whitelist buildings with numeric timestamps)
     raw_cooldowns = data.get("cooldowns", {})
     if isinstance(raw_cooldowns, dict):
         for raw_k, ts in raw_cooldowns.items():
@@ -196,7 +237,6 @@ def _sanitize_brain_dict(data: dict) -> dict:
             if norm_k and isinstance(ts, (int, float)):
                 clean["cooldowns"][norm_k] = float(ts)
 
-    # 5. Stats
     raw_stats = data.get("stats", {})
     if isinstance(raw_stats, dict):
         for k in DEFAULT_BRAIN["stats"]:
@@ -208,7 +248,6 @@ def _sanitize_brain_dict(data: dict) -> dict:
 
 @contextmanager
 def acquire_brain_lock(timeout: float = 10.0):
-    """Cross-process lock storing PID + timestamp; only deletes lock if still owned."""
     pid = os.getpid()
     lock_payload = f"{pid}:{time.time()}"
     start = time.time()
@@ -226,7 +265,6 @@ def acquire_brain_lock(timeout: float = 10.0):
                 parts = content.split(":")
                 lock_ts = float(parts[1]) if len(parts) == 2 else os.path.getmtime(LOCK_FILE)
                 if time.time() - lock_ts > 30.0:
-                    # Only remove stale lock if its exact content hasn't changed while inspecting
                     with open(LOCK_FILE, "r", encoding="utf-8") as f2:
                         if f2.read().strip() == content:
                             os.remove(LOCK_FILE)
@@ -276,7 +314,6 @@ def load_brain() -> dict:
 
 
 def reset_brain() -> dict:
-    """Resets agent_brain.json back to agent_brain.default.json safely under lock."""
     with acquire_brain_lock():
         _ensure_default_files()
         shutil.copyfile(DEFAULT_BRAIN_FILE, BRAIN_FILE)
@@ -290,7 +327,6 @@ def save_brain(
     prerequisites_update: dict[str, list[str]] | None = None,
     cooldowns_update: dict[str, float] | None = None,
 ) -> dict:
-    """Atomic read-modify-write inside one lock, merging only deltas into the fresh file."""
     with acquire_brain_lock():
         current = _read_brain_unlocked()
 

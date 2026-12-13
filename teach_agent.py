@@ -1,15 +1,15 @@
 import logging
-import os
+import queue
 import re
-import sys
+import threading
 import time
 import cv2
 import numpy as np
-import psutil
 from ppadb.client import Client as AdbClient
 from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import (
+    enforce_single_instance,
     normalize_building_name,
     normalize_task_name,
     save_brain,
@@ -27,28 +27,12 @@ if not logger.handlers:
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     logger.addHandler(fh)
 
-
-def enforce_single_instance() -> None:
-    """Cross-platform single-instance check using psutil.pid_exists."""
-    if os.path.exists(PID_LOCK_FILE):
-        try:
-            with open(PID_LOCK_FILE, "r", encoding="utf-8") as f:
-                old_pid = int(f.read().strip())
-            if old_pid != os.getpid() and psutil.pid_exists(old_pid):
-                sys.exit(0)
-        except (ValueError, OSError):
-            pass
-
-    with open(PID_LOCK_FILE, "w", encoding="utf-8") as f:
-        f.write(str(os.getpid()))
-
-
-enforce_single_instance()
+enforce_single_instance(PID_LOCK_FILE)
 ocr = RapidOCR()
+tap_queue: queue.Queue = queue.Queue(maxsize=1)
 
 
 def wait_for_game():
-    """Waits silently until BlueStacks ADB is connected and Infinity Kingdom is in foreground."""
     while True:
         try:
             client = AdbClient(host="127.0.0.1", port=5037)
@@ -131,7 +115,6 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
             logger.info(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
             return
 
-    # Only learn tasks from the fixed TASK_WHITELIST
     nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
     max_dist = int(0.08 * width)
     if nearest and (abs(nearest[0][1] - px) + abs(nearest[0][2] - py)) < max_dist:
@@ -142,8 +125,21 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
             logger.info(f"[LEARNED TASK] '{canonical_task}' at ({px}, {py}) -> Score: {new_score}")
 
 
+def _tap_worker() -> None:
+    while True:
+        device, px, py, width, height = tap_queue.get()
+        try:
+            analyze_human_tap(device, px, py, width, height)
+        except Exception as e:
+            logger.error(f"Tap analysis error: {e}")
+        finally:
+            tap_queue.task_done()
+
+
 if __name__ == "__main__":
+    threading.Thread(target=_tap_worker, daemon=True).start()
     logger.info("Background Auto-Learner started. Waiting for Infinity Kingdom...")
+
     while True:
         try:
             device = wait_for_game()
@@ -175,7 +171,10 @@ if __name__ == "__main__":
                                     last_tap_time = now
                                     px = int((raw_x / max_x) * width)
                                     py = int((raw_y / max_y) * height)
-                                    analyze_human_tap(device, px, py, width, height)
+                                    try:
+                                        tap_queue.put_nowait((device, px, py, width, height))
+                                    except queue.Full:
+                                        pass
                                 raw_x, raw_y = None, None
                 finally:
                     connection.close()
