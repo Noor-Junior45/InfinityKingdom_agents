@@ -101,11 +101,15 @@ jobs:
           SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         run: |
-          if (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -and -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
-            Write-Host "SignPath credentials detected — installer will be Authenticode-signed."
+          $token = ($env:SIGNPATH_API_TOKEN ?? "").Trim()
+          $orgId = ($env:SIGNPATH_ORGANIZATION_ID ?? "").Trim()
+          $isGuid = $orgId -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          $isPlaceholderToken = ($token.Length -lt 12) -or ($token -match '^(-+|none|null|tbd|placeholder|<.*>)$')
+          if ($isGuid -and -not $isPlaceholderToken) {
+            Write-Host "Valid SignPath credentials detected — installer will be Authenticode-signed."
             echo "enabled=true" >> $env:GITHUB_OUTPUT
           } else {
-            Write-Host "SignPath secrets not configured yet — publishing unsigned installer."
+            Write-Host "SignPath secrets not yet populated with live credentials — publishing unsigned installer."
             echo "enabled=false" >> $env:GITHUB_OUTPUT
           }
 

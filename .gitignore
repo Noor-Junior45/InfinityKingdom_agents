@@ -28,9 +28,14 @@ memory.json
 .DS_Store
 Thumbs.db
 
-# Never ignore image files (.png, .jpg, .jpeg, .webp, .gif)
+# Never ignore project image files (.png, .jpg, .jpeg, .webp, .gif)
 !*.png
 !*.jpg
 !*.jpeg
 !*.webp
 !*.gif
+
+# Ignore AI Studio temporary chat attachment images & Playwright scratch snapshots
+public/assets/aistudio/
+public/assets/aistudio/*
+.playwright-cli/
