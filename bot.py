@@ -165,8 +165,13 @@ class IKAutomationAgent:
     def find_and_tap(
         self, screen: np.ndarray, template_path: str, threshold: float = 0.82
     ) -> bool:
+        if screen is None:
+            return False
         template = self._get_template(template_path)
         if template is None:
+            return False
+        if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
+            logger.warning(f"Skipping {template_path}: template larger than screen frame.")
             return False
 
         res = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)

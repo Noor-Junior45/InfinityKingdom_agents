@@ -8,6 +8,12 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Logs, PID & lock files
+*.log
+*.pid
+*.lock
+*.tmp
+
 # Temporary debug screenshots & old memory files
 screen_check.png
 memory.json

@@ -1,41 +1,20 @@
 {
   "building_scores": {
     "Castle": -4.0,
-    "Hospita": 4.5,
-    "Wall": 18.5,
-    "Cavalry Barracks": 11.5,
-    "Farm": -1.5,
-    "Lumber Mill": -3.0,
-    "Academy": 0.5,
-    "Spearmen Barracks": 56.5,
-    "Bowmen Barracks": 7.5,
-    "Shieldmen Barracks": 1.5,
-    "Hospital": 2.0,
-    "Training Ground": 6.0,
+    "Wall": 10.0,
+    "Academy": 10.0,
+    "Spearmen Barracks": -3.0,
+    "Cavalry Barracks": 0.0,
+    "Bowmen Barracks": -5.0,
+    "Shieldmen Barracks": -3.0,
+    "Hospital": 4.5,
+    "Training Ground": 1.0,
     "Dragon Cave": 6.0,
-    "Warehouse": -3.5,
+    "Warehouse": 2.5,
+    "Farm": -1.5,
     "Sawmill": 2.5,
-    "Quarry": 51.5,
-    "Iron Mine": 2.5,
-    "TemporaryBuildersLeft": 25.0,
-    "Temporary BuildersLeft": 12.5,
-    "ShieldmenBarracks": -3.0,
-    "Training Grounds": 10.0,
-    "Temporary Builders Left": 47.5,
-    "BowmenBarracks": -6.0,
-    "Academ": 10.0,
-    "Timenee": 7.5,
-    "SpearmenBarracks": -3.0,
-    "Time nee": 15.0,
-    "Spearm": 12.5,
-    "Shining City": 2.5,
-    "Quick Use SpeedupsView details>>": 2.5,
-    "Training": 2.5,
-    "Lumber": 2.5,
-    "CavalryBarracks": 0.0,
-    "Wareho": 2.5,
-    "Cavalry": 2.5,
-    "TrainingGrounds": 1.0
+    "Quarry": 10.0,
+    "Iron Mine": 2.5
   },
   "prerequisites": {
     "Castle": [
@@ -121,6 +100,7 @@
     "Academy Research": 8.5,
     "Heal Wounded": 8.0,
     "Resource Gathering": 7.5,
-    "Gnome Hunting": 7.0
+    "Gnome Hunting": 7.0,
+    "Wall": 6.0
   }
 }

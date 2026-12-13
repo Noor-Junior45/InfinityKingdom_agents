@@ -1,4 +1,8 @@
+import logging
+import os
 import re
+import subprocess
+import sys
 import time
 import cv2
 import numpy as np
@@ -7,17 +11,62 @@ from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import clamp_score, load_brain, normalize_building_name, save_brain
 
+GAME_PACKAGE = "com.gtarcade.ioe.global"
+LOG_FILE = "teach_agent.log"
+PID_LOCK_FILE = "teach_agent.pid"
+
+# Dedicated logger so RapidOCR doesn't duplicate log entries
+logger = logging.getLogger("TeachAgent")
+logger.setLevel(logging.INFO)
+logger.propagate = False
+if not logger.handlers:
+    fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(fh)
+
+
+def enforce_single_instance() -> None:
+    """Prevents multiple background copies of teach_agent.py from running at once."""
+    if os.path.exists(PID_LOCK_FILE):
+        try:
+            with open(PID_LOCK_FILE, "r", encoding="utf-8") as f:
+                old_pid = int(f.read().strip())
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {old_pid}"],
+                capture_output=True,
+                text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if str(old_pid) in res.stdout:
+                sys.exit(0)  # Already running silently in background; exit duplicate!
+        except Exception:
+            pass
+
+    with open(PID_LOCK_FILE, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+
+
+enforce_single_instance()
 ocr = RapidOCR()
 
-client = AdbClient(host="127.0.0.1", port=5037)
-devices = client.devices()
-if not devices:
-    print("No BlueStacks device found!")
-    exit()
-device = devices[0]
+
+def wait_for_game():
+    """Waits silently until BlueStacks ADB is connected and Infinity Kingdom is in foreground."""
+    while True:
+        try:
+            client = AdbClient(host="127.0.0.1", port=5037)
+            devices = client.devices()
+            if devices:
+                dev = devices[0]
+                focus = dev.shell("dumpsys window | grep mCurrentFocus")
+                if GAME_PACKAGE in focus:
+                    return dev
+        except Exception:
+            pass
+        time.sleep(10)
 
 
-def get_screen_and_touch_bounds():
+def get_screen_and_touch_bounds(device):
     wm_out = device.shell("wm size")
     m = re.search(r"(\d+)x(\d+)", wm_out)
     width, height = (int(m.group(1)), int(m.group(2))) if m else (1920, 1080)
@@ -36,10 +85,16 @@ def get_screen_and_touch_bounds():
     return width, height, max_x, max_y
 
 
-def analyze_human_tap(px: int, py: int) -> None:
+def analyze_human_tap(device, px: int, py: int) -> None:
+    # Only record when Infinity Kingdom is actually the active foreground window
+    if GAME_PACKAGE not in device.shell("dumpsys window | grep mCurrentFocus"):
+        return
+
     raw_png = device.screencap()
     img_array = np.frombuffer(raw_png, np.uint8)
     screen = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+    if screen is None:
+        return
 
     result, _ = ocr(screen)
     if not result:
@@ -76,7 +131,7 @@ def analyze_human_tap(px: int, py: int) -> None:
             new_score = clamp_score(old_score + 2.5)
             brain["building_scores"][building_name] = new_score
             save_brain(brain)
-            print(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
+            logger.info(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
             return
 
     nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
@@ -86,46 +141,50 @@ def analyze_human_tap(px: int, py: int) -> None:
             old_task_score = brain["task_scores"].get(label, 0.0)
             brain["task_scores"][label] = round(old_task_score + 1.0, 2)
             save_brain(brain)
-            print(f"[LEARNED TASK] '{label}' at ({px}, {py}) -> Count/Score: {brain['task_scores'][label]}")
+            logger.info(f"[LEARNED TASK] '{label}' at ({px}, {py}) -> Score: {brain['task_scores'][label]}")
 
 
 if __name__ == "__main__":
-    width, height, max_x, max_y = get_screen_and_touch_bounds()
-    print(f"Watching your gameplay on {device.serial} ({width}x{height})... Press Ctrl+C to stop.")
-
-    raw_x = None
-    raw_y = None
-    last_tap_time = 0.0
-    buffer = ""
-
-    def handle_touch_stream(connection):
-        global raw_x, raw_y, last_tap_time, buffer
+    logger.info("Background Auto-Learner started. Waiting for Infinity Kingdom...")
+    while True:
         try:
-            while True:
-                data = connection.read(1024)
-                if not data:
-                    break
-                buffer += data.decode("utf-8", errors="ignore")
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    if "ABS_MT_POSITION_X" in line:
-                        raw_x = int(line.split()[-1], 16)
-                    elif "ABS_MT_POSITION_Y" in line:
-                        raw_y = int(line.split()[-1], 16)
-                    elif "SYN_REPORT" in line and raw_x is not None and raw_y is not None:
-                        now = time.time()
-                        if now - last_tap_time >= 1.5:
-                            last_tap_time = now
-                            px = int((raw_x / max_x) * width)
-                            py = int((raw_y / max_y) * height)
-                            analyze_human_tap(px, py)
-                        raw_x, raw_y = None, None
-        except KeyboardInterrupt:
-            pass
-        finally:
-            connection.close()
+            device = wait_for_game()
+            width, height, max_x, max_y = get_screen_and_touch_bounds(device)
+            logger.info(f"Attached to {device.serial} ({width}x{height}). Watching gameplay silently...")
 
-    try:
-        device.shell("getevent -l", handler=handle_touch_stream)
-    except KeyboardInterrupt:
-        print("\nStopped watching gameplay. Saved safely to agent_brain.json!")
+            raw_x = None
+            raw_y = None
+            last_tap_time = 0.0
+            buffer = ""
+
+            def handle_touch_stream(connection):
+                global raw_x, raw_y, last_tap_time, buffer
+                try:
+                    while True:
+                        data = connection.read(1024)
+                        if not data:
+                            break
+                        buffer += data.decode("utf-8", errors="ignore")
+                        while "\n" in buffer:
+                            line, buffer = buffer.split("\n", 1)
+                            if "ABS_MT_POSITION_X" in line:
+                                raw_x = int(line.split()[-1], 16)
+                            elif "ABS_MT_POSITION_Y" in line:
+                                raw_y = int(line.split()[-1], 16)
+                            elif "SYN_REPORT" in line and raw_x is not None and raw_y is not None:
+                                now = time.time()
+                                if now - last_tap_time >= 1.5:
+                                    last_tap_time = now
+                                    px = int((raw_x / max_x) * width)
+                                    py = int((raw_y / max_y) * height)
+                                    analyze_human_tap(device, px, py)
+                                raw_x, raw_y = None, None
+                finally:
+                    connection.close()
+
+            device.shell("getevent -l", handler=handle_touch_stream)
+            logger.info("Disconnected from BlueStacks/game. Waiting for next session...")
+            time.sleep(5)
+        except Exception as e:
+            logger.error(f"Auto-learner error: {e}")
+            time.sleep(10)
