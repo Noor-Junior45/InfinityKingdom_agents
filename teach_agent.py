@@ -1,4 +1,5 @@
 import logging
+import os
 import queue
 import re
 import threading
@@ -10,19 +11,22 @@ from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import (
     enforce_single_instance,
+    get_data_dir,
     normalize_building_name,
     normalize_task_name,
     save_brain,
 )
 
 GAME_PACKAGE = "com.gtarcade.ioe.global"
-LOG_FILE = "teach_agent.log"
-PID_LOCK_FILE = "teach_agent.pid"
+DATA_DIR = get_data_dir()
+LOG_FILE = os.path.join(DATA_DIR, "teach_agent.log")
+PID_LOCK_FILE = os.path.join(DATA_DIR, "teach_agent.pid")
 
 logger = logging.getLogger("TeachAgent")
 logger.setLevel(logging.INFO)
 logger.propagate = False
 if not logger.handlers:
+    os.makedirs(DATA_DIR, exist_ok=True)
     fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     logger.addHandler(fh)

@@ -55,27 +55,34 @@ jobs:
       - name: Run unit tests before packaging
         shell: pwsh
         run: |
-          python -m unittest discover -s . -p "test_app.py" -v
+          python -m unittest test_app.py -v
 
       - name: Build standalone IK-Agent.exe via PyInstaller
+        id: pyinstaller
         shell: pwsh
         run: |
           python -m PyInstaller --noconfirm --clean IK-Agent.spec
+          if (-not (Test-Path "dist\IK-Agent\IK-Agent.exe")) {
+            throw "PyInstaller did not produce dist\IK-Agent\IK-Agent.exe"
+          }
 
       - name: Stage runtime scripts, templates, and assets
+        if: steps.pyinstaller.outcome == 'success'
         shell: pwsh
         run: |
           $outDir = "dist\IK-Agent"
-          Copy-Item -Path "bot.py", "brain_lock.py", "teach_agent.py", "agent_brain.default.json", "README.md" -Destination $outDir -Force
+          Copy-Item -Path "bot.py", "brain_lock.py", "teach_agent.py", "learn_from_video.py", "agent_brain.default.json", "README.md" -Destination $outDir -Force
           Copy-Item -Path "templates" -Destination "$outDir\templates" -Recurse -Force
           Copy-Item -Path "assets" -Destination "$outDir\assets" -Recurse -Force
 
       - name: Package Portable ZIP (IK-Agent-Windows-x64.zip)
+        if: steps.pyinstaller.outcome == 'success'
         shell: pwsh
         run: |
           Compress-Archive -Path "dist\IK-Agent\*" -DestinationPath "dist\IK-Agent-Windows-x64.zip" -Force
 
       - name: Build Windows Setup Installer (IK-Agent-Setup-x64.exe)
+        if: steps.pyinstaller.outcome == 'success'
         shell: pwsh
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -85,6 +92,8 @@ jobs:
           & $iscc "/DAppVersion=${{ steps.meta.outputs.version }}" "installer\IK-Agent-Setup.iss"
 
       - name: Generate SHA-256 checksums
+        id: checksums
+        if: steps.pyinstaller.outcome == 'success'
         shell: pwsh
         run: |
           $files = @("dist\IK-Agent-Setup-x64.exe", "dist\IK-Agent-Windows-x64.zip")
@@ -93,8 +102,14 @@ jobs:
             "$hash  $(Split-Path $f -Leaf)"
           }
           $lines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8
+          Write-Host "=== SHA-256 Checksums ==="
+          $lines | ForEach-Object { Write-Host $_ }
+          "sha256_block<<EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $lines | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload build artifacts
+        if: steps.pyinstaller.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: IK-Agent-Windows-${{ steps.meta.outputs.tag }}
@@ -104,6 +119,7 @@ jobs:
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
+        if: steps.pyinstaller.outcome == 'success'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
@@ -118,6 +134,11 @@ jobs:
 
             1. **Recommended Installer (`IK-Agent-Setup-x64.exe`)** — Standard Windows setup wizard with Desktop & Start Menu shortcuts and clean uninstall.
             2. **Portable ZIP (`IK-Agent-Windows-x64.zip`)** — Extract anywhere and double-click `IK-Agent.exe` (no installation needed).
+
+            ### SHA-256 Checksums
+            ```text
+            ${{ steps.checksums.outputs.sha256_block }}
+            ```
 
             ### Quick Setup
             1. Open **BlueStacks** (1920×1080 Landscape) and enable **Android Debug Bridge (ADB)** in **Settings → Advanced**.

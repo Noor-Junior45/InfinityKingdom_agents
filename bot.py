@@ -15,6 +15,8 @@ from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import (
     enforce_single_instance,
+    get_bundle_dir,
+    get_data_dir,
     load_brain,
     normalize_building_name,
     reset_brain,
@@ -25,8 +27,10 @@ from brain_lock import (
 GAME_PACKAGE = "com.gtarcade.ioe.global"
 BASE_WIDTH = 1920
 BASE_HEIGHT = 1080
-LOG_FILE = "ik_agent.log"
-BOT_PID_FILE = "bot.pid"
+BUNDLE_DIR = get_bundle_dir()
+DATA_DIR = get_data_dir()
+LOG_FILE = os.path.join(DATA_DIR, "ik_agent.log")
+BOT_PID_FILE = os.path.join(DATA_DIR, "bot.pid")
 BLOCKED_COOLDOWN_SECONDS = 30 * 60
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 
@@ -47,13 +51,17 @@ def setup_logging() -> logging.Logger:
     logger.setLevel(logging.INFO)
     logger.propagate = False
     if not logger.handlers:
+        log_parent = os.path.dirname(os.path.abspath(LOG_FILE))
+        if log_parent:
+            os.makedirs(log_parent, exist_ok=True)
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
         fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
         fh.setFormatter(fmt)
-        sh = logging.StreamHandler(sys.stdout)
-        sh.setFormatter(fmt)
         logger.addHandler(fh)
-        logger.addHandler(sh)
+        if sys.stdout is not None:
+            sh = logging.StreamHandler(sys.stdout)
+            sh.setFormatter(fmt)
+            logger.addHandler(sh)
     return logger
 
 
@@ -159,11 +167,21 @@ class IKAutomationAgent:
                     items.append((clean, raw, cx, cy))
         return items
 
+    @staticmethod
+    def _resolve_template_path(template_path: str) -> str:
+        if os.path.isabs(template_path):
+            return template_path
+        bundled = os.path.join(BUNDLE_DIR, template_path)
+        if os.path.exists(bundled):
+            return bundled
+        return template_path
+
     def _get_template(self, template_path: str) -> np.ndarray | None:
         if template_path not in self.template_cache:
-            tpl = cv2.imread(template_path, cv2.IMREAD_COLOR)
+            resolved_path = self._resolve_template_path(template_path)
+            tpl = cv2.imread(resolved_path, cv2.IMREAD_COLOR)
             if tpl is None:
-                logger.warning(f"Missing template file: {template_path}")
+                logger.warning(f"Missing template file: {resolved_path}")
                 return None
             self.template_cache[template_path] = tpl
         return self.template_cache[template_path]

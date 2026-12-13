@@ -10,8 +10,18 @@ echo.
 where python >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Python 3.10 - 3.12 was not found in PATH.
-    echo Please install Python from https://www.python.org/downloads/
+    echo Please install Python 3.10, 3.11, or 3.12 from https://www.python.org/downloads/
     echo Make sure to check "Add Python to PATH" during installation.
+    pause
+    exit /b 1
+)
+
+for /f "delims=" %%v in ('python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')"') do set "PY_VER=%%v"
+python -c "import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 12) else 1)"
+if errorlevel 1 (
+    echo [ERROR] Unsupported Python %PY_VER% detected.
+    echo IK-Agent supports Python 3.10 - 3.12 only ^(Python 3.13+ is rejected^).
+    echo Please install Python 3.11 or 3.12 from https://www.python.org/downloads/
     pause
     exit /b 1
 )
@@ -26,6 +36,14 @@ if not exist "venv\Scripts\python.exe" (
     )
 ) else (
     echo [1/3] Virtual environment already exists.
+)
+
+"venv\Scripts\python.exe" -c "import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 12) else 1)"
+if errorlevel 1 (
+    echo [ERROR] Existing venv uses an unsupported Python version ^(must be 3.10 - 3.12, not 3.13+^).
+    echo Delete the 'venv' folder and re-run this installer with Python 3.11 or 3.12.
+    pause
+    exit /b 1
 )
 
 echo [2/3] Installing required packages (this may take 1-2 minutes)...

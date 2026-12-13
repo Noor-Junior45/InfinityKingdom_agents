@@ -9,9 +9,31 @@ import time
 from contextlib import contextmanager
 import psutil
 
-BRAIN_FILE = "agent_brain.json"
-DEFAULT_BRAIN_FILE = "agent_brain.default.json"
-LOCK_FILE = "agent_brain.json.lock"
+def get_bundle_dir() -> str:
+    """Returns bundled resource root (sys._MEIPASS when frozen, repo root otherwise)."""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_data_dir() -> str:
+    """Returns writable user data directory (%APPDATA%\\IK-Agent when frozen, repo root otherwise)."""
+    if getattr(sys, "frozen", False):
+        if os.name == "nt":
+            base = os.environ.get("APPDATA") or os.path.expanduser("~")
+            data_dir = os.path.join(base, "IK-Agent")
+        else:
+            data_dir = os.path.join(os.path.expanduser("~"), ".ik-agent")
+        os.makedirs(data_dir, exist_ok=True)
+        return data_dir
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+BUNDLE_DIR = get_bundle_dir()
+DATA_DIR = get_data_dir()
+BRAIN_FILE = os.path.join(DATA_DIR, "agent_brain.json")
+DEFAULT_BRAIN_FILE = os.path.join(BUNDLE_DIR, "agent_brain.default.json")
+LOCK_FILE = os.path.join(DATA_DIR, "agent_brain.json.lock")
 
 BUILDING_WHITELIST = [
     "Castle",
@@ -113,6 +135,9 @@ DEFAULT_BRAIN = {
 
 def enforce_single_instance(pid_file: str) -> None:
     """Atomic O_CREAT | O_EXCL PID lock with psutil.pid_exists stale recovery."""
+    pid_parent = os.path.dirname(os.path.abspath(pid_file))
+    if pid_parent:
+        os.makedirs(pid_parent, exist_ok=True)
     current_pid = str(os.getpid())
     for _ in range(3):
         try:
@@ -195,12 +220,26 @@ def normalize_task_name(raw_text: str) -> str | None:
     return task_map[matches[0]] if matches else None
 
 
+def _write_default_brain_to_target() -> None:
+    brain_parent = os.path.dirname(os.path.abspath(BRAIN_FILE))
+    if brain_parent:
+        os.makedirs(brain_parent, exist_ok=True)
+    if os.path.exists(DEFAULT_BRAIN_FILE):
+        shutil.copyfile(DEFAULT_BRAIN_FILE, BRAIN_FILE)
+    else:
+        with open(BRAIN_FILE, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_BRAIN, f, indent=2)
+
+
 def _ensure_default_files() -> None:
-    if not os.path.exists(DEFAULT_BRAIN_FILE):
+    brain_parent = os.path.dirname(os.path.abspath(BRAIN_FILE))
+    if brain_parent:
+        os.makedirs(brain_parent, exist_ok=True)
+    if not os.path.exists(DEFAULT_BRAIN_FILE) and not getattr(sys, "frozen", False):
         with open(DEFAULT_BRAIN_FILE, "w", encoding="utf-8") as f:
             json.dump(DEFAULT_BRAIN, f, indent=2)
     if not os.path.exists(BRAIN_FILE):
-        shutil.copyfile(DEFAULT_BRAIN_FILE, BRAIN_FILE)
+        _write_default_brain_to_target()
 
 
 def _sanitize_brain_dict(data: dict) -> dict:
@@ -248,6 +287,9 @@ def _sanitize_brain_dict(data: dict) -> dict:
 
 @contextmanager
 def acquire_brain_lock(timeout: float = 10.0):
+    lock_parent = os.path.dirname(os.path.abspath(LOCK_FILE))
+    if lock_parent:
+        os.makedirs(lock_parent, exist_ok=True)
     pid = os.getpid()
     lock_payload = f"{pid}:{time.time()}"
     start = time.time()
@@ -294,7 +336,7 @@ def _read_brain_unlocked() -> dict:
         with open(BRAIN_FILE, "r", encoding="utf-8") as f:
             raw_data = json.load(f)
     except (json.JSONDecodeError, OSError):
-        shutil.copyfile(DEFAULT_BRAIN_FILE, BRAIN_FILE)
+        _write_default_brain_to_target()
         with open(BRAIN_FILE, "r", encoding="utf-8") as f:
             raw_data = json.load(f)
     return _sanitize_brain_dict(raw_data)
@@ -316,7 +358,7 @@ def load_brain() -> dict:
 def reset_brain() -> dict:
     with acquire_brain_lock():
         _ensure_default_files()
-        shutil.copyfile(DEFAULT_BRAIN_FILE, BRAIN_FILE)
+        _write_default_brain_to_target()
         return _read_brain_unlocked()
 
 

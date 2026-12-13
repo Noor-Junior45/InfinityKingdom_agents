@@ -19,7 +19,6 @@ launcher_config.json
 # Desktop packaging artifacts
 build/
 dist/
-*.spec
 
 # Temporary old memory files
 memory.json

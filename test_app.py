@@ -355,6 +355,48 @@ class TestPureHelpers(unittest.TestCase):
             mock_run_path.assert_called_once_with(app.BOT_SCRIPT, run_name="__main__")
             self.assertEqual(sys.argv, [app.BOT_SCRIPT, "--no-vision"])
 
+        with mock.patch("runpy.run_path") as mock_run_path:
+            handled_vid = app.dispatch_worker_mode(["--worker-learn-video", "demo.mp4"])
+            self.assertTrue(handled_vid)
+            mock_run_path.assert_called_once_with(app.LEARN_VIDEO_SCRIPT, run_name="__main__")
+            self.assertEqual(sys.argv, [app.LEARN_VIDEO_SCRIPT, "demo.mp4"])
+
+    def test_python_version_check_310_to_312_only(self):
+        for ok_ver in ((3, 10, 0), (3, 11, 9), (3, 12, 4)):
+            ok, msg = app.check_python_version(ok_ver)
+            self.assertTrue(ok, msg)
+            self.assertEqual(msg, "")
+
+        for bad_ver in ((3, 9, 18), (3, 13, 0), (3, 14, 7)):
+            ok, msg = app.check_python_version(bad_ver)
+            self.assertFalse(ok)
+            self.assertIn("3.10 - 3.12", msg)
+
+        with mock.patch.object(sys, "version_info", (3, 13, 1)), mock.patch.object(
+            app, "tk", None
+        ), self.assertRaises(SystemExit) as ctx:
+            app.enforce_supported_python_version()
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_frozen_meipass_and_appdata_resolution(self):
+        import brain_lock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            meipass = os.path.join(tmpdir, "_internal")
+            appdata = os.path.join(tmpdir, "Roaming")
+            os.makedirs(meipass, exist_ok=True)
+            with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
+                sys, "_MEIPASS", meipass, create=True
+            ), mock.patch.dict(os.environ, {"APPDATA": appdata}):
+                self.assertEqual(app._resolve_base_dir(), meipass)
+                self.assertEqual(brain_lock.get_bundle_dir(), meipass)
+                data_dir = app._resolve_data_dir()
+                bl_data_dir = brain_lock.get_data_dir()
+                self.assertEqual(data_dir, bl_data_dir)
+                self.assertTrue(os.path.isdir(data_dir))
+                if os.name == "nt":
+                    self.assertEqual(data_dir, os.path.join(appdata, "IK-Agent"))
+
     def test_extract_stats_handles_all_seven_keys_and_bad_values(self):
         brain = {
             "stats": {

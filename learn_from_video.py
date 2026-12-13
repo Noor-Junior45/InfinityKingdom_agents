@@ -1,13 +1,16 @@
 import argparse
 import base64
 import json
+import os
 import re
 import urllib.request
 import cv2
 
 from brain_lock import (
+    BRAIN_FILE,
     BUILDING_WHITELIST,
     TASK_WHITELIST,
+    get_data_dir,
     normalize_building_name,
     normalize_task_name,
     save_brain,
@@ -54,7 +57,9 @@ def ask_ollama_vision(frame_bgr, model: str) -> dict | None:
 
 
 def learn_from_video(video_path: str, model: str = "moondream", sample_seconds: float = 3.0) -> None:
-    cap = cv2.VideoCapture(video_path)
+    get_data_dir()
+    resolved_video = os.path.abspath(video_path) if not os.path.isabs(video_path) else video_path
+    cap = cv2.VideoCapture(resolved_video)
     if not cap.isOpened():
         print(f"Could not open video: {video_path}")
         return
@@ -103,7 +108,7 @@ def learn_from_video(video_path: str, model: str = "moondream", sample_seconds: 
         frame_idx += 1
 
     cap.release()
-    print(f"Finished watching video! Applied {learned_count} learned updates to agent_brain.json.")
+    print(f"Finished watching video! Applied {learned_count} learned updates to {BRAIN_FILE}.")
 
 
 if __name__ == "__main__":

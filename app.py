@@ -23,19 +23,44 @@ except ImportError:  # Allows pure-logic tests in headless environments without 
 
 
 def _resolve_base_dir() -> str:
-    """Resolves application root whether run via python app.py or a PyInstaller .exe bundle."""
+    """Resolves bundled read-only resource root (sys._MEIPASS when frozen, repo root otherwise)."""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _resolve_install_dir() -> str:
+    """Resolves directory containing app.py or the frozen IK-Agent.exe executable."""
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _resolve_data_dir() -> str:
+    """Resolves writable user data directory (%APPDATA%\\IK-Agent when frozen, repo root otherwise)."""
+    if getattr(sys, "frozen", False):
+        if os.name == "nt":
+            root = os.environ.get("APPDATA") or os.path.expanduser("~")
+            data_dir = os.path.join(root, "IK-Agent")
+        else:
+            data_dir = os.path.join(os.path.expanduser("~"), ".ik-agent")
+        os.makedirs(data_dir, exist_ok=True)
+        return data_dir
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+SUPPORTED_PYTHON_MIN = (3, 10)
+SUPPORTED_PYTHON_MAX = (3, 12)
+
 BASE_DIR = _resolve_base_dir()
+INSTALL_DIR = _resolve_install_dir()
+DATA_DIR = _resolve_data_dir()
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 ICON_ICO = os.path.join(ASSETS_DIR, "ik_agent.ico")
 ICON_PNG = os.path.join(ASSETS_DIR, "ik_agent.png")
 ICON_HEADER_PNG = os.path.join(ASSETS_DIR, "ik_agent_sm.png")
-LAUNCHER_CONFIG = os.path.join(BASE_DIR, "launcher_config.json")
-VENV_DIR = os.path.join(BASE_DIR, "venv")
+LAUNCHER_CONFIG = os.path.join(DATA_DIR, "launcher_config.json")
+VENV_DIR = os.path.join(INSTALL_DIR, "venv")
 VENV_PYTHON = (
     os.path.join(VENV_DIR, "Scripts", "python.exe")
     if os.name == "nt"
@@ -53,9 +78,10 @@ REQ_FILE = (
 )
 BOT_SCRIPT = os.path.join(BASE_DIR, "bot.py")
 TEACH_SCRIPT = os.path.join(BASE_DIR, "teach_agent.py")
-IK_LOG = os.path.join(BASE_DIR, "ik_agent.log")
-TEACH_LOG = os.path.join(BASE_DIR, "teach_agent.log")
-BRAIN_FILE_PATH = os.path.join(BASE_DIR, "agent_brain.json")
+LEARN_VIDEO_SCRIPT = os.path.join(BASE_DIR, "learn_from_video.py")
+IK_LOG = os.path.join(DATA_DIR, "ik_agent.log")
+TEACH_LOG = os.path.join(DATA_DIR, "teach_agent.log")
+BRAIN_FILE_PATH = os.path.join(DATA_DIR, "agent_brain.json")
 
 MAX_LOG_LINES = 2000
 POLL_INTERVAL_MS = 1500
@@ -155,6 +181,37 @@ def _no_window_flags() -> int:
 def is_frozen_bundle() -> bool:
     """Returns True when running inside a packaged PyInstaller executable."""
     return bool(getattr(sys, "frozen", False))
+
+
+def check_python_version(version_info: tuple[int, ...] | None = None) -> tuple[bool, str]:
+    """Validates Python 3.10 - 3.12 (rejects < 3.10 and 3.13+)."""
+    ver_tuple = tuple(version_info or sys.version_info)
+    major_minor = ver_tuple[:2]
+    if SUPPORTED_PYTHON_MIN <= major_minor <= SUPPORTED_PYTHON_MAX:
+        return True, ""
+    ver_str = ".".join(str(x) for x in ver_tuple[:3])
+    return (
+        False,
+        f"Unsupported Python {ver_str}. IK-Agent supports Python 3.10 - 3.12 only "
+        "(Python 3.13+ is rejected because pinned numpy/onnxruntime dependencies require <= 3.12).",
+    )
+
+
+def enforce_supported_python_version() -> None:
+    """Exits with a clear error message if started under an unsupported Python version."""
+    ok, msg = check_python_version()
+    if ok:
+        return
+    print(f"[ERROR] {msg}", file=sys.stderr)
+    if tk is not None and messagebox is not None:
+        try:
+            err_root = tk.Tk()
+            err_root.withdraw()
+            messagebox.showerror("Unsupported Python Version — IK-Agent", msg)
+            err_root.destroy()
+        except Exception:
+            pass
+    sys.exit(1)
 
 
 def ensure_environment_ready(status_callback=None) -> str:
@@ -307,11 +364,11 @@ def load_brain_safe() -> dict[str, Any] | None:
     if BASE_DIR not in sys.path:
         sys.path.insert(0, BASE_DIR)
 
-    if is_frozen_bundle() or os.path.abspath(os.getcwd()) == os.path.abspath(BASE_DIR):
+    if is_frozen_bundle() or os.path.abspath(os.getcwd()) == os.path.abspath(DATA_DIR):
         prev_cwd = os.getcwd()
         try:
-            if os.path.isdir(BASE_DIR):
-                os.chdir(BASE_DIR)
+            if os.path.isdir(DATA_DIR):
+                os.chdir(DATA_DIR)
             import brain_lock as _brain_lock  # type: ignore
 
             data = _brain_lock.load_brain()
@@ -339,7 +396,7 @@ def load_brain_safe() -> dict[str, Any] | None:
                 "-c",
                 "import json; from brain_lock import load_brain; print(json.dumps(load_brain()))",
             ],
-            cwd=BASE_DIR,
+            cwd=DATA_DIR,
             capture_output=True,
             text=True,
             timeout=6,
@@ -612,6 +669,8 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
             "vision_model": sanitize_vision_model(str(prefs.get("vision_model", "moondream"))),
             "autoscroll": bool(prefs.get("autoscroll", True)),
         }
+        cfg_parent = Path(config_path).parent
+        cfg_parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(f"{config_path}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(str(tmp), config_path)
@@ -656,7 +715,7 @@ def create_desktop_shortcut(desktop_dir: str | None = None) -> tuple[bool, str]:
                 "$ws = New-Object -ComObject WScript.Shell; "
                 f"$sc = $ws.CreateShortcut('{shortcut_path.replace(chr(39), chr(39)*2)}'); "
                 f"$sc.TargetPath = '{target.replace(chr(39), chr(39)*2)}'; "
-                f"$sc.WorkingDirectory = '{BASE_DIR.replace(chr(39), chr(39)*2)}'; "
+                f"$sc.WorkingDirectory = '{INSTALL_DIR.replace(chr(39), chr(39)*2)}'; "
                 f"$sc.IconLocation = '{icon_path.replace(chr(39), chr(39)*2)}'; "
                 "$sc.Description = 'IK-Agent — Infinity Kingdom Control Panel'; "
                 "$sc.Save()"
@@ -2630,7 +2689,7 @@ class IKAgentDashboard:
                     reset_first=reset_first,
                 )
                 flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                proc = subprocess.Popen(cmd, cwd=BASE_DIR, creationflags=flags)
+                proc = subprocess.Popen(cmd, cwd=DATA_DIR, creationflags=flags)
 
                 def on_started() -> None:
                     self.bot_proc = proc
@@ -2692,7 +2751,7 @@ class IKAgentDashboard:
             try:
                 self.teach_proc = subprocess.Popen(
                     build_learner_command(py_exe),
-                    cwd=BASE_DIR,
+                    cwd=DATA_DIR,
                     creationflags=flags,
                 )
                 self.btn_learner.set_palette(
@@ -2728,7 +2787,7 @@ class IKAgentDashboard:
                 flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
                 subprocess.run(
                     build_reset_brain_command(py_exe),
-                    cwd=BASE_DIR,
+                    cwd=DATA_DIR,
                     check=True,
                     creationflags=flags,
                 )
@@ -2867,7 +2926,7 @@ class IKAgentDashboard:
         )
         adb_var = tk.StringVar(value=self.adb_status_var.get())
         ollama_var = tk.StringVar(value="Checking local Ollama server...")
-        shortcut_var = tk.StringVar(value=f"Install folder: {BASE_DIR}")
+        shortcut_var = tk.StringVar(value=f"Install: {INSTALL_DIR}  |  Data: {DATA_DIR}")
 
         def add_row(title: str, status_var: Any, btn_text: str | None = None, cmd: Any = None) -> None:
             row = tk.Frame(checklist_card, bg=THEME["bg_surface"], pady=8)
@@ -3046,13 +3105,13 @@ def dispatch_worker_mode(argv: list[str] | None = None) -> bool:
         return False
 
     mode = args[0]
-    if mode not in ("--worker-bot", "--worker-learner", "--worker-reset-brain"):
+    if mode not in ("--worker-bot", "--worker-learner", "--worker-reset-brain", "--worker-learn-video"):
         return False
 
     if BASE_DIR not in sys.path:
         sys.path.insert(0, BASE_DIR)
-    if os.path.isdir(BASE_DIR):
-        os.chdir(BASE_DIR)
+    if os.path.isdir(DATA_DIR):
+        os.chdir(DATA_DIR)
 
     if mode == "--worker-reset-brain":
         import brain_lock as _brain_lock  # type: ignore
@@ -3060,7 +3119,12 @@ def dispatch_worker_mode(argv: list[str] | None = None) -> bool:
         _brain_lock.reset_brain()
         return True
 
-    script_path = BOT_SCRIPT if mode == "--worker-bot" else TEACH_SCRIPT
+    script_map = {
+        "--worker-bot": BOT_SCRIPT,
+        "--worker-learner": TEACH_SCRIPT,
+        "--worker-learn-video": LEARN_VIDEO_SCRIPT,
+    }
+    script_path = script_map[mode]
     if not os.path.exists(script_path):
         raise FileNotFoundError(f"Bundled worker script missing: {script_path}")
 
@@ -3070,6 +3134,8 @@ def dispatch_worker_mode(argv: list[str] | None = None) -> bool:
 
 
 def main() -> None:
+    if not is_frozen_bundle():
+        enforce_supported_python_version()
     if dispatch_worker_mode():
         return
     if tk is None:
