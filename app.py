@@ -754,36 +754,25 @@ def extract_stats(brain: dict[str, Any] | None) -> dict[str, int]:
     return out
 
 
-def format_stats_line(stats: dict[str, int]) -> str:
-    """Formats the compact single-row stats bar matching the desktop layout."""
-    parts = [f"{label}: {stats.get(key, 0):,}" for key, label in STAT_DEFINITIONS]
-    return " | ".join(parts)
-
-
-def format_metrics_summary_line(
-    metrics_report: dict[str, Any] | None = None,
+def format_stats_line(
+    stats: dict[str, int],
     mode: str = "away",
-    hourly_limit: int = 60,
-    upgrades_fallback: int = 0,
+    idle_pct: float = 0.0,
 ) -> str:
-    """Formats the second horizontal line in the stats box with live health metrics & safety status."""
-    summary = (
-        metrics_report.get("summary")
-        if isinstance(metrics_report, dict) and isinstance(metrics_report.get("summary"), dict)
-        else (metrics_report if isinstance(metrics_report, dict) else {})
-    )
-    idle_pct = float(summary.get("builder_idle_pct", 0.0) or 0.0)
-    upd_day = summary.get("upgrades_per_day")
-    upd_val = int(round(float(upd_day))) if upd_day is not None else int(max(0, upgrades_fallback))
-    blocked_pct = float(summary.get("blocked_rate", 0.0) or 0.0)
-    recov = int(round(float(summary.get("recoveries_per_day", 0.0) or 0.0)))
+    """Formats the compact single-row dashboard metrics bar matching the desktop layout."""
     mode_key = str(mode or "away").strip().lower()
     mode_label = "Suggest" if mode_key == "together" else ("Watch" if mode_key == "watch" else "Auto")
-    limit_val = max(1, int(hourly_limit or 60))
-    return (
-        f"Idle: {idle_pct:.0f}% | Upgrades/d: {upd_val} | Blocked: {blocked_pct:.0f}% | "
-        f"Recoveries: {recov} | Mode: {mode_label} | Limit: {limit_val}/hr | Gems: Off"
-    )
+    idle_val = max(0.0, float(idle_pct or 0.0))
+    parts = [
+        f"Cycles: {int(stats.get('cycles', 0) or 0):,}",
+        f"Upgrades: {int(stats.get('upgrades_started', 0) or 0):,}",
+        f"Troops: {int(stats.get('troops_trained', 0) or 0):,}",
+        f"Research: {int(stats.get('research_started', 0) or 0):,}",
+        f"Farmed: {int(stats.get('resources_gathered', 0) or 0):,}",
+        f"Idle: {idle_val:.0f}%",
+        f"Mode: {mode_label}",
+    ]
+    return " | ".join(parts)
 
 
 def format_cooldown(expiry_ts: float | int | None, now: float | None = None) -> tuple[bool, str]:
@@ -2363,12 +2352,10 @@ class IKAgentDashboard:
             value=f"{format_vision_model_label(get_vision_model_spec(prefs['vision_model']))}  ▾"
         )
         self.adb_status_var = tk.StringVar(value="Waiting for environment check...")
-        self.stats_var = tk.StringVar(value=format_stats_line(extract_stats(None)))
-        self.metrics_line_var = tk.StringVar(
-            value=format_metrics_summary_line(
-                None,
-                mode=str(prefs.get("operation_mode") or "away"),
-                hourly_limit=int(prefs.get("max_actions_per_hour", 60) or 60),
+        self.stats_var = tk.StringVar(
+            value=format_stats_line(
+                extract_stats(None),
+                mode=str(prefs.get("mode") or "away"),
             )
         )
         self.stats_sync_var = tk.StringVar(value="Waiting for sync...")
@@ -2906,21 +2893,23 @@ class IKAgentDashboard:
         btn_pad_y = self._s(7)
         btn_min_h = self._s(34)
 
-        # Shared width across Start Bot, Stop Bot & Start Learner so Row 2 & Row 3 align pixel-for-pixel
-        tri_w, gap, _ = self._compute_left_cluster_metrics()
+        # Shared width across merged Start/Stop Bot & Start Learner so Row 2 & Row 3 align pixel-for-pixel
+        _, gap, cluster_w = self._compute_left_cluster_metrics()
+        pair_w = (cluster_w - gap) // 2
+        learner_w = cluster_w - gap - pair_w
         adb_min_w = self._compute_right_cluster_width()
 
         self.btn_start_bot = RoundedButton(
             controls,
             text="▶  Start Bot",
-            command=self.start_bot,
+            command=self.toggle_bot,
             bg=THEME["green"],
             hover_bg=THEME["green_hover"],
             press_bg=THEME["green_press"],
             border_color=THEME["green_border"],
             fg="#FFFFFF",
             font=btn_font,
-            width=tri_w,
+            width=pair_w,
             height=btn_min_h,
             pad_x=btn_pad_x,
             pad_y=btn_pad_y,
@@ -2928,29 +2917,6 @@ class IKAgentDashboard:
             parent_bg=THEME["bg_canvas"],
         )
         self.btn_start_bot.pack(side=tk.LEFT, padx=(0, gap))
-
-        self.btn_stop_bot = RoundedButton(
-            controls,
-            text="■  Stop Bot",
-            command=self.stop_bot,
-            bg=THEME["red"],
-            hover_bg=THEME["red_hover"],
-            press_bg=THEME["red_press"],
-            border_color=THEME["red_border"],
-            fg="#FFFFFF",
-            font=btn_font,
-            width=tri_w,
-            height=btn_min_h,
-            pad_x=btn_pad_x,
-            pad_y=btn_pad_y,
-            radius=self._s(7),
-            parent_bg=THEME["bg_canvas"],
-            state=tk.DISABLED,
-            disabled_bg="#991B1B",
-            disabled_border="#DC2626",
-            disabled_fg="#FEE2E2",
-        )
-        self.btn_stop_bot.pack(side=tk.LEFT, padx=(0, gap))
 
         self.btn_learner = RoundedButton(
             controls,
@@ -2962,7 +2928,7 @@ class IKAgentDashboard:
             border_color=THEME["sky_border"],
             fg="#FFFFFF",
             font=btn_font,
-            width=tri_w,
+            width=learner_w,
             height=btn_min_h,
             pad_x=btn_pad_x,
             pad_y=btn_pad_y,
@@ -3001,11 +2967,8 @@ class IKAgentDashboard:
         )
         bar.pack(fill=tk.X, pady=(self._s(2), self._s(8)))
 
-        # Row 1: Live activity counters + sync timestamp
-        row1 = tk.Frame(bar, bg=THEME["bg_surface"])
-        row1.pack(fill=tk.X)
         tk.Label(
-            row1,
+            bar,
             textvariable=self.stats_var,
             font=(self.mono_font, 8),
             fg=THEME["text_secondary"],
@@ -3014,27 +2977,12 @@ class IKAgentDashboard:
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         tk.Label(
-            row1,
+            bar,
             textvariable=self.stats_sync_var,
             font=(self.mono_font, 8),
             fg=THEME["text_muted"],
             bg=THEME["bg_surface"],
         ).pack(side=tk.RIGHT, padx=(self._s(8), 0))
-
-        # Horizontal divider between stats and metrics lines
-        tk.Frame(bar, bg=THEME["border"], height=1).pack(fill=tk.X, pady=self._s(4))
-
-        # Row 2: Live health & safety metrics moved out from Tools
-        row2 = tk.Frame(bar, bg=THEME["bg_surface"])
-        row2.pack(fill=tk.X)
-        tk.Label(
-            row2,
-            textvariable=self.metrics_line_var,
-            font=(self.mono_font, 8),
-            fg=THEME["text_muted"],
-            bg=THEME["bg_surface"],
-            anchor="w",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def _build_sliding_switcher_row(self, parent: Any) -> None:
         row = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(2))
@@ -3985,8 +3933,7 @@ class IKAgentDashboard:
         self.append_log(f"[ADB] {adb_msg}")
         short = adb_msg.splitlines()[0] if adb_msg else "No ADB output"
         self.adb_status_var.set(short)
-        if from_button:
-            self._set_adb_button_connected(self._is_adb_connected_message(adb_msg))
+        self._set_adb_button_connected(self._is_adb_connected_message(adb_msg))
 
     def _request_brain_refresh(self, force: bool = False) -> None:
         if self._brain_loading or self._closing:
@@ -4033,19 +3980,12 @@ class IKAgentDashboard:
         stats = extract_stats(brain)
         for key, _ in STAT_DEFINITIONS:
             self.stat_vars[key].set(f"{stats[key]:,}")
-        self.stats_var.set(format_stats_line(stats))
+        mode_val = "away"
         try:
-            prefs = load_launcher_config()
-            self.metrics_line_var.set(
-                format_metrics_summary_line(
-                    None,
-                    mode=str(prefs.get("operation_mode") or "away"),
-                    hourly_limit=int(prefs.get("max_actions_per_hour", 60) or 60),
-                    upgrades_fallback=stats.get("upgrades_started", 0),
-                )
-            )
+            mode_val = str(self.mode_var.get() or load_launcher_config().get("mode") or "away")
         except Exception:
             pass
+        self.stats_var.set(format_stats_line(stats, mode=mode_val))
         self._render_priority_table()
 
     def refresh_brain_clicked(self) -> None:
@@ -4075,6 +4015,29 @@ class IKAgentDashboard:
                 self._safe_after(0, lambda: self._set_button_enabled(self.btn_connect_adb, True))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _set_bot_button_running(self, running: bool) -> None:
+        if not hasattr(self, "btn_start_bot"):
+            return
+        if running:
+            self.btn_start_bot.set_palette(
+                THEME["red"], THEME["red_hover"], THEME["red_press"], THEME["red_border"]
+            )
+            self.btn_start_bot.configure(text="■  Stop Bot")
+        else:
+            self.btn_start_bot.set_palette(
+                THEME["green"], THEME["green_hover"], THEME["green_press"], THEME["green_border"]
+            )
+            self.btn_start_bot.configure(text="▶  Start Bot")
+        self._set_button_enabled(self.btn_start_bot, True)
+
+    def toggle_bot(self) -> None:
+        if self._starting_bot:
+            return
+        if self.bot_proc and self.bot_proc.poll() is None:
+            self.stop_bot()
+        else:
+            self.start_bot()
 
     def start_bot(self, reset_first: bool = False) -> None:
         if self._starting_bot or (self.bot_proc and self.bot_proc.poll() is None):
@@ -4117,8 +4080,7 @@ class IKAgentDashboard:
                 def on_started() -> None:
                     self.bot_proc = proc
                     self._starting_bot = False
-                    self._set_button_enabled(self.btn_start_bot, False)
-                    self._set_button_enabled(self.btn_stop_bot, True)
+                    self._set_bot_button_running(True)
                     self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
                     self.append_log("[UI] Started Autonomous Farming Bot.")
 
@@ -4128,8 +4090,7 @@ class IKAgentDashboard:
 
                 def on_error() -> None:
                     self._starting_bot = False
-                    self._set_button_enabled(self.btn_start_bot, True)
-                    self._set_button_enabled(self.btn_stop_bot, False)
+                    self._set_bot_button_running(False)
                     self._set_badge("LAUNCH ERROR", THEME["danger"], THEME["danger_soft"])
                     self.append_log(f"[ERROR] Failed to start bot: {err}")
 
@@ -4146,8 +4107,7 @@ class IKAgentDashboard:
                 self.bot_proc.kill()
         self.bot_proc = None
         self._starting_bot = False
-        self._set_button_enabled(self.btn_start_bot, True)
-        self._set_button_enabled(self.btn_stop_bot, False)
+        self._set_bot_button_running(False)
         self._set_badge("OFFLINE", THEME["danger"], THEME["danger_soft"])
         self.append_log("[UI] Stopped Farming Bot.")
 
@@ -4272,8 +4232,7 @@ class IKAgentDashboard:
         if self.bot_proc and self.bot_proc.poll() is not None:
             exit_code = self.bot_proc.returncode
             self.bot_proc = None
-            self._set_button_enabled(self.btn_start_bot, True)
-            self._set_button_enabled(self.btn_stop_bot, False)
+            self._set_bot_button_running(False)
             self._set_badge("EXITED", THEME["warning"], THEME["warning_soft"])
             self.append_log(f"[WARNING] Farming Bot exited with code {exit_code}.")
 

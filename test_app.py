@@ -3356,8 +3356,10 @@ class TestDashboardJourneys(unittest.TestCase):
         # Allow daemon bootstrap thread to complete
         time.sleep(0.15)
 
-        # 0. Verify equal Start/Stop button widths, non-overlapping sliding toggle, and centered medium window
-        self.assertEqual(dash.btn_start_bot._width, dash.btn_stop_bot._width)
+        # 0. Verify merged Start/Stop Bot toggle button, aligned widths, non-overlapping sliding toggle, and centered window
+        self.assertFalse(hasattr(dash, "btn_stop_bot"))
+        self.assertEqual(dash.btn_start_bot.cget("text"), "▶  Start Bot")
+        self.assertLessEqual(abs(dash.btn_start_bot._width - dash.btn_learner._width), 1)
         self.assertGreaterEqual(dash.view_toggle._width, 200)
         self.assertIn("+", root.config.get("geometry", ""))
 
@@ -3437,17 +3439,21 @@ class TestDashboardJourneys(unittest.TestCase):
         fake_bot_proc.poll.return_value = None
 
         with mock.patch("subprocess.Popen", return_value=fake_bot_proc) as mock_popen:
-            dash.start_bot()
+            dash.toggle_bot()
             time.sleep(0.1)
             self.assertIs(dash.bot_proc, fake_bot_proc)
+            self.assertEqual(dash.btn_start_bot.cget("text"), "■  Stop Bot")
+            self.assertEqual(dash.btn_start_bot._bg, app.THEME["red"])
             cmd = mock_popen.call_args[0][0]
             self.assertIn(app.BOT_SCRIPT, cmd)
             self.assertIn("--vision-model", cmd)
             self.assertIn("moondream", cmd)
 
-            dash.stop_bot()
+            dash.toggle_bot()
             fake_bot_proc.terminate.assert_called_once()
             self.assertIsNone(dash.bot_proc)
+            self.assertEqual(dash.btn_start_bot.cget("text"), "▶  Start Bot")
+            self.assertEqual(dash.btn_start_bot._bg, app.THEME["green"])
             self.assertEqual(dash.status_badge.config.get("text"), "OFFLINE")
             self.assertEqual(dash.status_badge.config.get("fg"), app.THEME["danger"])
 
@@ -3471,17 +3477,19 @@ class TestDashboardJourneys(unittest.TestCase):
             reset_cmd = mock_run.call_args[0][0]
             self.assertEqual(reset_cmd[2], "from brain_lock import reset_brain; reset_brain()")
 
-        # 4b. Verify Connect BlueStacks ADB updates button text to Connected on success, keeps equal width with ADB Port box, and resets when port edits
-        self.assertEqual(dash.btn_connect_adb.cget("text"), "Connect BlueStacks ADB")
+        # 4b. Verify ADB button automatically matches startup connected log, keeps equal width with ADB Port box, resets on port edit/failure, and reconnects on click
         expected_right_w = dash._adb_port_box.cget("width")
-        self.assertEqual(dash.btn_connect_adb._width, expected_right_w)
-        dash.connect_adb_clicked()
-        time.sleep(0.1)
         self.assertEqual(dash.btn_connect_adb.cget("text"), "✓  ADB Connected")
         self.assertEqual(dash.btn_connect_adb._width, expected_right_w)
         dash.adb_port_var.set("5565")
         self.assertEqual(dash.btn_connect_adb.cget("text"), "Connect BlueStacks ADB")
         self.assertEqual(dash.btn_connect_adb._width, expected_right_w)
+        dash.connect_adb_clicked()
+        time.sleep(0.1)
+        self.assertEqual(dash.btn_connect_adb.cget("text"), "✓  ADB Connected")
+        self.assertEqual(dash.btn_connect_adb._width, expected_right_w)
+        dash._apply_adb_feedback("cannot connect to 127.0.0.1:5565: refused")
+        self.assertEqual(dash.btn_connect_adb.cget("text"), "Connect BlueStacks ADB")
 
         # 5. Verify Log filtering, source switching, and truncation recovery
         dash.append_log("2026-12-13 06:00:00 [ERROR] Sample error", source="bot")
@@ -3790,12 +3798,12 @@ class TestDashboardJourneys(unittest.TestCase):
         ):
             self.assertFalse(hasattr(dash, removed), f"Old button {removed} should be merged into Tools")
 
-        # Second row of stats box shows inline metrics summary
-        self.assertTrue(hasattr(dash, "metrics_line_var"))
-        metrics_text = dash.metrics_line_var.get()
-        self.assertIn("Idle:", metrics_text)
-        self.assertIn("Mode:", metrics_text)
-        self.assertIn("Gems: Off", metrics_text)
+        # Merged single-line stats bar holds useful dashboard metrics with no duplicate second line
+        self.assertFalse(hasattr(dash, "metrics_line_var"))
+        stats_text = dash.stats_var.get()
+        for token in ("Cycles:", "Upgrades:", "Troops:", "Research:", "Farmed:", "Idle:", "Mode:"):
+            self.assertIn(token, stats_text)
+        self.assertNotIn("Upgrades/d:", stats_text)
 
         # Refresh button sits in the Live Logs footer matching Clear Logs sizing
         self.assertTrue(hasattr(dash, "btn_refresh_brain"))
@@ -3810,45 +3818,33 @@ class TestDashboardJourneys(unittest.TestCase):
         dash._tools_win.bindings["<Escape>"]()
         self.assertIsNone(dash._tools_win)
 
-    def test_format_metrics_summary_line_modes_and_values(self):
-        default_line = app.format_metrics_summary_line()
-        self.assertIn("Idle: 0%", default_line)
-        self.assertIn("Upgrades/d: 0", default_line)
-        self.assertIn("Blocked: 0%", default_line)
-        self.assertIn("Recoveries: 0", default_line)
-        self.assertIn("Mode: Auto", default_line)
-        self.assertIn("Limit: 60/hr", default_line)
-        self.assertIn("Gems: Off", default_line)
+    def test_format_stats_line_merged_single_line_metrics(self):
+        default_line = app.format_stats_line(app.extract_stats(None))
+        self.assertEqual(
+            default_line,
+            "Cycles: 0 | Upgrades: 0 | Troops: 0 | Research: 0 | Farmed: 0 | Idle: 0% | Mode: Auto",
+        )
+        self.assertNotIn("Upgrades/d:", default_line)
+        self.assertNotIn("\n", default_line)
 
-        custom_report = {
-            "summary": {
-                "builder_idle_pct": 12.4,
-                "upgrades_per_day": 7.6,
-                "blocked_rate": 3.2,
-                "recoveries_per_day": 2,
-            }
-        }
-        suggest_line = app.format_metrics_summary_line(
-            metrics_report=custom_report,
+        suggest_line = app.format_stats_line(
+            {
+                "cycles": 12,
+                "upgrades_started": 5,
+                "troops_trained": 8,
+                "research_started": 3,
+                "resources_gathered": 14,
+            },
             mode="together",
-            hourly_limit=45,
+            idle_pct=12.4,
         )
-        self.assertIn("Idle: 12%", suggest_line)
-        self.assertIn("Upgrades/d: 8", suggest_line)
-        self.assertIn("Blocked: 3%", suggest_line)
-        self.assertIn("Recoveries: 2", suggest_line)
-        self.assertIn("Mode: Suggest", suggest_line)
-        self.assertIn("Limit: 45/hr", suggest_line)
+        self.assertEqual(
+            suggest_line,
+            "Cycles: 12 | Upgrades: 5 | Troops: 8 | Research: 3 | Farmed: 14 | Idle: 12% | Mode: Suggest",
+        )
 
-        watch_line = app.format_metrics_summary_line(
-            metrics_report={},
-            mode="watch",
-            hourly_limit=30,
-            upgrades_fallback=5,
-        )
-        self.assertIn("Upgrades/d: 5", watch_line)
+        watch_line = app.format_stats_line({"cycles": 1}, mode="watch", idle_pct=0.0)
         self.assertIn("Mode: Watch", watch_line)
-        self.assertIn("Limit: 30/hr", watch_line)
 
 
 

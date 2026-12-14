@@ -762,51 +762,34 @@
       width: var(--left-cluster-w);
       flex: 0 0 var(--left-cluster-w);
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 7px;
     }
 
     .actions-row .spacer { flex: 1; }
 
-    /* Row 4: Compact 2-Line Live Stats & Metrics Strip */
+    /* Row 4: Compact Single-Line Live Dashboard Metrics Strip */
     .stats-bar {
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 6px 10px;
       display: flex;
-      flex-direction: column;
-      gap: 5px;
-    }
-
-    .stats-row {
-      display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
       flex-wrap: nowrap;
       min-width: 0;
     }
 
-    .stats-divider {
-      height: 1px;
-      width: 100%;
-      background: var(--border);
-      opacity: 0.75;
-    }
-
     .stats-line {
-      font-size: 10.5px;
+      font-size: 10px;
       color: var(--text-secondary);
       letter-spacing: 0;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
       min-width: 0;
-    }
-
-    .stats-line-metrics {
-      color: var(--text-muted);
     }
 
     .sync-label {
@@ -1460,22 +1443,15 @@
         <section class="actions-row" aria-label="Primary bot controls">
           <div class="actions-left">
             <button id="btnStartBot" type="button" class="btn btn-green">▶  Start Bot</button>
-            <button id="btnStopBot" type="button" class="btn btn-red" disabled>■  Stop Bot</button>
             <button id="btnToggleLearner" type="button" class="btn btn-sky">👁  Start Learner</button>
           </div>
           <button id="btnConnectAdb" type="button" class="btn btn-blue">Connect BlueStacks ADB</button>
         </section>
 
-        <!-- Row 4: Compact 2-Line Live Stats & Metrics Strip -->
-        <section class="stats-bar" aria-label="Live brain statistics and metrics">
-          <div class="stats-row">
-            <div id="statsLine" class="stats-line mono">Cycles: 0 | Upgrades: 0 | Troops: 0 | Research: 0 | Heals: 0 | Farmed: 0 | Gnomes: 0</div>
-            <span id="statsSync" class="sync-label mono">Synced --:--:--</span>
-          </div>
-          <div class="stats-divider" aria-hidden="true"></div>
-          <div class="stats-row">
-            <div id="metricsLine" class="stats-line stats-line-metrics mono">Idle: 0% | Upgrades/d: 0 | Blocked: 0% | Recoveries: 0 | Mode: Auto | Limit: 60/hr | Gems: Off</div>
-          </div>
+        <!-- Row 4: Compact Single-Line Live Dashboard Metrics Strip -->
+        <section class="stats-bar" aria-label="Live dashboard metrics">
+          <div id="statsLine" class="stats-line mono">Cycles: 0 | Upgrades: 0 | Troops: 0 | Research: 0 | Farmed: 0 | Idle: 0% | Mode: Auto</div>
+          <span id="statsSync" class="sync-label mono">Synced --:--:--</span>
         </section>
 
         <!-- Row 5: Single-Row Sliding Toggle + Separate Tools Button + Contextual Controls -->
@@ -1911,10 +1887,19 @@
 
     function renderStats() {
       const stats = (state.brain && state.brain.stats) || {};
-      const parts = STAT_DEFS.map(([k, label]) => `${label}: ${Number(stats[k] || 0).toLocaleString()}`);
-      $("statsLine").textContent = parts.join(" | ");
+      const modeVal = $("relModeSelect") ? $("relModeSelect").value : "away";
+      const modeLabel = modeVal === "together" ? "Suggest" : modeVal === "watch" ? "Watch" : "Auto";
+      const items = [
+        `Cycles: ${Number(stats.cycles || 0).toLocaleString()}`,
+        `Upgrades: ${Number(stats.upgrades_started || 0).toLocaleString()}`,
+        `Troops: ${Number(stats.troops_trained || 0).toLocaleString()}`,
+        `Research: ${Number(stats.research_started || 0).toLocaleString()}`,
+        `Farmed: ${Number(stats.resources_gathered || 0).toLocaleString()}`,
+        `Idle: 0%`,
+        `Mode: ${modeLabel}`,
+      ];
+      $("statsLine").textContent = items.join(" | ");
       $("statsSync").textContent = `Synced ${timeOnly()}`;
-      if (typeof renderMetricsLine === "function") renderMetricsLine();
     }
 
     function formatTimerRemaining(timerEntry) {
@@ -2239,6 +2224,27 @@
       badge.className = `status-badge ${cls}`;
     }
 
+    function setBotButtonRunning(running) {
+      const btn = $("btnStartBot");
+      if (!btn) return;
+      if (running) {
+        btn.textContent = "■  Stop Bot";
+        btn.className = "btn btn-red";
+      } else {
+        btn.textContent = "▶  Start Bot";
+        btn.className = "btn btn-green";
+      }
+      btn.disabled = false;
+    }
+
+    function toggleBot() {
+      if (state.botRunning) {
+        stopBot();
+      } else {
+        startBot();
+      }
+    }
+
     function startBot() {
       if (state.botRunning) return;
       const [port, valid] = sanitizePort($("adbPortInput").value);
@@ -2247,11 +2253,11 @@
         appendLog(`${nowStamp()} [WARNING] Invalid ADB port entered — using default ${port}.`, "bot");
       }
       state.botRunning = true;
-      $("btnStartBot").disabled = true;
-      $("btnStopBot").disabled = false;
+      setBotButtonRunning(true);
       setBadge("FARMING ACTIVE", "status-active");
       appendLog(`${nowStamp()} [UI] Started Autonomous Farming Bot.`, "bot");
       appendLog(`${nowStamp()} [INFO] Connected to 127.0.0.1:${port} (1920x1080) - Agent Ready.`, "bot");
+      setAdbButtonConnected(true);
 
       state.botTimer = setInterval(() => {
         if (!state.brain) return;
@@ -2259,7 +2265,7 @@
         state.brain.stats.cycles += 1;
         state.brain.stats.upgrades_started += 1;
         state.brain.stats.troops_trained += 2;
-        state.brain.stats.resources_farmed += 1;
+        state.brain.stats.resources_gathered = Number(state.brain.stats.resources_gathered || 0) + 1;
         state.brain.active_timers = state.brain.active_timers || {};
         state.brain.active_timers["Hospital"] = {
           started_at: nowSec - 180,
@@ -2285,8 +2291,7 @@
       clearInterval(state.botTimer);
       state.botTimer = null;
       state.botRunning = false;
-      $("btnStartBot").disabled = false;
-      $("btnStopBot").disabled = true;
+      setBotButtonRunning(false);
       setBadge("OFFLINE", "status-offline");
       appendLog(`${nowStamp()} [UI] Stopped Farming Bot.`, "bot");
     }
@@ -2351,6 +2356,7 @@
       appendLog(`${nowStamp()} [INFO] --- 5. Checking World Map (Resource Farming & Gnome Hunting) ---`, "bot");
       appendLog(`${nowStamp()} [INFO] [SMART SLEEP] Shortest builder timer: 840s. Sleeping 480s...`, "bot");
       appendLog(`${nowStamp()} [ADB] Connected to 127.0.0.1:5555 via active ADB daemon (port 5037).`, "bot");
+      setAdbButtonConnected(true);
       appendLog(`${nowStamp()} [INFO] Background Gameplay Learner idle. Click Start Learner to observe manual taps.`, "learner");
 
       setInterval(() => {
@@ -2384,8 +2390,7 @@
       if (e.altKey && e.key === "ArrowRight") setActiveView("priority");
     });
 
-    $("btnStartBot").addEventListener("click", startBot);
-    $("btnStopBot").addEventListener("click", stopBot);
+    $("btnStartBot").addEventListener("click", toggleBot);
     $("btnToggleLearner").addEventListener("click", toggleLearner);
     const shadowState = {
       builders: { total: 0, matches: 0, pct: 0.0, level: "shadow" },
@@ -2454,12 +2459,7 @@
       closePrivacyModal();
     });
     function renderMetricsLine() {
-      const el = $("metricsLine");
-      if (!el) return;
-      const modeVal = $("relModeSelect") ? $("relModeSelect").value : "away";
-      const modeLabel = modeVal === "together" ? "Suggest" : modeVal === "watch" ? "Watch" : "Auto";
-      const upgrades = Number(((state.brain && state.brain.stats) || {}).upgrades_started || 0);
-      el.textContent = `Idle: 0% | Upgrades/d: ${upgrades} | Blocked: 0% | Recoveries: 0 | Mode: ${modeLabel} | Limit: 60/hr | Gems: Off`;
+      renderStats();
     }
     function setAgentToolsTab(tabKey) {
       document.querySelectorAll(".tools-tab-btn").forEach((btn) => {
