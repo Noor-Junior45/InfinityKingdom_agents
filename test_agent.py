@@ -318,7 +318,7 @@ def run_test_agent(
 
         k_stats = get_knowledge_stats()
         lines.append(
-            f"[TESTER] Knowledge (PASS): {k_stats['total']} crop(s) stored ({k_stats['unsynced']} pending GitHub sync)"
+            f"[TESTER] Knowledge (PASS): {k_stats['total']} local crop(s) stored"
         )
     except Exception as exc:
         lines.append(f"[TESTER] Knowledge (WARN): {exc}")

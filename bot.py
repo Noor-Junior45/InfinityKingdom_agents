@@ -30,7 +30,7 @@ from brain_lock import (
 )
 from knowledge_capture import (
     capture_learned_knowledge_async,
-    read_github_sync_prefs,
+    read_knowledge_prefs,
 )
 from planner import (
     enumerate_legal_actions,
@@ -1755,7 +1755,7 @@ class IKAutomationAgent:
                 btn_txt = vision.get("button_text")
                 if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
                     self._remember_vision_recovery(ocr_items, vision)
-                    if read_github_sync_prefs().get("knowledge_capture", False):
+                    if read_knowledge_prefs().get("knowledge_capture", False):
                         capture_learned_knowledge_async(
                             screen,
                             label=str(vision.get("screen_state") or btn_txt),
@@ -1766,7 +1766,6 @@ class IKAutomationAgent:
                             ocr_items=ocr_items,
                             vision_model=self.vision_model,
                             use_vision=self.use_vision,
-                            auto_sync=read_github_sync_prefs().get("enabled", False),
                         )
                     time.sleep(1.2)
                     continue
@@ -1775,7 +1774,7 @@ class IKAutomationAgent:
                     if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
                         self.tap_point(sx, sy)
                         self._remember_vision_recovery(ocr_items, vision)
-                        if read_github_sync_prefs().get("knowledge_capture", False):
+                        if read_knowledge_prefs().get("knowledge_capture", False):
                             capture_learned_knowledge_async(
                                 screen,
                                 label=str(vision.get("screen_state") or "Popup"),
@@ -1786,7 +1785,6 @@ class IKAutomationAgent:
                                 ocr_items=ocr_items,
                                 vision_model=self.vision_model,
                                 use_vision=self.use_vision,
-                                auto_sync=read_github_sync_prefs().get("enabled", False),
                             )
                         logger.info(f"[VISION TAP] Tapped ({sx}, {sy}) suggested by {self.vision_model}.")
                         recovered = True
@@ -2217,7 +2215,7 @@ class IKAutomationAgent:
                         )
                     new_score = self.brain["building_scores"].get(b_name, score)
                     logger.info(f"[REWARD] Verified upgrade for '{b_name}' ({verified_reward:+.2f})! New score: {new_score}")
-                    kc_prefs = read_github_sync_prefs()
+                    kc_prefs = read_knowledge_prefs()
                     if kc_prefs.get("knowledge_capture", False):
                         capture_learned_knowledge_async(
                             after_screen,
@@ -2229,7 +2227,6 @@ class IKAutomationAgent:
                             ocr_items=after_ocr,
                             vision_model=self.vision_model,
                             use_vision=self.use_vision,
-                            auto_sync=kc_prefs.get("enabled", False),
                         )
                     time.sleep(0.8)
                     help_screen, help_ocr = self.capture_state()
@@ -2263,7 +2260,7 @@ class IKAutomationAgent:
                         f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m (score unchanged: {score})."
                     )
                     if learned_prereqs:
-                        kc_prefs = read_github_sync_prefs()
+                        kc_prefs = read_knowledge_prefs()
                         if kc_prefs.get("knowledge_capture", False):
                             capture_learned_knowledge_async(
                                 after_screen,
@@ -2274,7 +2271,6 @@ class IKAutomationAgent:
                                 ocr_items=after_ocr,
                                 vision_model=self.vision_model,
                                 use_vision=self.use_vision,
-                                auto_sync=kc_prefs.get("enabled", False),
                             )
                     self.find_and_tap(after_screen, "templates/close_btn.png")
                     time.sleep(1.0)

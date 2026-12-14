@@ -259,7 +259,7 @@ Configure modes and guardrails in **Reliability** (`launcher_config.json`):
 * **Safety Guardrails & Circuit Breaker:** Enforces an hourly action cap, randomized human-like delays, a **hard rule that blocks any gem/premium currency spend**, and a **`Stop on repeated failure`** circuit breaker that halts the loop after `N` failed recoveries.
 * **Optional Alerts:** Sends deduplicated notifications via **Telegram Bot** or **Discord Webhook** (preferring `IK_TELEGRAM_BOT_TOKEN` / `IK_DISCORD_WEBHOOK_URL` env vars or masked fields) on: stuck `>30 min`, logged-out screen, low-confidence planner decision, `3` consecutive recoveries, or circuit breaker stop.
 * **Shadow Mode, Ollama Planner, Playbook & 7-Day Metrics:** Includes per-decision-type Shadow agreement gating (`>=80%` over `>=30` samples), optional structured-JSON Ollama Planner (`/api/chat`), Playbook & Skill Library (`memory.py`), 7-day SQLite trend tracking + 3-day regression warnings, and 14-snapshot brain rollback (`brain_versions/`).
-* **Privacy & Export Diagnostics:** Both Screenshot Knowledge Capture and GitHub Sync default **OFF** on first run (explained in the First-Run Privacy Panel). **`Export Diagnostics`** creates a clean `.zip` of scrubbed logs, 7-day metrics, and `agent_brain.json` with all tokens and screenshots excluded.
+* **Privacy & Export Diagnostics:** Local Screenshot Knowledge Capture defaults **OFF** on first run (explained in the First-Run Privacy Panel). **`Export Diagnostics`** creates a clean `.zip` of scrubbed logs, 7-day metrics, and `agent_brain.json` with all tokens and screenshots excluded.
 
 ## 5. Teaching the Bot Your Own Playstyle
 
@@ -436,7 +436,7 @@ InfinityKingdom_agents/
 ├── planner.py                      # Legal action enumerator, Ollama /api/chat planner & rule guardrails
 ├── memory.py                       # Playbook memory (60 rules, decay/pinning), embeddings & Skills library
 ├── reliability.py                  # Modes (away/together/watch), watchdogs, scheduler, safety & alerts
-├── knowledge_capture.py            # Opt-in (default OFF) local crop capture & GitHub sync
+├── knowledge_capture.py            # Opt-in (default OFF) local crop capture
 ├── test_agent.py                   # Non-destructive dry & live diagnostic probe
 ├── teach_agent.py                  # Silent background ADB touch-stream imitation learner
 ├── learn_from_video.py             # Offline gameplay video learner via Ollama Vision
@@ -459,6 +459,6 @@ InfinityKingdom_agents/
 ## 11. Code Signing Policy, Privacy & License
 
 * **Code Signing:** Free code signing for official Windows release installers is provided by [SignPath.io](https://signpath.io/), with certificates by [SignPath Foundation](https://signpath.org/). Release binaries are built exclusively from this public GitHub repository via GitHub Actions (`.github/workflows/release-windows.yml`) and approved by repository maintainers (`@Noor-Junior45`).
-* **Privacy (`v1.1.0`):** IK-Agent runs 100% locally on your machine (`OpenCV`, `RapidOCR`, SQLite telemetry, and optional Ollama on `127.0.0.1:11434`). Both **Screenshot Knowledge Capture** and **GitHub Sync** default **OFF** on first run with a plain-language consent panel, and **`Export Diagnostics`** automatically strips all API tokens, webhooks, and screenshots.
+* **Privacy (`v1.1.0`):** IK-Agent runs 100% locally on your machine (`OpenCV`, `RapidOCR`, SQLite telemetry, and optional Ollama on `127.0.0.1:11434`). **Screenshot Knowledge Capture** defaults **OFF** on first run with a plain-language consent panel, and **`Export Diagnostics`** automatically strips all API tokens, webhooks, and screenshots.
 * **License:** Released under the [MIT License](LICENSE).
 * **Disclaimer:** This project is created for educational purposes in computer vision, OCR, and reinforcement learning automation. Use responsibly and in accordance with the game's Terms of Service.

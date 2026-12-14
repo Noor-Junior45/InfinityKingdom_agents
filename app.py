@@ -1366,11 +1366,8 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         "discord_webhook_url": "",
         "knowledge_capture": False,
         "privacy_acknowledged": False,
-        "github_sync_enabled": False,
-        "github_repo": "Noor-Junior45/InfinityKingdom_agents",
-        "github_branch": "knowledge",
-        "github_token": "",
     }
+    legacy_sync_keys = ("github_sync_enabled", "github_repo", "github_branch", "github_token")
     try:
         path = Path(config_path)
         if not path.exists():
@@ -1378,11 +1375,12 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return defaults
+        had_legacy_keys = any(k in raw for k in legacy_sync_keys)
         port, _ = sanitize_adb_port(str(raw.get("adb_port", "5555")))
         auto_restore = str(raw.get("auto_restore_mode") or "").strip().lower()
         d_min = _clamp_float_cfg(raw.get("human_delay_min", 0.35), 0.35, 0.0, 5.0)
         d_max = _clamp_float_cfg(raw.get("human_delay_max", 1.15), 1.15, d_min, 10.0)
-        return {
+        cleaned = {
             "adb_port": port,
             "use_vision": bool(raw.get("use_vision", True)),
             "use_ollama_planner": bool(raw.get("use_ollama_planner", False)),
@@ -1412,11 +1410,15 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
             "discord_webhook_url": str(raw.get("discord_webhook_url") or "").strip(),
             "knowledge_capture": bool(raw.get("knowledge_capture", False)),
             "privacy_acknowledged": bool(raw.get("privacy_acknowledged", False)),
-            "github_sync_enabled": bool(raw.get("github_sync_enabled", False)),
-            "github_repo": str(raw.get("github_repo") or "Noor-Junior45/InfinityKingdom_agents").strip(),
-            "github_branch": str(raw.get("github_branch") or "knowledge").strip(),
-            "github_token": str(raw.get("github_token") or "").strip(),
         }
+        if had_legacy_keys:
+            try:
+                tmp = Path(f"{config_path}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(cleaned, indent=2), encoding="utf-8")
+                os.replace(str(tmp), config_path)
+            except Exception:
+                pass
+        return cleaned
     except Exception:
         return defaults
 
@@ -1427,6 +1429,8 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
         base = load_launcher_config(config_path) if Path(config_path).exists() else load_launcher_config(config_path)
         merged = dict(base)
         merged.update(prefs or {})
+        for old_key in ("github_sync_enabled", "github_repo", "github_branch", "github_token"):
+            merged.pop(old_key, None)
         port, _ = sanitize_adb_port(str(merged.get("adb_port", "5555")))
         auto_restore = str(merged.get("auto_restore_mode") or "").strip().lower()
         d_min = _clamp_float_cfg(merged.get("human_delay_min", 0.35), 0.35, 0.0, 5.0)
@@ -1461,10 +1465,6 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
             "discord_webhook_url": str(merged.get("discord_webhook_url") or "").strip(),
             "knowledge_capture": bool(merged.get("knowledge_capture", False)),
             "privacy_acknowledged": bool(merged.get("privacy_acknowledged", False)),
-            "github_sync_enabled": bool(merged.get("github_sync_enabled", False)),
-            "github_repo": str(merged.get("github_repo") or "Noor-Junior45/InfinityKingdom_agents").strip(),
-            "github_branch": str(merged.get("github_branch") or "knowledge").strip(),
-            "github_token": str(merged.get("github_token") or "").strip(),
         }
         cfg_parent = Path(config_path).parent
         cfg_parent.mkdir(parents=True, exist_ok=True)
@@ -1619,7 +1619,7 @@ def run_system_diagnostics(adb_port: str = "5555", vision_model: str = "moondrea
 
         k_stats = _kc.get_knowledge_stats()
         lines.append(
-            f"[DIAG] Knowledge Base: {k_stats['total']} crop(s) ({k_stats['unsynced']} pending GitHub sync)"
+            f"[DIAG] Knowledge Base: {k_stats['total']} local crop(s)"
         )
     except Exception:
         pass
@@ -1650,10 +1650,16 @@ _SECRET_SCRUB_PATTERNS = (
 )
 
 _SENSITIVE_CONFIG_KEYS = (
-    "github_token",
     "telegram_bot_token",
     "telegram_chat_id",
     "discord_webhook_url",
+)
+
+_REMOVED_CONFIG_KEYS = (
+    "github_sync_enabled",
+    "github_repo",
+    "github_branch",
+    "github_token",
 )
 
 
@@ -1690,6 +1696,8 @@ def export_diagnostics_zip(
         # Redacted launcher config
         cfg = load_launcher_config(cfg_file)
         redacted_cfg = dict(cfg)
+        for rem_k in _REMOVED_CONFIG_KEYS:
+            redacted_cfg.pop(rem_k, None)
         for sec_k in _SENSITIVE_CONFIG_KEYS:
             if redacted_cfg.get(sec_k):
                 redacted_cfg[sec_k] = "[REDACTED]"
@@ -2370,12 +2378,6 @@ class IKAgentDashboard:
         self.pause_on_user_active_var = tk.BooleanVar(value=prefs.get("pause_on_user_active", True))
         self.privacy_acknowledged_var = tk.BooleanVar(value=prefs.get("privacy_acknowledged", False))
         self.knowledge_capture_var = tk.BooleanVar(value=prefs.get("knowledge_capture", False))
-        self.github_sync_var = tk.BooleanVar(value=prefs.get("github_sync_enabled", False))
-        self.github_repo_var = tk.StringVar(
-            value=str(prefs.get("github_repo") or "Noor-Junior45/InfinityKingdom_agents")
-        )
-        self.github_branch_var = tk.StringVar(value=str(prefs.get("github_branch") or "knowledge"))
-        self.github_token_var = tk.StringVar(value=str(prefs.get("github_token") or ""))
         self.stat_vars: dict[str, Any] = {
             key: tk.StringVar(value="0") for key, _ in STAT_DEFINITIONS
         }
@@ -2468,10 +2470,6 @@ class IKAgentDashboard:
                 "discord_webhook_url": self.discord_webhook_var.get().strip(),
                 "privacy_acknowledged": self.privacy_acknowledged_var.get(),
                 "knowledge_capture": self.knowledge_capture_var.get(),
-                "github_sync_enabled": self.github_sync_var.get(),
-                "github_repo": self.github_repo_var.get(),
-                "github_branch": self.github_branch_var.get(),
-                "github_token": self.github_token_var.get(),
             }
         )
 
@@ -4477,168 +4475,23 @@ class IKAgentDashboard:
                 import knowledge_capture as _kc  # type: ignore
 
                 st = _kc.get_knowledge_stats()
-                cnt_txt = f"{st['total']} local ({st['unsynced']} unsynced)"
+                cnt_txt = f"{st['total']} local"
             except Exception:
                 cnt_txt = "0 local"
-            auto_txt = "Auto ON" if self.github_sync_var.get() else "Manual"
-            return f"Crops: {cnt_txt} | GitHub: {auto_txt} ({self.github_branch_var.get()})"
+            cap_txt = "ON" if self.knowledge_capture_var.get() else "OFF"
+            return f"Crops: {cnt_txt} | Photo Crop: {cap_txt}"
 
         knowledge_var = tk.StringVar(value=_knowledge_label())
 
-        def run_github_sync() -> None:
-            knowledge_var.set("Uploading learned crops to GitHub...")
-            repo_val = self.github_repo_var.get().strip()
-            branch_val = self.github_branch_var.get().strip()
-            env_token = (os.environ.get("IK_GITHUB_TOKEN") or "").strip()
-            token_val = env_token or self.github_token_var.get().strip()
-
-            def worker() -> None:
-                try:
-                    import knowledge_capture as _kc  # type: ignore
-
-                    res = _kc.sync_knowledge_to_github(
-                        repo=repo_val,
-                        branch=branch_val,
-                        token=token_val or None,
-                        max_items=15,
-                    )
-                    msg = str(res.get("message") or "Sync done.")
-                    ok_sync = bool(res.get("ok"))
-                except Exception as exc:
-                    msg = f"GitHub sync error: {exc}"
-                    ok_sync = False
-
-                self._safe_after(
-                    0,
-                    lambda m=msg, ok=ok_sync: (
-                        knowledge_var.set(f"{_knowledge_label()} — {m[:48]}"),
-                        self.append_log(f"[KNOWLEDGE] {m}" if ok else f"[WARNING] {m}"),
-                    ),
-                )
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        def open_github_config() -> None:
-            cfg_win = tk.Toplevel(win)
-            cfg_win.title("Knowledge Capture & GitHub Sync")
-            cfg_win.geometry("460x365")
-            cfg_win.resizable(False, False)
-            cfg_win.configure(bg=THEME["bg_canvas"])
-            cfg_win.transient(win)
-
-            frm = tk.Frame(cfg_win, bg=THEME["bg_canvas"], padx=16, pady=14)
-            frm.pack(fill=tk.BOTH, expand=True)
-
-            tk.Label(
-                frm,
-                text="Learned Photo Crop & GitHub Knowledge Sync",
-                font=(self.ui_font, 11, "bold"),
-                fg=THEME["text_primary"],
-                bg=THEME["bg_canvas"],
-                anchor="w",
-            ).pack(fill=tk.X, pady=(0, 8))
-
-            def add_field(lbl: str, var: Any, masked: bool = False) -> None:
-                tk.Label(
-                    frm,
-                    text=lbl,
-                    font=(self.ui_font, 8),
-                    fg=THEME["text_secondary"],
-                    bg=THEME["bg_canvas"],
-                    anchor="w",
-                ).pack(fill=tk.X)
-                tk.Entry(
-                    frm,
-                    textvariable=var,
-                    show="*" if masked else "",
-                    bg=THEME["bg_input"],
-                    fg=THEME["text_primary"],
-                    insertbackground=THEME["text_primary"],
-                    relief=tk.FLAT,
-                ).pack(fill=tk.X, pady=(2, 6))
-
-            add_field("GitHub Repo (owner/repo):", self.github_repo_var)
-            add_field("Target Branch (e.g. knowledge):", self.github_branch_var)
-            add_field("GitHub Token (prefers IK_GITHUB_TOKEN env var):", self.github_token_var, masked=True)
-
-            tog_row = tk.Frame(frm, bg=THEME["bg_canvas"], pady=4)
-            tog_row.pack(fill=tk.X)
-
-            cap_btn = RoundedButton(
-                tog_row,
-                text=f"Photo Crop: {'ON' if self.knowledge_capture_var.get() else 'OFF'}",
-                command=lambda: (
-                    self.knowledge_capture_var.set(not self.knowledge_capture_var.get()),
-                    cap_btn.configure(text=f"Photo Crop: {'ON' if self.knowledge_capture_var.get() else 'OFF'}"),
-                ),
-                bg=THEME["slate"],
-                hover_bg=THEME["slate_hover"],
-                press_bg=THEME["slate_press"],
-                border_color=THEME["slate_border"],
-                fg=THEME["text_primary"],
-                font=(self.ui_font, 8, "bold"),
-                width=124,
-                height=28,
-                radius=6,
-                parent_bg=THEME["bg_canvas"],
+        def toggle_photo_crop() -> None:
+            new_val = not bool(self.knowledge_capture_var.get())
+            self.knowledge_capture_var.set(new_val)
+            self._persist_ui_preferences()
+            knowledge_var.set(_knowledge_label())
+            privacy_status_var.set(
+                f"Local Screenshot Capture={'ON' if new_val else 'OFF'} (defaults OFF on first run)"
             )
-            cap_btn.pack(side=tk.LEFT)
-
-            sync_btn = RoundedButton(
-                tog_row,
-                text=f"Auto-Sync GitHub: {'ON' if self.github_sync_var.get() else 'OFF'}",
-                command=lambda: (
-                    self.github_sync_var.set(not self.github_sync_var.get()),
-                    sync_btn.configure(text=f"Auto-Sync GitHub: {'ON' if self.github_sync_var.get() else 'OFF'}"),
-                ),
-                bg=THEME["slate"],
-                hover_bg=THEME["slate_hover"],
-                press_bg=THEME["slate_press"],
-                border_color=THEME["slate_border"],
-                fg=THEME["text_primary"],
-                font=(self.ui_font, 8, "bold"),
-                width=164,
-                height=28,
-                radius=6,
-                parent_bg=THEME["bg_canvas"],
-            )
-            sync_btn.pack(side=tk.LEFT, padx=(8, 0))
-
-            tk.Label(
-                frm,
-                text="⚠ Uploads game screenshots to the configured repo/branch. Use a private repository.",
-                font=(self.ui_font, 8),
-                fg=THEME["warning"],
-                bg=THEME["bg_canvas"],
-                anchor="w",
-                wraplength=420,
-                justify=tk.LEFT,
-            ).pack(fill=tk.X, pady=(6, 2))
-
-            def save_and_close() -> None:
-                self._persist_ui_preferences()
-                knowledge_var.set(_knowledge_label())
-                self.append_log(
-                    f"[KNOWLEDGE] Updated GitHub sync ({self.github_repo_var.get()}@{self.github_branch_var.get()}, "
-                    f"auto={'ON' if self.github_sync_var.get() else 'OFF'})."
-                )
-                cfg_win.destroy()
-
-            RoundedButton(
-                frm,
-                text="Save Settings",
-                command=save_and_close,
-                bg=THEME["blue"],
-                hover_bg=THEME["blue_hover"],
-                press_bg=THEME["blue_press"],
-                border_color=THEME["blue_border"],
-                fg="#FFFFFF",
-                font=(self.ui_font, 9, "bold"),
-                width=130,
-                height=32,
-                radius=7,
-                parent_bg=THEME["bg_canvas"],
-            ).pack(side=tk.RIGHT, pady=(8, 0))
+            self.append_log(f"[KNOWLEDGE] Photo Crop set to {'ON' if new_val else 'OFF'}.")
 
         add_row("5. Debug Mode & Diagnostics", diag_var, "Toggle Debug", toggle_debug_mode)
         tester_var = tk.StringVar(value="Non-destructive template, brain, OCR & live ADB probe")
@@ -4693,7 +4546,7 @@ class IKAgentDashboard:
             activity_pause_var.set(_activity_pause_text(new_val))
             self.append_log(f"[UI] Activity-aware pause set to {'ON' if new_val else 'OFF'}.")
 
-        add_row("6. Knowledge Crops & GitHub Sync", knowledge_var, "Sync GitHub", run_github_sync)
+        add_row("6. Local Knowledge Photo Crops", knowledge_var, "Photo Crop", toggle_photo_crop)
         add_row("7. Test Agent (Safe Live & Dry Probe)", tester_var, "Run Tester", run_tester_agent)
         def _planner_text(enabled: bool) -> str:
             return (
@@ -4760,9 +4613,8 @@ class IKAgentDashboard:
         )
         privacy_status_var = tk.StringVar(
             value=(
-                f"Capture={'ON' if self.knowledge_capture_var.get() else 'OFF'} · "
-                f"GitHub Sync={'ON' if self.github_sync_var.get() else 'OFF'} "
-                "(both default OFF on first run)"
+                f"Local Screenshot Capture={'ON' if self.knowledge_capture_var.get() else 'OFF'} "
+                "(defaults OFF on first run)"
             )
         )
         add_row(
@@ -4830,22 +4682,6 @@ class IKAgentDashboard:
             fg="#FFFFFF",
             font=(self.ui_font, 9, "bold"),
             width=142,
-            height=34,
-            radius=7,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.LEFT, padx=(8, 0))
-
-        RoundedButton(
-            btn_row,
-            text="GitHub Config",
-            command=open_github_config,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 9, "bold"),
-            width=120,
             height=34,
             radius=7,
             parent_bg=THEME["bg_canvas"],
@@ -5848,17 +5684,13 @@ class IKAgentDashboard:
     def accept_privacy_preferences(
         self,
         capture_enabled: bool | None = None,
-        sync_enabled: bool | None = None,
     ) -> None:
         if capture_enabled is not None:
             self.knowledge_capture_var.set(bool(capture_enabled))
-        if sync_enabled is not None:
-            self.github_sync_var.set(bool(sync_enabled))
         self.privacy_acknowledged_var.set(True)
         self._persist_ui_preferences()
         self.append_log(
-            f"[PRIVACY] Saved preferences: knowledge_capture={'ON' if self.knowledge_capture_var.get() else 'OFF'}, "
-            f"github_sync={'ON' if self.github_sync_var.get() else 'OFF'}."
+            f"[PRIVACY] Saved preferences: knowledge_capture={'ON' if self.knowledge_capture_var.get() else 'OFF'}."
         )
         if getattr(self, "_privacy_win", None) is not None:
             try:
@@ -5868,7 +5700,7 @@ class IKAgentDashboard:
             self._privacy_win = None
 
     def open_privacy_panel(self, first_run: bool = False) -> None:
-        """First-run and on-demand privacy notice explaining local vs optional screenshot sync."""
+        """First-run and on-demand privacy notice explaining local storage and optional crop capture."""
         if getattr(self, "_privacy_win", None) is not None:
             try:
                 if self._privacy_win.winfo_exists():
@@ -5881,7 +5713,7 @@ class IKAgentDashboard:
         win = tk.Toplevel(self.root)
         self._privacy_win = win
         win.title(f"IK-Agent v{APP_VERSION} — Privacy & Data Controls")
-        win.geometry("540x380")
+        win.geometry("540x340")
         win.resizable(False, False)
         win.configure(bg=THEME["bg_canvas"])
         win.transient(self.root)
@@ -5904,9 +5736,8 @@ class IKAgentDashboard:
         explanation = (
             "1. Runs Locally on Your PC: OpenCV template matching, RapidOCR, SQLite metrics, "
             "agent_brain.json, and optional Ollama AI stay on your computer (127.0.0.1).\n\n"
-            "2. Optional Features Both Default OFF: Local Screenshot Knowledge Capture and GitHub "
-            "Knowledge Sync are disabled unless you explicitly turn them ON below. GitHub Sync "
-            "uploads game screenshots to your configured repository (use a private repo)."
+            "2. Optional Local Capture Defaults OFF: Local Screenshot Knowledge Capture is disabled "
+            "unless you explicitly turn it ON below. Captured crops are stored locally in knowledge_base/."
         )
         tk.Label(
             card,
@@ -5920,7 +5751,6 @@ class IKAgentDashboard:
         ).pack(fill=tk.X, pady=(0, 10))
 
         draft_capture_var = tk.BooleanVar(value=bool(self.knowledge_capture_var.get()))
-        draft_sync_var = tk.BooleanVar(value=bool(self.github_sync_var.get()))
 
         tk.Checkbutton(
             card,
@@ -5933,31 +5763,18 @@ class IKAgentDashboard:
             anchor="w",
         ).pack(fill=tk.X, pady=2)
 
-        tk.Checkbutton(
-            card,
-            text="Enable GitHub Knowledge Sync (uploads captured screenshots — OFF recommended unless private)",
-            variable=draft_sync_var,
-            bg=THEME["bg_surface"],
-            fg=THEME["warning"],
-            selectcolor=THEME["bg_input"],
-            activebackground=THEME["bg_surface"],
-            anchor="w",
-        ).pack(fill=tk.X, pady=2)
-
         footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=10)
         footer.pack(fill=tk.X)
 
         def _save_priv(_evt: Any = None) -> None:
             self.accept_privacy_preferences(
                 capture_enabled=bool(draft_capture_var.get()),
-                sync_enabled=bool(draft_sync_var.get()),
             )
 
         def _dismiss_priv(_evt: Any = None) -> None:
             if first_run and not self.privacy_acknowledged_var.get():
                 self.accept_privacy_preferences(
                     capture_enabled=bool(self.knowledge_capture_var.get()),
-                    sync_enabled=bool(self.github_sync_var.get()),
                 )
                 return
             self._privacy_win = None

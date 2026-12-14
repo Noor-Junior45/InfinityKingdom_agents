@@ -20,7 +20,7 @@ from brain_lock import (
 )
 from knowledge_capture import (
     capture_learned_knowledge_async,
-    read_github_sync_prefs,
+    read_knowledge_prefs,
 )
 from game_state import (
     SHADOW_PREDICTION_INTERVAL_SECONDS,
@@ -247,7 +247,7 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
             else:
                 logger.info(f"[LEARNED BUILDING] Distinct building '{building_name}' recorded.")
             _record_human_shadow_telemetry(f"upgrade:{building_name}", building_name, "builders", px, py)
-            kc_prefs = read_github_sync_prefs()
+            kc_prefs = read_knowledge_prefs()
             if kc_prefs.get("knowledge_capture", False):
                 capture_learned_knowledge_async(
                     screen,
@@ -258,7 +258,6 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
                     tap_point=(px, py),
                     ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
                     use_vision=True,
-                    auto_sync=kc_prefs.get("enabled", False),
                 )
             return
 
@@ -282,7 +281,7 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
                 act_name, dtype = CANONICAL_TASK_ACTIONS.get(canonical_task, (canonical_task.lower().replace(" ", "_"), ""))
                 tgt_name = canonical_task
             _record_human_shadow_telemetry(act_name, tgt_name, dtype, px, py)
-            kc_prefs = read_github_sync_prefs()
+            kc_prefs = read_knowledge_prefs()
             if kc_prefs.get("knowledge_capture", False):
                 capture_learned_knowledge_async(
                     screen,
@@ -293,7 +292,6 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
                     tap_point=(px, py),
                     ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
                     use_vision=True,
-                    auto_sync=kc_prefs.get("enabled", False),
                 )
 
 

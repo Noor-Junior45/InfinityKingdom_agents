@@ -1572,10 +1572,9 @@
   <div id="privacyModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="privacyModalTitle">
     <div class="modal-dialog modal-wide">
       <h3 id="privacyModalTitle" class="modal-title">IK-Agent v1.1.0 — Privacy &amp; Screenshot Controls</h3>
-      <p class="setup-hint">Core automation, SQLite metrics, brain state, and optional Ollama AI run strictly locally on your PC. Both optional screenshot features default OFF below.</p>
+      <p class="setup-hint">Core automation, SQLite metrics, brain state, and optional Ollama AI run strictly locally on your PC. Optional local screenshot capture defaults OFF below.</p>
       <div class="checklist-box">
         <label class="checklist-row" style="cursor:pointer"><span class="checklist-title">Enable Screenshot Knowledge Capture (Local Crops)</span><input id="privCaptureToggle" type="checkbox" /></label>
-        <label class="checklist-row" style="cursor:pointer"><span class="checklist-title">Enable GitHub Knowledge Sync (Uploads Screenshots — private repo only)</span><input id="privSyncToggle" type="checkbox" /></label>
       </div>
       <div class="modal-actions">
         <button id="btnSavePrivacy" type="button" class="btn btn-green btn-sm">Save &amp; Continue</button>
@@ -1764,7 +1763,7 @@
       downloadedVisionModels: new Set(),
       downloadingVisionModels: new Map(),
       failedVisionModels: new Set(),
-      privacy: { capture: false, sync: false },
+      privacy: { capture: false },
     };
 
     const $ = (id) => document.getElementById(id);
@@ -2433,7 +2432,6 @@
     }
     function openPrivacyModal() {
       if ($("privCaptureToggle")) $("privCaptureToggle").checked = Boolean(state.privacy.capture);
-      if ($("privSyncToggle")) $("privSyncToggle").checked = Boolean(state.privacy.sync);
       $("privacyModal").classList.add("open");
     }
     function closePrivacyModal() {
@@ -2451,10 +2449,8 @@
     });
     $("btnSavePrivacy").addEventListener("click", () => {
       const capOn = Boolean($("privCaptureToggle") && $("privCaptureToggle").checked);
-      const syncOn = Boolean($("privSyncToggle") && $("privSyncToggle").checked);
       state.privacy.capture = capOn;
-      state.privacy.sync = syncOn;
-      appendLog(`${nowStamp()} [PRIVACY] Saved preferences: knowledge_capture=${capOn ? "ON" : "OFF"}, github_sync=${syncOn ? "ON" : "OFF"}.`, "bot");
+      appendLog(`${nowStamp()} [PRIVACY] Saved preferences: knowledge_capture=${capOn ? "ON" : "OFF"}.`, "bot");
       closePrivacyModal();
     });
     function renderMetricsLine() {

@@ -5,7 +5,6 @@ import os
 import re
 import threading
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -31,18 +30,7 @@ def _ensure_dirs() -> None:
     os.makedirs(FRAMES_DIR, exist_ok=True)
 
 
-def sanitize_github_repo(raw_repo: str | None, default: str = "Noor-Junior45/InfinityKingdom_agents") -> str:
-    cleaned = (raw_repo or "").strip()
-    if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", cleaned):
-        return cleaned
-    return default
-
-
-def sanitize_github_branch(raw_branch: str | None, default: str = "knowledge") -> str:
-    cleaned = (raw_branch or "").strip().strip("/")
-    if cleaned and ".." not in cleaned and re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", cleaned):
-        return cleaned
-    return default
+_IGNORED_INDEX_FIELDS = frozenset({"synced_to_github", "github_repo", "github_branch"})
 
 
 def _slugify(text: str) -> str:
@@ -57,7 +45,13 @@ def load_knowledge_index() -> list[dict[str, Any]]:
     try:
         with open(INDEX_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+        if not isinstance(data, list):
+            return []
+        return [
+            {k: v for k, v in e.items() if k not in _IGNORED_INDEX_FIELDS}
+            for e in data
+            if isinstance(e, dict)
+        ]
     except Exception:
         return []
 
@@ -72,11 +66,8 @@ def _save_knowledge_index(entries: list[dict[str, Any]]) -> None:
 
 def get_knowledge_stats() -> dict[str, int]:
     entries = load_knowledge_index()
-    synced = sum(1 for e in entries if e.get("synced_to_github"))
     return {
         "total": len(entries),
-        "synced": synced,
-        "unsynced": max(0, len(entries) - synced),
     }
 
 
@@ -308,7 +299,6 @@ def capture_learned_knowledge(
         "frame_file": frame_rel,
         "meta_file": meta_rel,
         "ts": now,
-        "synced_to_github": False,
     }
     with open(meta_abs, "w", encoding="utf-8") as f:
         json.dump(entry, f, indent=2)
@@ -323,7 +313,7 @@ def capture_learned_knowledge(
     return entry
 
 
-def capture_learned_knowledge_async(*args: Any, auto_sync: bool = False, **kwargs: Any) -> None:
+def capture_learned_knowledge_async(*args: Any, **kwargs: Any) -> None:
     """Runs capture_learned_knowledge on a daemon thread so bot/learner loops stay fast."""
     frame = args[0] if args else kwargs.get("frame_bgr")
     frame_copy = frame.copy() if frame is not None and hasattr(frame, "copy") else frame
@@ -334,85 +324,15 @@ def capture_learned_knowledge_async(*args: Any, auto_sync: bool = False, **kwarg
 
     def worker() -> None:
         try:
-            entry = capture_learned_knowledge(*new_args, **kwargs)
-            if entry and auto_sync:
-                sync_knowledge_to_github(max_items=3)
+            capture_learned_knowledge(*new_args, **kwargs)
         except Exception:
             pass
 
     threading.Thread(target=worker, daemon=True).start()
 
 
-def _github_api_request(
-    url: str,
-    token: str,
-    method: str = "GET",
-    payload: dict[str, Any] | None = None,
-    timeout: float = 15.0,
-) -> dict[str, Any]:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "User-Agent": "IK-Agent-KnowledgeSync/1.0",
-            "Content-Type": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="ignore")
-        return json.loads(raw) if raw.strip() else {}
-
-
-def _ensure_github_branch(repo: str, branch: str, token: str) -> None:
-    ref_url = f"https://api.github.com/repos/{repo}/git/ref/heads/{branch}"
-    try:
-        _github_api_request(ref_url, token, method="GET")
-        return
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise
-    repo_info = _github_api_request(f"https://api.github.com/repos/{repo}", token, method="GET")
-    default_branch = str(repo_info.get("default_branch") or "main")
-    base_ref = _github_api_request(
-        f"https://api.github.com/repos/{repo}/git/ref/heads/{default_branch}", token, method="GET"
-    )
-    base_sha = base_ref["object"]["sha"]
-    _github_api_request(
-        f"https://api.github.com/repos/{repo}/git/refs",
-        token,
-        method="POST",
-        payload={"ref": f"refs/heads/{branch}", "sha": base_sha},
-    )
-
-
-def _upload_file_to_github(
-    repo: str, branch: str, token: str, remote_path: str, local_path: str, message: str
-) -> None:
-    url = f"https://api.github.com/repos/{repo}/contents/{remote_path}"
-    sha = None
-    try:
-        existing = _github_api_request(f"{url}?ref={branch}", token, method="GET")
-        sha = existing.get("sha")
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise
-    raw_bytes = Path(local_path).read_bytes()
-    body: dict[str, Any] = {
-        "message": message,
-        "content": base64.b64encode(raw_bytes).decode("ascii"),
-        "branch": branch,
-    }
-    if sha:
-        body["sha"] = sha
-    _github_api_request(url, token, method="PUT", payload=body)
-
-
-def read_github_sync_prefs() -> dict[str, Any]:
-    """Reads optional GitHub sync settings from gitignored launcher_config.json + env."""
+def read_knowledge_prefs() -> dict[str, bool]:
+    """Reads local knowledge capture preference from launcher_config.json."""
     cfg_path = os.path.join(DATA_DIR, "launcher_config.json")
     raw: dict[str, Any] = {}
     if os.path.exists(cfg_path):
@@ -420,80 +340,6 @@ def read_github_sync_prefs() -> dict[str, Any]:
             raw = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
         except Exception:
             raw = {}
-    env_token = os.environ.get("IK_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-    cfg_token = str(raw.get("github_token") or "").strip() if isinstance(raw, dict) else ""
     return {
         "knowledge_capture": bool(raw.get("knowledge_capture", False)) if isinstance(raw, dict) else False,
-        "enabled": bool(raw.get("github_sync_enabled", False)) if isinstance(raw, dict) else False,
-        "repo": sanitize_github_repo(raw.get("github_repo") if isinstance(raw, dict) else None),
-        "branch": sanitize_github_branch(raw.get("github_branch") if isinstance(raw, dict) else None),
-        "token": env_token or cfg_token,
     }
-
-
-def sync_knowledge_to_github(
-    repo: str | None = None,
-    branch: str | None = None,
-    token: str | None = None,
-    max_items: int = 10,
-) -> dict[str, Any]:
-    """Uploads unsynced knowledge crops + frames + metadata JSON to GitHub via Contents API."""
-    prefs = read_github_sync_prefs()
-    target_repo = sanitize_github_repo(repo or prefs["repo"])
-    target_branch = sanitize_github_branch(branch or prefs["branch"])
-    env_tok = (os.environ.get("IK_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
-    auth_token = (env_tok or token or prefs["token"] or "").strip()
-
-    if not auth_token:
-        return {
-            "ok": False,
-            "uploaded": 0,
-            "message": "GitHub token missing (set IK_GITHUB_TOKEN or configure it in Setup & Diagnostics).",
-        }
-
-    with _INDEX_LOCK:
-        entries = load_knowledge_index()
-        pending = [e for e in entries if not e.get("synced_to_github")][: max(1, int(max_items))]
-
-    if not pending:
-        return {"ok": True, "uploaded": 0, "message": "All local knowledge items are already synced."}
-
-    try:
-        _ensure_github_branch(target_repo, target_branch, auth_token)
-        uploaded_ids: set[str] = set()
-        for entry in pending:
-            item_id = str(entry.get("id") or "")
-            label = str(entry.get("name") or item_id)
-            for rel_key in ("crop_file", "frame_file", "meta_file"):
-                rel = entry.get(rel_key)
-                if not rel:
-                    continue
-                local_path = os.path.join(KNOWLEDGE_DIR, str(rel))
-                if os.path.exists(local_path):
-                    _upload_file_to_github(
-                        target_repo,
-                        target_branch,
-                        auth_token,
-                        f"knowledge_base/{rel}",
-                        local_path,
-                        f"knowledge: capture {label} ({item_id})",
-                    )
-            if item_id:
-                uploaded_ids.add(item_id)
-
-        with _INDEX_LOCK:
-            latest = load_knowledge_index()
-            for item in latest:
-                if item.get("id") in uploaded_ids:
-                    item["synced_to_github"] = True
-                    item["github_repo"] = target_repo
-                    item["github_branch"] = target_branch
-            _save_knowledge_index(latest)
-
-        return {
-            "ok": True,
-            "uploaded": len(uploaded_ids),
-            "message": f"Uploaded {len(uploaded_ids)} knowledge item(s) to {target_repo}@{target_branch}.",
-        }
-    except Exception as exc:
-        return {"ok": False, "uploaded": 0, "message": f"GitHub sync failed: {exc}"}

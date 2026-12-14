@@ -1245,16 +1245,50 @@ class TestPureHelpers(unittest.TestCase):
         self.assertTrue(any("[DIAG] Brain OK:" in ln for ln in diag["lines"]))
 
 
-    def test_knowledge_capture_crop_store_and_github_sync(self):
+    def _make_test_frame_and_cv2_patch(self, kc_mod):
+        """Returns (frame, context_manager) working with real numpy/cv2 or minimal stubs."""
+        import contextlib
+        import numpy as _np
+
+        if hasattr(_np, "zeros") and hasattr(kc_mod.cv2, "imwrite"):
+            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+            frame[200:460, 400:1620] = (40, 180, 90)
+            return frame, contextlib.nullcontext()
+
+        class _FakeFrame:
+            def __init__(self, shape=(1080, 1920, 3)):
+                self.shape = shape
+                self.size = shape[0] * shape[1] * shape[2]
+
+            def __getitem__(self, key):
+                return _FakeFrame((120, 220, 3))
+
+            def copy(self):
+                return _FakeFrame(self.shape)
+
+        def _fake_imwrite(path, _img, _params=None):
+            with open(path, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\nFAKE")
+            return True
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(kc_mod.cv2, "imwrite", _fake_imwrite, create=True))
+        stack.enter_context(mock.patch.object(kc_mod.cv2, "resize", lambda img, sz: img, create=True))
+        stack.enter_context(mock.patch.object(kc_mod.cv2, "rectangle", lambda *a, **kw: None, create=True))
+        stack.enter_context(mock.patch.object(kc_mod.cv2, "putText", lambda *a, **kw: None, create=True))
+        stack.enter_context(mock.patch.object(kc_mod.cv2, "FONT_HERSHEY_SIMPLEX", 0, create=True))
+        stack.enter_context(mock.patch.object(kc_mod.cv2, "LINE_AA", 16, create=True))
+        stack.enter_context(mock.patch.object(kc_mod.cv2, "IMWRITE_JPEG_QUALITY", 1, create=True))
+        return _FakeFrame(), stack
+
+    def test_knowledge_capture_local_crop_store_and_legacy_index_cleanup(self):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import knowledge_capture as kc
-            import numpy as _np
 
-            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
-            frame[340:460, 1400:1620] = (40, 180, 90)
+            frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
 
-            with tempfile.TemporaryDirectory() as tmpdir:
+            with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
                 kdir = os.path.join(tmpdir, "knowledge_base")
                 cdir = os.path.join(kdir, "crops")
                 fdir = os.path.join(kdir, "frames")
@@ -1280,7 +1314,8 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertTrue(os.path.exists(os.path.join(kdir, entry["crop_file"])))
                     self.assertTrue(os.path.exists(os.path.join(kdir, entry["frame_file"])))
                     self.assertTrue(os.path.exists(os.path.join(kdir, entry["meta_file"])))
-                    self.assertEqual(kc.get_knowledge_stats(), {"total": 1, "synced": 0, "unsynced": 1})
+                    self.assertNotIn("synced_to_github", entry)
+                    self.assertEqual(kc.get_knowledge_stats(), {"total": 1})
 
                     # 2. Rapid duplicate (same label+note within 60s) is deduplicated
                     entry_dup = kc.capture_learned_knowledge(
@@ -1293,31 +1328,70 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertEqual(entry_dup["id"], entry["id"])
                     self.assertEqual(kc.get_knowledge_stats()["total"], 1)
 
-                    # 3. GitHub sync uploads crop + frame + metadata and marks synced_to_github=True
-                    api_calls = []
-
-                    def _fake_api(url, token, method="GET", payload=None, timeout=15.0):
-                        api_calls.append((method, url))
-                        if method == "GET" and url.endswith("/git/ref/heads/knowledge"):
-                            return {"object": {"sha": "abc123"}}
-                        if method == "GET" and "?ref=knowledge" in url:
-                            import io
-                            raise kc.urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
-                        return {"content": {"path": url}}
-
-                    with mock.patch.object(kc, "_github_api_request", side_effect=_fake_api):
-                        res = kc.sync_knowledge_to_github(
-                            repo="Noor-Junior45/InfinityKingdom_agents",
-                            branch="knowledge",
-                            token="ghp_testtoken123",
+                    # 3. Legacy sync fields on old index entries are ignored on load
+                    with open(idx_file, "w", encoding="utf-8") as fh:
+                        json.dump(
+                            [
+                                {
+                                    "id": "legacy_1",
+                                    "name": "Wall",
+                                    "synced_to_github": True,
+                                    "github_repo": "owner/repo",
+                                    "github_branch": "knowledge",
+                                }
+                            ],
+                            fh,
                         )
-                    self.assertTrue(res["ok"], res)
-                    self.assertEqual(res["uploaded"], 1)
-                    self.assertEqual(kc.get_knowledge_stats(), {"total": 1, "synced": 1, "unsynced": 0})
-                    put_urls = [u for m, u in api_calls if m == "PUT"]
-                    self.assertEqual(len(put_urls), 3)
+                    loaded = kc.load_knowledge_index()
+                    self.assertEqual(len(loaded), 1)
+                    self.assertEqual(loaded[0]["name"], "Wall")
+                    for old_field in ("synced_to_github", "github_repo", "github_branch"):
+                        self.assertNotIn(old_field, loaded[0])
 
         self.assertEqual(app.classify_log_line("[KNOWLEDGE] Saved crop castle.png"), "success")
+
+    def test_local_crop_capture_works_without_github_settings(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import knowledge_capture as kc
+
+            frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
+
+            with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump({"knowledge_capture": True}, fh)
+
+                kdir = os.path.join(tmpdir, "knowledge_base")
+                cdir = os.path.join(kdir, "crops")
+                fdir = os.path.join(kdir, "frames")
+                idx_file = os.path.join(kdir, "knowledge_index.json")
+                with mock.patch.object(kc, "DATA_DIR", tmpdir), mock.patch.object(
+                    kc, "KNOWLEDGE_DIR", kdir
+                ), mock.patch.object(kc, "CROPS_DIR", cdir), mock.patch.object(
+                    kc, "FRAMES_DIR", fdir
+                ), mock.patch.object(
+                    kc, "INDEX_FILE", idx_file
+                ):
+                    prefs = kc.read_knowledge_prefs()
+                    self.assertEqual(prefs, {"knowledge_capture": True})
+                    entry = kc.capture_learned_knowledge(
+                        frame,
+                        label="Academy",
+                        kind="building",
+                        note="Local crop only",
+                        source="bot",
+                        tap_point=(500, 260),
+                        use_vision=False,
+                    )
+                    self.assertIsNotNone(entry)
+                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["crop_file"])))
+                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["frame_file"])))
+                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["meta_file"])))
+                    self.assertEqual(kc.get_knowledge_stats(), {"total": 1})
+                    indexed = kc.load_knowledge_index()
+                    self.assertEqual(len(indexed), 1)
+                    self.assertNotIn("synced_to_github", indexed[0])
 
 
     def test_test_agent_audits_and_live_probe(self):
@@ -1377,16 +1451,16 @@ class TestPureHelpers(unittest.TestCase):
             import bot
             import brain_lock
             import knowledge_capture as kc
-            import numpy as _np
 
-            with tempfile.TemporaryDirectory() as tmpdir:
+            frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
+            with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
                 cfg_path = os.path.join(tmpdir, "launcher_config.json")
                 with open(cfg_path, "w", encoding="utf-8") as f:
-                    json.dump({"knowledge_capture": False, "github_sync_enabled": False}, f)
+                    json.dump({"knowledge_capture": False}, f)
 
                 with mock.patch.object(kc, "DATA_DIR", tmpdir):
-                    prefs = kc.read_github_sync_prefs()
-                    self.assertFalse(prefs["knowledge_capture"])
+                    prefs = kc.read_knowledge_prefs()
+                    self.assertEqual(prefs, {"knowledge_capture": False})
 
                 agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
                 agent.screen_w = 1920
@@ -1404,8 +1478,6 @@ class TestPureHelpers(unittest.TestCase):
                     "learned_events": [],
                     "vision_memory": {},
                 }
-
-                frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
                 vision_reply = {
                     "screen_state": "Promo Popup",
                     "action": "tap",
@@ -3037,93 +3109,142 @@ class TestPureHelpers(unittest.TestCase):
             self.assertIn(f'"{staged}"', wf_txt)
         self.assertIn("1.1.0", wf_txt)
 
+    def test_legacy_sync_keys_removed_from_launcher_config_on_load_and_save(self):
+        removed_keys = ("github_sync_enabled", "github_repo", "github_branch", "github_token")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "launcher_config.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "adb_port": "5555",
+                        "knowledge_capture": True,
+                        "github_sync_enabled": True,
+                        "github_repo": "owner/private-repo",
+                        "github_branch": "knowledge",
+                        "github_token": "ghp_oldsecrettoken1234567890",
+                    },
+                    fh,
+                )
+
+            loaded = app.load_launcher_config(cfg_path)
+            self.assertTrue(loaded["knowledge_capture"])
+            for k in removed_keys:
+                self.assertNotIn(k, loaded)
+
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                on_disk_after_load = json.load(fh)
+            for k in removed_keys:
+                self.assertNotIn(k, on_disk_after_load)
+
+            # Even if stale keys are passed into save_launcher_config, they are stripped before write
+            self.assertTrue(
+                app.save_launcher_config(
+                    {
+                        "adb_port": "5565",
+                        "github_sync_enabled": True,
+                        "github_repo": "owner/private-repo",
+                        "github_branch": "knowledge",
+                        "github_token": "ghp_shouldneverbesaved123456",
+                    },
+                    cfg_path,
+                )
+            )
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                on_disk_after_save = json.load(fh)
+            self.assertEqual(on_disk_after_save["adb_port"], "5565")
+            for k in removed_keys:
+                self.assertNotIn(k, on_disk_after_save)
+
     def test_first_run_privacy_defaults_off_and_export_diagnostics_redacted(self):
         import zipfile
-        import knowledge_capture as kc
-        import game_state as gs
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import knowledge_capture as kc
+            import game_state as gs
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            missing_cfg = os.path.join(tmpdir, "nonexistent_config.json")
-            defaults = app.load_launcher_config(missing_cfg)
-            self.assertFalse(defaults["knowledge_capture"])
-            self.assertFalse(defaults["github_sync_enabled"])
-            self.assertFalse(defaults["privacy_acknowledged"])
+            with tempfile.TemporaryDirectory() as tmpdir:
+                missing_cfg = os.path.join(tmpdir, "nonexistent_config.json")
+                defaults = app.load_launcher_config(missing_cfg)
+                self.assertFalse(defaults["knowledge_capture"])
+                self.assertFalse(defaults["privacy_acknowledged"])
+                for old_k in ("github_sync_enabled", "github_repo", "github_branch", "github_token"):
+                    self.assertNotIn(old_k, defaults)
 
-            with mock.patch.object(kc, "DATA_DIR", tmpdir):
-                prefs = kc.read_github_sync_prefs()
-                self.assertFalse(prefs["knowledge_capture"])
-                self.assertFalse(prefs["enabled"])
+                with mock.patch.object(kc, "DATA_DIR", tmpdir):
+                    prefs = kc.read_knowledge_prefs()
+                    self.assertEqual(prefs, {"knowledge_capture": False})
 
-            cfg_path = os.path.join(tmpdir, "launcher_config.json")
-            app.save_launcher_config(
-                {
-                    "github_sync_enabled": True,
-                    "github_token": "ghp_supersecretgithubtoken123456",
-                    "telegram_enabled": True,
-                    "telegram_bot_token": "123456:ABC-DEF_secret_bot_token",
-                    "telegram_chat_id": "999888",
-                    "discord_enabled": True,
-                    "discord_webhook_url": "https://discord.com/api/webhooks/111222/secretwebhook",
-                },
-                cfg_path,
-            )
-            with open(os.path.join(tmpdir, "ik_agent.log"), "w", encoding="utf-8") as f:
-                f.write("2026-12-14 18:10:00 [INFO] Testing ghp_inlineTokenSecret12345678\n")
-                f.write("2026-12-14 18:10:01 [INFO] POST https://discord.com/api/webhooks/555/mysecret\n")
-            with open(os.path.join(tmpdir, "teach_agent.log"), "w", encoding="utf-8") as f:
-                f.write("2026-12-14 18:10:02 [INFO] Learner Authorization: Bearer supersecretbearer\n")
+                cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                app.save_launcher_config(
+                    {
+                        "github_sync_enabled": True,
+                        "github_token": "ghp_supersecretoldtoken123456",
+                        "telegram_enabled": True,
+                        "telegram_bot_token": "123456:ABC-DEF_secret_bot_token",
+                        "telegram_chat_id": "999888",
+                        "discord_enabled": True,
+                        "discord_webhook_url": "https://discord.com/api/webhooks/111222/secretwebhook",
+                    },
+                    cfg_path,
+                )
+                with open(os.path.join(tmpdir, "ik_agent.log"), "w", encoding="utf-8") as f:
+                    f.write("2026-12-14 18:10:00 [INFO] Testing ghp_inlineTokenSecret12345678\n")
+                    f.write("2026-12-14 18:10:01 [INFO] POST https://discord.com/api/webhooks/555/mysecret\n")
+                with open(os.path.join(tmpdir, "teach_agent.log"), "w", encoding="utf-8") as f:
+                    f.write("2026-12-14 18:10:02 [INFO] Learner Authorization: Bearer supersecretbearer\n")
 
-            # Add screenshot files that MUST be excluded from diagnostics zip
-            dbg_dir = os.path.join(tmpdir, "debug_captures")
-            kb_dir = os.path.join(tmpdir, "knowledge_base")
-            os.makedirs(dbg_dir, exist_ok=True)
-            os.makedirs(kb_dir, exist_ok=True)
-            with open(os.path.join(dbg_dir, "secret_screen.png"), "wb") as f:
-                f.write(b"PNG_FAKE")
-            with open(os.path.join(kb_dir, "crop.png"), "wb") as f:
-                f.write(b"PNG_FAKE")
+                # Add screenshot files that MUST be excluded from diagnostics zip
+                dbg_dir = os.path.join(tmpdir, "debug_captures")
+                kb_dir = os.path.join(tmpdir, "knowledge_base")
+                os.makedirs(dbg_dir, exist_ok=True)
+                os.makedirs(kb_dir, exist_ok=True)
+                with open(os.path.join(dbg_dir, "secret_screen.png"), "wb") as f:
+                    f.write(b"PNG_FAKE")
+                with open(os.path.join(kb_dir, "crop.png"), "wb") as f:
+                    f.write(b"PNG_FAKE")
 
-            db_path = os.path.join(tmpdir, "game_state.db")
-            gs.log_state(gs.GameState(screen_type='city'), db_path=db_path)
-            out_zip = os.path.join(tmpdir, "exported_diag.zip")
-            ok, res_path, info = app.export_diagnostics_zip(
-                output_path=out_zip,
-                data_dir=tmpdir,
-                db_path=db_path,
-                config_path=cfg_path,
-                brain_data={"building_scores": {"Castle": 10.0}},
-            )
-            self.assertTrue(ok, res_path)
-            self.assertTrue(os.path.exists(out_zip))
+                db_path = os.path.join(tmpdir, "game_state.db")
+                gs.log_state(gs.GameState(screen_type='city'), db_path=db_path)
+                out_zip = os.path.join(tmpdir, "exported_diag.zip")
+                ok, res_path, info = app.export_diagnostics_zip(
+                    output_path=out_zip,
+                    data_dir=tmpdir,
+                    db_path=db_path,
+                    config_path=cfg_path,
+                    brain_data={"building_scores": {"Castle": 10.0}},
+                )
+                self.assertTrue(ok, res_path)
+                self.assertTrue(os.path.exists(out_zip))
 
-            with zipfile.ZipFile(out_zip, "r") as zf:
-                names = zf.namelist()
-                self.assertIn("manifest.json", names)
-                self.assertIn("config/launcher_config_redacted.json", names)
-                self.assertIn("metrics/metrics_7d.json", names)
-                self.assertIn("brain/agent_brain.json", names)
-                self.assertIn("logs/ik_agent.log", names)
-                self.assertIn("logs/teach_agent.log", names)
-                self.assertFalse(any(n.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")) for n in names))
-                self.assertFalse(any("debug_captures" in n or "knowledge_base" in n for n in names))
+                with zipfile.ZipFile(out_zip, "r") as zf:
+                    names = zf.namelist()
+                    self.assertIn("manifest.json", names)
+                    self.assertIn("config/launcher_config_redacted.json", names)
+                    self.assertIn("metrics/metrics_7d.json", names)
+                    self.assertIn("brain/agent_brain.json", names)
+                    self.assertIn("logs/ik_agent.log", names)
+                    self.assertIn("logs/teach_agent.log", names)
+                    self.assertFalse(any(n.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")) for n in names))
+                    self.assertFalse(any("debug_captures" in n or "knowledge_base" in n for n in names))
 
-                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-                self.assertEqual(manifest["app_version"], "1.1.0")
+                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                    self.assertEqual(manifest["app_version"], "1.1.0")
 
-                red_cfg = json.loads(zf.read("config/launcher_config_redacted.json").decode("utf-8"))
-                self.assertEqual(red_cfg["github_token"], "[REDACTED]")
-                self.assertEqual(red_cfg["telegram_bot_token"], "[REDACTED]")
-                self.assertEqual(red_cfg["telegram_chat_id"], "[REDACTED]")
-                self.assertEqual(red_cfg["discord_webhook_url"], "[REDACTED]")
+                    red_cfg = json.loads(zf.read("config/launcher_config_redacted.json").decode("utf-8"))
+                    for old_k in ("github_sync_enabled", "github_repo", "github_branch", "github_token"):
+                        self.assertNotIn(old_k, red_cfg)
+                    self.assertEqual(red_cfg["telegram_bot_token"], "[REDACTED]")
+                    self.assertEqual(red_cfg["telegram_chat_id"], "[REDACTED]")
+                    self.assertEqual(red_cfg["discord_webhook_url"], "[REDACTED]")
 
-                ik_log_txt = zf.read("logs/ik_agent.log").decode("utf-8")
-                self.assertNotIn("ghp_inlineTokenSecret12345678", ik_log_txt)
-                self.assertNotIn("555/mysecret", ik_log_txt)
-                self.assertIn("[REDACTED", ik_log_txt)
+                    ik_log_txt = zf.read("logs/ik_agent.log").decode("utf-8")
+                    self.assertNotIn("ghp_inlineTokenSecret12345678", ik_log_txt)
+                    self.assertNotIn("555/mysecret", ik_log_txt)
+                    self.assertIn("[REDACTED", ik_log_txt)
 
-                teach_log_txt = zf.read("logs/teach_agent.log").decode("utf-8")
-                self.assertNotIn("supersecretbearer", teach_log_txt)
-                self.assertIn("[REDACTED]", teach_log_txt)
+                    teach_log_txt = zf.read("logs/teach_agent.log").decode("utf-8")
+                    self.assertNotIn("supersecretbearer", teach_log_txt)
+                    self.assertIn("[REDACTED]", teach_log_txt)
 
 # --- Strict Constraints Static Audit ---
 
@@ -3515,8 +3636,9 @@ class TestDashboardJourneys(unittest.TestCase):
         dash.open_privacy_panel(first_run=True)
         self.assertIsNotNone(dash._privacy_win)
         self.assertFalse(dash.knowledge_capture_var.get())
-        self.assertFalse(dash.github_sync_var.get())
-        dash.accept_privacy_preferences(capture_enabled=False, sync_enabled=False)
+        for removed_var in ("github_sync_var", "github_repo_var", "github_branch_var", "github_token_var"):
+            self.assertFalse(hasattr(dash, removed_var))
+        dash.accept_privacy_preferences(capture_enabled=False)
         self.assertTrue(dash.privacy_acknowledged_var.get())
         with tempfile.TemporaryDirectory() as zdir:
             zout = os.path.join(zdir, "diag_test.zip")
@@ -3635,7 +3757,6 @@ class TestDashboardJourneys(unittest.TestCase):
         self.assertTrue(hasattr(dash, "btn_privacy"))
         dash.privacy_acknowledged_var.set(True)
         dash.knowledge_capture_var.set(False)
-        dash.github_sync_var.set(False)
 
         dash.btn_privacy.invoke()
         self.assertIsNotNone(dash._privacy_win)
@@ -3643,7 +3764,6 @@ class TestDashboardJourneys(unittest.TestCase):
         dash._privacy_win.bindings["<Escape>"]()
         self.assertIsNone(dash._privacy_win)
         self.assertFalse(dash.knowledge_capture_var.get())
-        self.assertFalse(dash.github_sync_var.get())
 
         # Slightly narrower default horizontal opening width (<= 760px at 100% DPI)
         root.winfo_reqwidth = lambda: 680
