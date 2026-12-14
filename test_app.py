@@ -390,6 +390,39 @@ class TestPureHelpers(unittest.TestCase):
         ):
             app.enforce_supported_python_version()
 
+    def test_reexec_with_venv_if_needed(self):
+        fake_venv_py = os.path.join(app.VENV_DIR, "Scripts", "python.exe")
+        fake_venv_pyw = os.path.join(app.VENV_DIR, "Scripts", "pythonw.exe")
+        # Already inside venv -> no reexec
+        with mock.patch.object(app, "VENV_PYTHON", fake_venv_py), mock.patch.object(
+            app, "VENV_PYTHONW", fake_venv_pyw
+        ), mock.patch.object(sys, "executable", fake_venv_py), mock.patch(
+            "os.path.exists", return_value=True
+        ):
+            self.assertFalse(app.reexec_with_venv_if_needed())
+
+        # External Python (e.g. system 3.14) delegates to healthy venv Python
+        probe_ok = subprocess.CompletedProcess(args=[], returncode=0)
+        child_ok = subprocess.CompletedProcess(args=[], returncode=0)
+        with mock.patch.object(app, "VENV_PYTHON", fake_venv_py), mock.patch.object(
+            app, "VENV_PYTHONW", fake_venv_pyw
+        ), mock.patch.object(sys, "executable", r"C:\Python314\python.exe"), mock.patch.object(
+            sys, "argv", ["app.py", "--demo"]
+        ), mock.patch.dict(os.environ, {}, clear=False), mock.patch(
+            "os.path.exists", return_value=True
+        ), mock.patch("subprocess.run", side_effect=[probe_ok, child_ok]) as mock_run:
+            os.environ.pop("IK_AGENT_VENV_REEXEC", None)
+            with self.assertRaises(SystemExit) as ctx:
+                app.reexec_with_venv_if_needed()
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertEqual(mock_run.call_count, 2)
+            relaunch_cmd = mock_run.call_args_list[1][0][0]
+            self.assertEqual(relaunch_cmd[0], fake_venv_py)
+            self.assertEqual(relaunch_cmd[1], os.path.abspath(app.__file__))
+            self.assertEqual(relaunch_cmd[2:], ["--demo"])
+            relaunch_env = mock_run.call_args_list[1][1]["env"]
+            self.assertEqual(relaunch_env["IK_AGENT_VENV_REEXEC"], "1")
+
     def test_frozen_meipass_and_appdata_resolution(self):
         extra_mods = {}
         try:
@@ -986,12 +1019,16 @@ class TestPureHelpers(unittest.TestCase):
             import brain_lock
             import teach_agent
 
+            import numpy as _np
+
             class _FakeDevice:
                 def shell(self, _cmd):
                     return f"mCurrentFocus=Window{{{teach_agent.GAME_PACKAGE}}}"
 
                 def screencap(self):
                     return b"fake_png"
+
+            fake_frame = _np.zeros((20, 20, 3), dtype=_np.uint8)
 
             def _box(cx, cy):
                 return [[cx - 20, cy - 10], [cx + 20, cy - 10], [cx + 20, cy + 10], [cx - 20, cy + 10]]
@@ -1002,7 +1039,9 @@ class TestPureHelpers(unittest.TestCase):
                 tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
                 with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
                     brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
-                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    teach_agent, "capture_learned_knowledge_async"
+                ):
                     dev = _FakeDevice()
 
                     # 1. Human taps Upgrade on Farm row -> Farm score +2.5 + learned_events
@@ -1010,7 +1049,9 @@ class TestPureHelpers(unittest.TestCase):
                         (_box(300, 400), "Farm Lv.7", 0.95),
                         (_box(1500, 400), "Upgrade", 0.98),
                     ]
-                    with mock.patch.object(teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_farm, None)):
+                    with mock.patch.object(teach_agent.cv2, "imdecode", return_value=fake_frame), mock.patch.object(
+                        teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_farm, None)
+                    ):
                         teach_agent.analyze_human_tap(dev, 1500, 400, 1920, 1080)
                     b = brain_lock.load_brain()
                     self.assertEqual(b["building_scores"]["Farm"], 5.0)  # 2.5 + 2.5
@@ -1021,7 +1062,9 @@ class TestPureHelpers(unittest.TestCase):
                         (_box(300, 420), "Gate Wall", 0.95),
                         (_box(1500, 420), "Upgrade", 0.98),
                     ]
-                    with mock.patch.object(teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_gate, None)):
+                    with mock.patch.object(teach_agent.cv2, "imdecode", return_value=fake_frame), mock.patch.object(
+                        teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_gate, None)
+                    ):
                         teach_agent.analyze_human_tap(dev, 1500, 420, 1920, 1080)
                     b2 = brain_lock.load_brain()
                     self.assertNotIn("Gate Wall", b2["building_scores"])
@@ -1029,12 +1072,273 @@ class TestPureHelpers(unittest.TestCase):
 
                     # 3. Human taps Gnome Hunting button -> task_scores +1.0 + learned_events
                     ocr_task = [(_box(900, 600), "Gnome", 0.95)]
-                    with mock.patch.object(teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_task, None)):
+                    with mock.patch.object(teach_agent.cv2, "imdecode", return_value=fake_frame), mock.patch.object(
+                        teach_agent, "_get_ocr", return_value=lambda _scr: (ocr_task, None)
+                    ):
                         teach_agent.analyze_human_tap(dev, 905, 602, 1920, 1080)
                     b3 = brain_lock.load_brain()
                     self.assertEqual(b3["task_scores"]["Gnome Hunting"], 8.0)  # 7.0 + 1.0
                     self.assertTrue(any(e["name"].startswith("Gnome Hunting") for e in b3["learned_events"]))
 
+
+
+    def test_bot_debug_snapshots_vlm_sanitization_and_prereq_propagation(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import numpy as _np
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.template_cache = {}
+            agent.debug = True
+
+            # 1. VLM placeholder responses (like moondream echoing prompt hints) are rejected
+            self.assertIsNone(
+                agent._sanitize_vision_response(
+                    {
+                        "screen_state": "<short description>",
+                        "action": "<tap|none>",
+                        "x": None,
+                        "y": None,
+                        "button_text": "</text or null>",
+                    }
+                )
+            )
+            valid_v = agent._sanitize_vision_response(
+                {"screen_state": "Event offer", "action": "tap", "x": 480, "y": 270, "button_text": "Close"}
+            )
+            self.assertIsNotNone(valid_v)
+            self.assertEqual(valid_v["scaled_x"], 960)
+            self.assertEqual(valid_v["scaled_y"], 540)
+
+            # 2. Prerequisite-chain priority boost gives bounded boost when Castle requires Wall
+            brain = {
+                "building_scores": {"Castle": 10.0, "Wall": 8.5, "Farm": 2.5},
+                "prerequisites": {"Castle": ["Wall"]},
+            }
+            self.assertEqual(agent.compute_effective_building_priority("Wall", brain), 9.0)
+            self.assertEqual(agent.compute_effective_building_priority("Farm", brain), 2.5)
+
+            # 3. Debug snapshot writer writes PNG + JSON and prunes beyond MAX_DEBUG_CAPTURES
+            with tempfile.TemporaryDirectory() as tmpdir:
+                frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+                ocr_items = [("Castle", "Castle", 200, 200)]
+                with mock.patch.object(bot, "DEBUG_DIR", tmpdir), mock.patch.object(
+                    bot, "MAX_DEBUG_CAPTURES", 2
+                ):
+                    for i in range(3):
+                        with mock.patch("time.strftime", return_value=f"20261214_12000{i}"):
+                            saved = agent.save_debug_snapshot(
+                                frame, ocr_items, reason="stuck_test", tap_point=(100, 100)
+                            )
+                        self.assertIsNotNone(saved)
+                    pngs = [f for f in os.listdir(tmpdir) if f.endswith(".png")]
+                    jsons = [f for f in os.listdir(tmpdir) if f.endswith(".json")]
+                    self.assertLessEqual(len(pngs), 2)
+                    self.assertLessEqual(len(jsons), 2)
+
+    def test_brain_lock_vision_pruning_cooldown_clear_and_decay(self):
+        extra_mods = {}
+        try:
+            import psutil  # noqa: F401
+        except ImportError:
+            extra_mods["psutil"] = types.SimpleNamespace(pid_exists=lambda _pid: True)
+
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    # Seed cooldown + vision memory + boosted score
+                    snap1 = brain_lock.save_brain(
+                        building_deltas={"Farm": 7.5},  # 2.5 -> 10.0
+                        cooldowns_update={"Castle": time.time() + 1800},
+                        vision_memory_update={
+                            "promo | close": {"screen_state": "Promo", "button_text": "Close", "x": 100, "y": 100}
+                        },
+                        telemetry_deltas={"vision_recalls": 2},
+                    )
+                    self.assertIn("Castle", snap1["cooldowns"])
+                    self.assertEqual(snap1["telemetry"]["vision_recalls"], 2)
+
+                    # Clear cooldown (<= 0.0), fail vision memory 3 times -> pruned, apply decay
+                    for _ in range(3):
+                        snap1 = brain_lock.save_brain(
+                            vision_memory_update={"promo | close": {"_outcome": "failure"}},
+                            telemetry_deltas={"vision_failures": 1},
+                        )
+                    self.assertNotIn("promo | close", snap1["vision_memory"])
+                    self.assertEqual(snap1["telemetry"]["vision_failures"], 3)
+
+                    snap2 = brain_lock.save_brain(
+                        stat_deltas={"cycles": 25},
+                        cooldowns_update={"Castle": 0.0},
+                        apply_decay=True,
+                    )
+                    self.assertNotIn("Castle", snap2["cooldowns"])
+                    self.assertLess(snap2["building_scores"]["Farm"], 10.0)
+                    self.assertEqual(snap2["telemetry"]["last_decay_cycle"], 25)
+
+    def test_app_diagnostics_and_debug_mode_helpers(self):
+        cmd_dbg = app.build_bot_command("/venv/python", True, "moondream", frozen=False, debug=True)
+        self.assertIn("--debug", cmd_dbg)
+        self.assertEqual(app.classify_log_line("[DEBUG] top match"), "system")
+        self.assertEqual(app.classify_log_line("[DIAG] Templates: 17 PNGs checked"), "system")
+        self.assertEqual(app.classify_log_line("[UNLOCKED] 'Wall' upgraded"), "success")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "launcher_config.json")
+            app.save_launcher_config(
+                {"adb_port": "5555", "use_vision": True, "vision_model": "moondream", "autoscroll": True, "debug_mode": True},
+                cfg_path,
+            )
+            self.assertTrue(app.load_launcher_config(cfg_path)["debug_mode"])
+
+        with mock.patch.object(
+            app, "inspect_template_health", return_value={"total": 17, "oversized": ["research_menu.png (944x2583)"], "unreadable": [], "missing_dir": False}
+        ), mock.patch.object(
+            app, "load_brain_safe", return_value={"building_scores": {"Castle": 10.0}, "task_scores": {}, "active_timers": {}, "learned_events": [], "vision_memory": {}, "telemetry": {}}
+        ), mock.patch.object(
+            app, "try_auto_connect_adb", return_value="connected to 127.0.0.1:5555"
+        ), mock.patch.object(
+            app, "check_ollama_status", return_value=(True, "Ollama online · 'moondream' installed")
+        ):
+            diag = app.run_system_diagnostics("5555", "moondream")
+        self.assertTrue(any("research_menu.png" in iss for iss in diag["issues"]))
+        self.assertTrue(any("[DIAG] Brain OK:" in ln for ln in diag["lines"]))
+
+
+    def test_knowledge_capture_crop_store_and_github_sync(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import knowledge_capture as kc
+            import numpy as _np
+
+            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+            frame[340:460, 1400:1620] = (40, 180, 90)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                kdir = os.path.join(tmpdir, "knowledge_base")
+                cdir = os.path.join(kdir, "crops")
+                fdir = os.path.join(kdir, "frames")
+                idx_file = os.path.join(kdir, "knowledge_index.json")
+                with mock.patch.object(kc, "KNOWLEDGE_DIR", kdir), mock.patch.object(
+                    kc, "CROPS_DIR", cdir
+                ), mock.patch.object(kc, "FRAMES_DIR", fdir), mock.patch.object(
+                    kc, "INDEX_FILE", idx_file
+                ):
+                    # 1. Capture crop using Ollama Vision crop suggestion
+                    fake_ollama = {"crop_box": (1400, 340, 1620, 460), "summary": "Castle Upgrade button"}
+                    with mock.patch.object(kc, "ask_ollama_knowledge_crop", return_value=fake_ollama):
+                        entry = kc.capture_learned_knowledge(
+                            frame,
+                            label="Castle",
+                            kind="building",
+                            note="Upgrade verified (+1.5)",
+                            source="bot",
+                            use_vision=True,
+                        )
+                    self.assertIsNotNone(entry)
+                    self.assertEqual(entry["vision_summary"], "Castle Upgrade button")
+                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["crop_file"])))
+                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["frame_file"])))
+                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["meta_file"])))
+                    self.assertEqual(kc.get_knowledge_stats(), {"total": 1, "synced": 0, "unsynced": 1})
+
+                    # 2. Rapid duplicate (same label+note within 60s) is deduplicated
+                    entry_dup = kc.capture_learned_knowledge(
+                        frame,
+                        label="Castle",
+                        kind="building",
+                        note="Upgrade verified (+1.5)",
+                        use_vision=False,
+                    )
+                    self.assertEqual(entry_dup["id"], entry["id"])
+                    self.assertEqual(kc.get_knowledge_stats()["total"], 1)
+
+                    # 3. GitHub sync uploads crop + frame + metadata and marks synced_to_github=True
+                    api_calls = []
+
+                    def _fake_api(url, token, method="GET", payload=None, timeout=15.0):
+                        api_calls.append((method, url))
+                        if method == "GET" and url.endswith("/git/ref/heads/knowledge"):
+                            return {"object": {"sha": "abc123"}}
+                        if method == "GET" and "?ref=knowledge" in url:
+                            import io
+                            raise kc.urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+                        return {"content": {"path": url}}
+
+                    with mock.patch.object(kc, "_github_api_request", side_effect=_fake_api):
+                        res = kc.sync_knowledge_to_github(
+                            repo="Noor-Junior45/InfinityKingdom_agents",
+                            branch="knowledge",
+                            token="ghp_testtoken123",
+                        )
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(res["uploaded"], 1)
+                    self.assertEqual(kc.get_knowledge_stats(), {"total": 1, "synced": 1, "unsynced": 0})
+                    put_urls = [u for m, u in api_calls if m == "PUT"]
+                    self.assertEqual(len(put_urls), 3)
+
+        self.assertEqual(app.classify_log_line("[KNOWLEDGE] Saved crop castle.png"), "success")
+
+
+    def test_test_agent_audits_and_live_probe(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import test_agent as ta
+            import numpy as _np
+
+            tpl_rep = ta.audit_templates()
+            self.assertGreaterEqual(tpl_rep["total"], 15)
+            self.assertEqual(tpl_rep["missing_refs"], [])
+
+            brain_rep = ta.audit_brain_integrity()
+            self.assertTrue(brain_rep["ok"])
+
+            class _FakeProbeDev:
+                serial = "127.0.0.1:5555"
+
+                def shell(self, cmd):
+                    if "wm size" in cmd:
+                        return "Physical size: 1920x1080"
+                    return "mCurrentFocus=Window{com.gtarcade.ioe.global}"
+
+                def screencap(self):
+                    return b"fake_png"
+
+            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+            frame[392:408, 600:950] = (0, 220, 0)  # Green progress line
+            ocr_box = [[580, 388], [720, 388], [720, 412], [580, 412]]
+            b_box = [[180, 388], [320, 388], [320, 412], [180, 412]]
+            fake_ocr = lambda _scr: ([(b_box, "Castle", 0.96), (ocr_box, "00:12:30", 0.95)], None)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with mock.patch.object(ta.cv2, "imdecode", return_value=frame):
+                    probe = ta.run_live_screen_probe(
+                        save_overlay=True,
+                        device=_FakeProbeDev(),
+                        ocr=fake_ocr,
+                        out_dir=tmpdir,
+                    )
+                self.assertTrue(probe["ok"])
+                self.assertTrue(probe["in_foreground"])
+                self.assertIn("Castle", probe["detected_buildings"])
+                self.assertIn(750, probe["green_timers_sec"])
+                self.assertTrue(os.path.exists(probe["overlay_path"]))
+
+        self.assertEqual(app.classify_log_line("[TESTER] Brain (PASS): 15 buildings"), "success")
+        self.assertEqual(app.classify_log_line("[TESTER] Brain (FAIL): bad score"), "error")
+        with mock.patch("runpy.run_path") as mock_run_path:
+            self.assertTrue(app.dispatch_worker_mode(["--worker-test-agent", "--mode", "dry"]))
+            mock_run_path.assert_called_once_with(app.TEST_AGENT_SCRIPT, run_name="__main__")
 
 
 # --- Strict Constraints Static Audit ---

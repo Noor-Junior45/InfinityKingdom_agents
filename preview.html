@@ -1524,10 +1524,16 @@
 
     function classifyLog(line) {
       const up = line.toUpperCase();
+      if (up.includes("[TESTER]")) {
+        if (up.includes("(FAIL)") || up.includes("ISSUES DETECTED")) return "error";
+        if (up.includes("(WARN)")) return "warning";
+        if (up.includes("(PASS)") || up.includes("ALL CHECKS PASSED")) return "success";
+        return "system";
+      }
       if (up.includes("[ERROR]") || up.includes("FAILED") || up.includes("EXCEPTION")) return "error";
       if (up.includes("[WARNING]") || up.includes("[WARN]") || up.includes("COOLDOWN")) return "warning";
-      if (up.includes("[LEARNED") || up.includes("UPGRADE STARTED") || up.includes("CONNECTED TO") || up.includes("READY")) return "success";
-      if (up.includes("[UI]") || up.includes("[ADB]") || up.includes("[SETUP]")) return "system";
+      if (up.includes("[LEARNED") || up.includes("[UNLOCKED]") || up.includes("[ADAPTIVE]") || up.includes("[VISION") || up.includes("[KNOWLEDGE]") || up.includes("UPGRADE STARTED") || up.includes("CONNECTED TO") || up.includes("READY")) return "success";
+      if (up.includes("[UI]") || up.includes("[ADB]") || up.includes("[SETUP]") || up.includes("[DEBUG") || up.includes("[DIAG]")) return "system";
       return "info";
     }
 

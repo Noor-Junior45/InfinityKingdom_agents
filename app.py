@@ -79,6 +79,7 @@ REQ_FILE = (
 BOT_SCRIPT = os.path.join(BASE_DIR, "bot.py")
 TEACH_SCRIPT = os.path.join(BASE_DIR, "teach_agent.py")
 LEARN_VIDEO_SCRIPT = os.path.join(BASE_DIR, "learn_from_video.py")
+TEST_AGENT_SCRIPT = os.path.join(BASE_DIR, "test_agent.py")
 IK_LOG = os.path.join(DATA_DIR, "ik_agent.log")
 TEACH_LOG = os.path.join(DATA_DIR, "teach_agent.log")
 BRAIN_FILE_PATH = os.path.join(DATA_DIR, "agent_brain.json")
@@ -235,6 +236,53 @@ def _runtime_deps_available() -> bool:
     )
 
 
+def reexec_with_venv_if_needed() -> bool:
+    """Re-launches app.py inside local venv when invoked from an external Python (e.g. system 3.14)."""
+    if is_frozen_bundle() or os.environ.get("IK_AGENT_VENV_REEXEC") == "1":
+        return False
+    if not os.path.exists(VENV_PYTHON):
+        return False
+
+    cur_exe = os.path.normcase(os.path.abspath(sys.executable))
+    venv_exes = {
+        os.path.normcase(os.path.abspath(VENV_PYTHON)),
+        os.path.normcase(os.path.abspath(VENV_PYTHONW)),
+    }
+    if cur_exe in venv_exes:
+        return False
+
+    probe_code = (
+        "import importlib.util, sys; "
+        "ok = (3, 10) <= sys.version_info[:2] <= (3, 12) or "
+        "all(importlib.util.find_spec(m) is not None "
+        "for m in ('cv2', 'numpy', 'ppadb', 'rapidocr_onnxruntime', 'psutil')); "
+        "sys.exit(0 if ok else 1)"
+    )
+    try:
+        probe = subprocess.run(
+            [VENV_PYTHON, "-c", probe_code],
+            capture_output=True,
+            creationflags=_no_window_flags(),
+        )
+    except OSError:
+        return False
+    if probe.returncode != 0:
+        return False
+
+    target_py = (
+        VENV_PYTHONW
+        if os.path.basename(cur_exe) == "pythonw.exe" and os.path.exists(VENV_PYTHONW)
+        else VENV_PYTHON
+    )
+    env = os.environ.copy()
+    env["IK_AGENT_VENV_REEXEC"] = "1"
+    try:
+        res = subprocess.run([target_py, os.path.abspath(__file__), *sys.argv[1:]], env=env)
+    except OSError:
+        return False
+    sys.exit(res.returncode)
+
+
 def enforce_supported_python_version() -> None:
     """Exits with a clear error if unsupported Python is used without pre-installed runtime deps."""
     ok, msg = check_python_version()
@@ -384,6 +432,7 @@ def build_bot_command(
     vision_model: str,
     reset_first: bool = False,
     frozen: bool | None = None,
+    debug: bool = False,
 ) -> list[str]:
     """Constructs the exact bot.py subprocess command line (source or standalone .exe)."""
     use_frozen = is_frozen_bundle() if frozen is None else frozen
@@ -394,6 +443,8 @@ def build_bot_command(
         cmd.extend(["--vision-model", sanitize_vision_model(vision_model)])
     else:
         cmd.append("--no-vision")
+    if debug:
+        cmd.append("--debug")
     return cmd
 
 
@@ -963,13 +1014,24 @@ def build_progress_rows(
 def classify_log_line(line: str) -> str:
     """Classifies a log line for semantic highlighting and level filtering."""
     upper = line.upper()
+    if "[TESTER]" in upper:
+        if "(FAIL)" in upper or "ISSUES DETECTED" in upper:
+            return "error"
+        if "(WARN)" in upper:
+            return "warning"
+        if "(PASS)" in upper or "ALL CHECKS PASSED" in upper:
+            return "success"
+        return "system"
     if any(tok in upper for tok in ("[ERROR]", "[CRITICAL]", "TRACEBACK", "EXCEPTION", "FAILED")):
         return "error"
     if any(tok in upper for tok in ("[WARNING]", "[WARN]", "COOLDOWN", "NO ACTIVE ADB")):
         return "warning"
-    if any(tok in upper for tok in ("[LEARNED", "UPGRADE STARTED", "CONNECTED TO", "READY", "SUCCESS")):
+    if any(
+        tok in upper
+        for tok in ("[LEARNED", "[UNLOCKED]", "[ADAPTIVE]", "[VISION", "[KNOWLEDGE]", "UPGRADE STARTED", "CONNECTED TO", "READY", "SUCCESS")
+    ):
         return "success"
-    if any(tok in upper for tok in ("[UI]", "[ADB]", "[SETUP]")):
+    if any(tok in upper for tok in ("[UI]", "[ADB]", "[SETUP]", "[DEBUG", "[DIAG]")):
         return "system"
     return "info"
 
@@ -1012,6 +1074,12 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         "use_vision": True,
         "vision_model": "moondream",
         "autoscroll": True,
+        "debug_mode": False,
+        "knowledge_capture": True,
+        "github_sync_enabled": False,
+        "github_repo": "Noor-Junior45/InfinityKingdom_agents",
+        "github_branch": "knowledge",
+        "github_token": "",
     }
     try:
         path = Path(config_path)
@@ -1026,6 +1094,12 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
             "use_vision": bool(raw.get("use_vision", True)),
             "vision_model": sanitize_vision_model(str(raw.get("vision_model", "moondream"))),
             "autoscroll": bool(raw.get("autoscroll", True)),
+            "debug_mode": bool(raw.get("debug_mode", False)),
+            "knowledge_capture": bool(raw.get("knowledge_capture", True)),
+            "github_sync_enabled": bool(raw.get("github_sync_enabled", False)),
+            "github_repo": str(raw.get("github_repo") or "Noor-Junior45/InfinityKingdom_agents").strip(),
+            "github_branch": str(raw.get("github_branch") or "knowledge").strip(),
+            "github_token": str(raw.get("github_token") or "").strip(),
         }
     except Exception:
         return defaults
@@ -1040,6 +1114,12 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
             "use_vision": bool(prefs.get("use_vision", True)),
             "vision_model": sanitize_vision_model(str(prefs.get("vision_model", "moondream"))),
             "autoscroll": bool(prefs.get("autoscroll", True)),
+            "debug_mode": bool(prefs.get("debug_mode", False)),
+            "knowledge_capture": bool(prefs.get("knowledge_capture", True)),
+            "github_sync_enabled": bool(prefs.get("github_sync_enabled", False)),
+            "github_repo": str(prefs.get("github_repo") or "Noor-Junior45/InfinityKingdom_agents").strip(),
+            "github_branch": str(prefs.get("github_branch") or "knowledge").strip(),
+            "github_token": str(prefs.get("github_token") or "").strip(),
         }
         cfg_parent = Path(config_path).parent
         cfg_parent.mkdir(parents=True, exist_ok=True)
@@ -1106,6 +1186,113 @@ def check_ollama_status(model: str = "moondream", timeout: float = 1.5) -> tuple
     if has_model:
         return True, f"Ollama online · '{target_model}' installed"
     return True, f"Ollama online · pull '{target_model}' with: ollama pull {target_model}"
+
+
+def inspect_template_health(templates_dir: str | None = None) -> dict[str, Any]:
+    """Audits bundled PNG templates for readability and 1920x1080 bounds."""
+    t_dir = templates_dir or os.path.join(BASE_DIR, "templates")
+    if not os.path.isdir(t_dir):
+        return {"total": 0, "oversized": [], "unreadable": [], "missing_dir": True}
+
+    oversized: list[str] = []
+    unreadable: list[str] = []
+    pngs = sorted(f for f in os.listdir(t_dir) if f.lower().endswith(".png"))
+    try:
+        import cv2  # type: ignore
+    except Exception:
+        cv2 = None
+
+    for fname in pngs:
+        fpath = os.path.join(t_dir, fname)
+        if cv2 is not None:
+            img = cv2.imread(fpath, cv2.IMREAD_COLOR)
+            if img is None:
+                unreadable.append(fname)
+                continue
+            h, w = img.shape[:2]
+            if w > 1920 or h > 1080:
+                oversized.append(f"{fname} ({w}x{h})")
+        elif os.path.getsize(fpath) <= 0:
+            unreadable.append(fname)
+
+    return {
+        "total": len(pngs),
+        "oversized": oversized,
+        "unreadable": unreadable,
+        "missing_dir": False,
+    }
+
+
+def run_system_diagnostics(adb_port: str = "5555", vision_model: str = "moondream") -> dict[str, Any]:
+    """Runs an end-to-end readiness & health check across runtime, templates, ADB, Ollama, and state."""
+    issues: list[str] = []
+    lines: list[str] = []
+    py_ver = ".".join(str(x) for x in sys.version_info[:3])
+    mode_lbl = "Frozen (.exe)" if is_frozen_bundle() else f"Python {py_ver}"
+    lines.append(f"[DIAG] Runtime: {mode_lbl} | Install: {INSTALL_DIR} | Data: {DATA_DIR}")
+
+    tpl_info = inspect_template_health()
+    if tpl_info["missing_dir"]:
+        issues.append("templates/ directory missing")
+        lines.append("[DIAG] Templates: MISSING directory")
+    else:
+        lines.append(f"[DIAG] Templates: {tpl_info['total']} PNGs checked")
+        if tpl_info["oversized"]:
+            msg = f"Oversized (>1920x1080): {', '.join(tpl_info['oversized'])}"
+            issues.append(msg)
+            lines.append(f"[WARNING] [DIAG] {msg}")
+        if tpl_info["unreadable"]:
+            msg = f"Unreadable templates: {', '.join(tpl_info['unreadable'])}"
+            issues.append(msg)
+            lines.append(f"[WARNING] [DIAG] {msg}")
+
+    snap = load_brain_safe()
+    if isinstance(snap, dict):
+        tel = snap.get("telemetry", {}) if isinstance(snap.get("telemetry"), dict) else {}
+        lines.append(
+            "[DIAG] Brain OK: "
+            f"{len(snap.get('building_scores', {}))} buildings, "
+            f"{len(snap.get('task_scores', {}))} tasks, "
+            f"{len(snap.get('active_timers', {}))} active timers, "
+            f"{len(snap.get('learned_events', []))} learned events, "
+            f"{len(snap.get('vision_memory', {}))} vision memories "
+            f"(recalls={tel.get('vision_recalls', 0)}, miss_cycles={tel.get('template_miss_cycles', 0)})"
+        )
+    else:
+        issues.append("Failed to load brain state via brain_lock")
+        lines.append("[WARNING] [DIAG] Could not read brain state via brain_lock.")
+
+    dbg_dir = os.path.join(DATA_DIR, "debug_captures")
+    dbg_count = (
+        len([f for f in os.listdir(dbg_dir) if f.endswith(".png")])
+        if os.path.isdir(dbg_dir)
+        else 0
+    )
+    lines.append(f"[DIAG] Debug snapshots stored: {dbg_count}")
+    try:
+        import knowledge_capture as _kc  # type: ignore
+
+        k_stats = _kc.get_knowledge_stats()
+        lines.append(
+            f"[DIAG] Knowledge Base: {k_stats['total']} crop(s) ({k_stats['unsynced']} pending GitHub sync)"
+        )
+    except Exception:
+        pass
+
+    adb_msg = try_auto_connect_adb(adb_port)
+    lines.append(f"[DIAG] ADB: {adb_msg.splitlines()[0] if adb_msg else 'No response'}")
+
+    ollama_ok, ollama_msg = check_ollama_status(vision_model)
+    lines.append(f"[DIAG] Ollama: {ollama_msg}")
+    if not ollama_ok:
+        issues.append("Ollama server not reachable (optional)")
+
+    return {
+        "issues": issues,
+        "lines": lines,
+        "template_health": tpl_info,
+        "debug_captures": dbg_count,
+    }
 
 
 def create_desktop_shortcut(desktop_dir: str | None = None) -> tuple[bool, str]:
@@ -1691,6 +1878,14 @@ class IKAgentDashboard:
         self.stats_sync_var = tk.StringVar(value="Waiting for sync...")
         self.priority_detail_var = tk.StringVar(value="Loading progress from agent_brain.json...")
         self.autoscroll_var = tk.BooleanVar(value=prefs["autoscroll"])
+        self.debug_mode_var = tk.BooleanVar(value=prefs.get("debug_mode", False))
+        self.knowledge_capture_var = tk.BooleanVar(value=prefs.get("knowledge_capture", True))
+        self.github_sync_var = tk.BooleanVar(value=prefs.get("github_sync_enabled", False))
+        self.github_repo_var = tk.StringVar(
+            value=str(prefs.get("github_repo") or "Noor-Junior45/InfinityKingdom_agents")
+        )
+        self.github_branch_var = tk.StringVar(value=str(prefs.get("github_branch") or "knowledge"))
+        self.github_token_var = tk.StringVar(value=str(prefs.get("github_token") or ""))
         self.stat_vars: dict[str, Any] = {
             key: tk.StringVar(value="0") for key, _ in STAT_DEFINITIONS
         }
@@ -1764,6 +1959,12 @@ class IKAgentDashboard:
                 "use_vision": self.use_vision_var.get(),
                 "vision_model": self.vision_model_var.get(),
                 "autoscroll": self.autoscroll_var.get(),
+                "debug_mode": self.debug_mode_var.get(),
+                "knowledge_capture": self.knowledge_capture_var.get(),
+                "github_sync_enabled": self.github_sync_var.get(),
+                "github_repo": self.github_repo_var.get(),
+                "github_branch": self.github_branch_var.get(),
+                "github_token": self.github_token_var.get(),
             }
         )
 
@@ -3036,15 +3237,15 @@ class IKAgentDashboard:
                     )
                 )
                 self._env_ready = True
+                self._request_brain_refresh(force=True)
                 port, _ = sanitize_adb_port(self.adb_port_var.get())
                 adb_msg = try_auto_connect_adb(port)
                 self._safe_after(0, lambda m=adb_msg: self._apply_adb_feedback(m))
-                self._refresh_ollama_vision_status(auto_select=True)
                 self._safe_after(
                     0,
                     lambda: self._set_badge("READY", THEME["success"], THEME["success_soft"]),
                 )
-                self._request_brain_refresh(force=True)
+                self._refresh_ollama_vision_status(auto_select=True)
             except Exception as e:
                 err_text = str(e)
                 self._safe_after(0, lambda err=err_text: self.append_log(f"[ERROR] Setup failed: {err}"))
@@ -3200,6 +3401,7 @@ class IKAgentDashboard:
                     use_vision=use_vision,
                     vision_model=vision_model,
                     reset_first=reset_first,
+                    debug=bool(self.debug_mode_var.get()),
                 )
                 flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
                 proc = subprocess.Popen(cmd, cwd=DATA_DIR, creationflags=flags)
@@ -3392,7 +3594,7 @@ class IKAgentDashboard:
         win = tk.Toplevel(self.root)
         self._setup_win = win
         win.title("IK-Agent — Desktop Setup & Diagnostics")
-        win.geometry("580x440")
+        win.geometry("610x635")
         win.resizable(False, False)
         win.configure(bg=THEME["bg_canvas"])
         win.transient(self.root)
@@ -3519,6 +3721,40 @@ class IKAgentDashboard:
             shortcut_var.set(msg)
             self.append_log(f"[UI] {msg}" if ok else f"[WARNING] {msg}")
 
+        diag_var = tk.StringVar(
+            value=f"Debug capture mode: {'ON (--debug)' if self.debug_mode_var.get() else 'OFF'}"
+        )
+
+        def toggle_debug_mode() -> None:
+            new_val = not bool(self.debug_mode_var.get())
+            self.debug_mode_var.set(new_val)
+            self._persist_ui_preferences()
+            state_lbl = "ON (--debug)" if new_val else "OFF"
+            diag_var.set(f"Debug capture mode: {state_lbl} (applies on next Start Bot)")
+            self.append_log(f"[UI] Debug Mode set to {state_lbl}.")
+
+        def run_full_diagnostics() -> None:
+            diag_var.set("Running diagnostics across templates, ADB, Ollama & brain...")
+            port_val, _ = sanitize_adb_port(self.adb_port_var.get())
+            model_val = sanitize_vision_model(self.vision_model_var.get())
+
+            def worker() -> None:
+                report = run_system_diagnostics(adb_port=port_val, vision_model=model_val)
+                issue_cnt = len(report["issues"])
+                summary = (
+                    f"Diagnostics complete: {issue_cnt} issue(s) | "
+                    f"Captures: {report['debug_captures']} | Check Live Logs"
+                )
+                self._safe_after(
+                    0,
+                    lambda s=summary, ls=report["lines"]: (
+                        diag_var.set(s),
+                        [self.append_log(line) for line in ls],
+                    ),
+                )
+
+            threading.Thread(target=worker, daemon=True).start()
+
         add_row("1. Python Virtual Environment (venv)", env_var, "Repair Env", run_repair_env)
         add_row(
             "2. BlueStacks Display Settings",
@@ -3526,6 +3762,199 @@ class IKAgentDashboard:
         )
         add_row("3. BlueStacks ADB Connection", adb_var, "Test ADB", run_test_adb)
         add_row("4. Local Ollama Vision (Optional)", ollama_var, "Check Ollama", run_check_ollama)
+        def _knowledge_label() -> str:
+            try:
+                import knowledge_capture as _kc  # type: ignore
+
+                st = _kc.get_knowledge_stats()
+                cnt_txt = f"{st['total']} local ({st['unsynced']} unsynced)"
+            except Exception:
+                cnt_txt = "0 local"
+            auto_txt = "Auto ON" if self.github_sync_var.get() else "Manual"
+            return f"Crops: {cnt_txt} | GitHub: {auto_txt} ({self.github_branch_var.get()})"
+
+        knowledge_var = tk.StringVar(value=_knowledge_label())
+
+        def run_github_sync() -> None:
+            knowledge_var.set("Uploading learned crops to GitHub...")
+            repo_val = self.github_repo_var.get().strip()
+            branch_val = self.github_branch_var.get().strip()
+            token_val = self.github_token_var.get().strip()
+
+            def worker() -> None:
+                try:
+                    import knowledge_capture as _kc  # type: ignore
+
+                    res = _kc.sync_knowledge_to_github(
+                        repo=repo_val,
+                        branch=branch_val,
+                        token=token_val or None,
+                        max_items=15,
+                    )
+                    msg = str(res.get("message") or "Sync done.")
+                    ok_sync = bool(res.get("ok"))
+                except Exception as exc:
+                    msg = f"GitHub sync error: {exc}"
+                    ok_sync = False
+
+                self._safe_after(
+                    0,
+                    lambda m=msg, ok=ok_sync: (
+                        knowledge_var.set(f"{_knowledge_label()} — {m[:48]}"),
+                        self.append_log(f"[KNOWLEDGE] {m}" if ok else f"[WARNING] {m}"),
+                    ),
+                )
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def open_github_config() -> None:
+            cfg_win = tk.Toplevel(win)
+            cfg_win.title("Knowledge Capture & GitHub Sync")
+            cfg_win.geometry("440x310")
+            cfg_win.resizable(False, False)
+            cfg_win.configure(bg=THEME["bg_canvas"])
+            cfg_win.transient(win)
+
+            frm = tk.Frame(cfg_win, bg=THEME["bg_canvas"], padx=16, pady=14)
+            frm.pack(fill=tk.BOTH, expand=True)
+
+            tk.Label(
+                frm,
+                text="Learned Photo Crop & GitHub Knowledge Sync",
+                font=(self.ui_font, 11, "bold"),
+                fg=THEME["text_primary"],
+                bg=THEME["bg_canvas"],
+                anchor="w",
+            ).pack(fill=tk.X, pady=(0, 8))
+
+            def add_field(lbl: str, var: Any, masked: bool = False) -> None:
+                tk.Label(
+                    frm,
+                    text=lbl,
+                    font=(self.ui_font, 8),
+                    fg=THEME["text_secondary"],
+                    bg=THEME["bg_canvas"],
+                    anchor="w",
+                ).pack(fill=tk.X)
+                tk.Entry(
+                    frm,
+                    textvariable=var,
+                    show="*" if masked else "",
+                    bg=THEME["bg_input"],
+                    fg=THEME["text_primary"],
+                    insertbackground=THEME["text_primary"],
+                    relief=tk.FLAT,
+                ).pack(fill=tk.X, pady=(2, 6))
+
+            add_field("GitHub Repo (owner/repo):", self.github_repo_var)
+            add_field("Target Branch (e.g. knowledge):", self.github_branch_var)
+            add_field("GitHub Token (or set IK_GITHUB_TOKEN env):", self.github_token_var, masked=True)
+
+            tog_row = tk.Frame(frm, bg=THEME["bg_canvas"], pady=4)
+            tog_row.pack(fill=tk.X)
+
+            cap_btn = RoundedButton(
+                tog_row,
+                text=f"Photo Crop: {'ON' if self.knowledge_capture_var.get() else 'OFF'}",
+                command=lambda: (
+                    self.knowledge_capture_var.set(not self.knowledge_capture_var.get()),
+                    cap_btn.configure(text=f"Photo Crop: {'ON' if self.knowledge_capture_var.get() else 'OFF'}"),
+                ),
+                bg=THEME["slate"],
+                hover_bg=THEME["slate_hover"],
+                press_bg=THEME["slate_press"],
+                border_color=THEME["slate_border"],
+                fg=THEME["text_primary"],
+                font=(self.ui_font, 8, "bold"),
+                width=124,
+                height=28,
+                radius=6,
+                parent_bg=THEME["bg_canvas"],
+            )
+            cap_btn.pack(side=tk.LEFT)
+
+            sync_btn = RoundedButton(
+                tog_row,
+                text=f"Auto-Sync GitHub: {'ON' if self.github_sync_var.get() else 'OFF'}",
+                command=lambda: (
+                    self.github_sync_var.set(not self.github_sync_var.get()),
+                    sync_btn.configure(text=f"Auto-Sync GitHub: {'ON' if self.github_sync_var.get() else 'OFF'}"),
+                ),
+                bg=THEME["slate"],
+                hover_bg=THEME["slate_hover"],
+                press_bg=THEME["slate_press"],
+                border_color=THEME["slate_border"],
+                fg=THEME["text_primary"],
+                font=(self.ui_font, 8, "bold"),
+                width=164,
+                height=28,
+                radius=6,
+                parent_bg=THEME["bg_canvas"],
+            )
+            sync_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+            def save_and_close() -> None:
+                self._persist_ui_preferences()
+                knowledge_var.set(_knowledge_label())
+                self.append_log(
+                    f"[KNOWLEDGE] Updated GitHub sync ({self.github_repo_var.get()}@{self.github_branch_var.get()}, "
+                    f"auto={'ON' if self.github_sync_var.get() else 'OFF'})."
+                )
+                cfg_win.destroy()
+
+            RoundedButton(
+                frm,
+                text="Save Settings",
+                command=save_and_close,
+                bg=THEME["blue"],
+                hover_bg=THEME["blue_hover"],
+                press_bg=THEME["blue_press"],
+                border_color=THEME["blue_border"],
+                fg="#FFFFFF",
+                font=(self.ui_font, 9, "bold"),
+                width=130,
+                height=32,
+                radius=7,
+                parent_bg=THEME["bg_canvas"],
+            ).pack(side=tk.RIGHT, pady=(8, 0))
+
+        add_row("5. Debug Mode & Diagnostics", diag_var, "Toggle Debug", toggle_debug_mode)
+        tester_var = tk.StringVar(value="Non-destructive template, brain, OCR & live ADB probe")
+
+        def run_tester_agent() -> None:
+            tester_var.set("Running Test Agent checks...")
+            port_val, _ = sanitize_adb_port(self.adb_port_var.get())
+            model_val = sanitize_vision_model(self.vision_model_var.get())
+
+            def worker() -> None:
+                try:
+                    import test_agent as _ta  # type: ignore
+
+                    rep = _ta.run_test_agent(
+                        mode="auto",
+                        adb_port=port_val,
+                        vision_model=model_val,
+                        test_vision=False,
+                        include_unit=False,
+                    )
+                    status_txt = "PASS — All checks passed (see Live Logs)" if rep["passed"] else "WARN/FAIL — Check Live Logs"
+                    lines = rep.get("lines", [])
+                except Exception as exc:
+                    status_txt = f"Tester error: {exc}"
+                    lines = [f"[TESTER] (FAIL): {exc}"]
+
+                self._safe_after(
+                    0,
+                    lambda s=status_txt, ls=lines: (
+                        tester_var.set(s),
+                        [self.append_log(line) for line in ls],
+                    ),
+                )
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        add_row("6. Knowledge Crops & GitHub Sync", knowledge_var, "Sync GitHub", run_github_sync)
+        add_row("7. Test Agent (Safe Live & Dry Probe)", tester_var, "Run Tester", run_tester_agent)
 
         footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=12)
         footer.pack(fill=tk.X)
@@ -3557,6 +3986,38 @@ class IKAgentDashboard:
             radius=7,
             parent_bg=THEME["bg_canvas"],
         ).pack(side=tk.LEFT)
+
+        RoundedButton(
+            btn_row,
+            text="Run Diagnostics",
+            command=run_full_diagnostics,
+            bg=THEME["sky"],
+            hover_bg=THEME["sky_hover"],
+            press_bg=THEME["sky_press"],
+            border_color=THEME["sky_border"],
+            fg="#FFFFFF",
+            font=(self.ui_font, 9, "bold"),
+            width=136,
+            height=34,
+            radius=7,
+            parent_bg=THEME["bg_canvas"],
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        RoundedButton(
+            btn_row,
+            text="GitHub Config",
+            command=open_github_config,
+            bg=THEME["slate"],
+            hover_bg=THEME["slate_hover"],
+            press_bg=THEME["slate_press"],
+            border_color=THEME["slate_border"],
+            fg=THEME["text_primary"],
+            font=(self.ui_font, 9, "bold"),
+            width=120,
+            height=34,
+            radius=7,
+            parent_bg=THEME["bg_canvas"],
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
         def close_modal(_evt: Any = None) -> None:
             self._setup_win = None
@@ -3618,7 +4079,13 @@ def dispatch_worker_mode(argv: list[str] | None = None) -> bool:
         return False
 
     mode = args[0]
-    if mode not in ("--worker-bot", "--worker-learner", "--worker-reset-brain", "--worker-learn-video"):
+    if mode not in (
+        "--worker-bot",
+        "--worker-learner",
+        "--worker-reset-brain",
+        "--worker-learn-video",
+        "--worker-test-agent",
+    ):
         return False
 
     if BASE_DIR not in sys.path:
@@ -3636,6 +4103,7 @@ def dispatch_worker_mode(argv: list[str] | None = None) -> bool:
         "--worker-bot": BOT_SCRIPT,
         "--worker-learner": TEACH_SCRIPT,
         "--worker-learn-video": LEARN_VIDEO_SCRIPT,
+        "--worker-test-agent": TEST_AGENT_SCRIPT,
     }
     script_path = script_map[mode]
     if not os.path.exists(script_path):
@@ -3648,6 +4116,7 @@ def dispatch_worker_mode(argv: list[str] | None = None) -> bool:
 
 def main() -> None:
     if not is_frozen_bundle():
+        reexec_with_venv_if_needed()
         enforce_supported_python_version()
     if dispatch_worker_mode():
         return

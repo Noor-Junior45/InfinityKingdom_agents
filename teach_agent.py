@@ -18,6 +18,10 @@ from brain_lock import (
     normalize_task_name,
     save_brain,
 )
+from knowledge_capture import (
+    capture_learned_knowledge_async,
+    read_github_sync_prefs,
+)
 
 GAME_PACKAGE = "com.gtarcade.ioe.global"
 DATA_DIR = get_data_dir()
@@ -137,6 +141,19 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
                 logger.info(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
             else:
                 logger.info(f"[LEARNED BUILDING] Distinct building '{building_name}' recorded.")
+            kc_prefs = read_github_sync_prefs()
+            if kc_prefs.get("knowledge_capture", True):
+                capture_learned_knowledge_async(
+                    screen,
+                    label=building_name,
+                    kind="building",
+                    note="Learned from your play (+2.5)",
+                    source="teach_agent",
+                    tap_point=(px, py),
+                    ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
+                    use_vision=True,
+                    auto_sync=kc_prefs.get("enabled", False),
+                )
             return
 
     nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
@@ -152,6 +169,19 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
             )
             new_score = updated["task_scores"].get(canonical_task, 0.0)
             logger.info(f"[LEARNED TASK] '{canonical_task}' at ({px}, {py}) -> Score: {new_score}")
+            kc_prefs = read_github_sync_prefs()
+            if kc_prefs.get("knowledge_capture", True):
+                capture_learned_knowledge_async(
+                    screen,
+                    label=canonical_task,
+                    kind="task",
+                    note="Learned from your play (+1.0)",
+                    source="teach_agent",
+                    tap_point=(px, py),
+                    ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
+                    use_vision=True,
+                    auto_sync=kc_prefs.get("enabled", False),
+                )
 
 
 def _tap_worker() -> None:

@@ -39,3 +39,11 @@ Thumbs.db
 public/assets/aistudio/
 public/assets/aistudio/*
 .playwright-cli/
+
+# Runtime debug captures (PNG + JSON)
+debug_captures/
+debug_captures/**
+
+# Local device knowledge captures
+knowledge_base/
+knowledge_base/**

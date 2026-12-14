@@ -11,6 +11,8 @@ datas = [
     ("brain_lock.py", "."),
     ("teach_agent.py", "."),
     ("learn_from_video.py", "."),
+    ("knowledge_capture.py", "."),
+    ("test_agent.py", "."),
     ("agent_brain.default.json", "."),
     ("templates", "templates"),
     ("assets", "assets"),

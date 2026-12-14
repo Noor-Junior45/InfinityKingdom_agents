@@ -74,7 +74,7 @@ jobs:
         shell: pwsh
         run: |
           $outDir = "dist\IK-Agent"
-          Copy-Item -Path "bot.py", "brain_lock.py", "teach_agent.py", "learn_from_video.py", "agent_brain.default.json", "README.md" -Destination $outDir -Force
+          Copy-Item -Path "bot.py", "brain_lock.py", "teach_agent.py", "learn_from_video.py", "knowledge_capture.py", "test_agent.py", "agent_brain.default.json", "README.md" -Destination $outDir -Force
           Copy-Item -Path "templates" -Destination "$outDir\templates" -Recurse -Force
           Copy-Item -Path "assets" -Destination "$outDir\assets" -Recurse -Force
 

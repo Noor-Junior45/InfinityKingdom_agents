@@ -22,6 +22,10 @@ from brain_lock import (
     reset_brain,
     save_brain,
 )
+from knowledge_capture import (
+    capture_learned_knowledge_async,
+    read_github_sync_prefs,
+)
 
 # --- Configuration & Base Resolution Constants (1920x1080) ---
 GAME_PACKAGE = "com.gtarcade.ioe.global"
@@ -31,6 +35,9 @@ BUNDLE_DIR = get_bundle_dir()
 DATA_DIR = get_data_dir()
 LOG_FILE = os.path.join(DATA_DIR, "ik_agent.log")
 BOT_PID_FILE = os.path.join(DATA_DIR, "bot.pid")
+DEBUG_DIR = os.path.join(DATA_DIR, "debug_captures")
+MAX_DEBUG_CAPTURES = 20
+DECAY_INTERVAL_CYCLES = 25
 BLOCKED_COOLDOWN_SECONDS = 30 * 60
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 
@@ -75,7 +82,11 @@ class IKAutomationAgent:
         port: int = 5037,
         vision_model: str = "moondream",
         use_vision: bool = True,
+        debug: bool = False,
     ):
+        self.debug = bool(debug or os.environ.get("IK_DEBUG") == "1")
+        if self.debug:
+            logger.setLevel(logging.DEBUG)
         self.ocr = RapidOCR()
         self.brain = load_brain()
         self.template_cache: dict[str, np.ndarray] = {}
@@ -96,7 +107,8 @@ class IKAutomationAgent:
         self._verify_resolution()
         logger.info(
             f"Connected to {self.device.serial} ({self.screen_w}x{self.screen_h}) - "
-            f"Agent Ready (Ollama Vision: {'ON [' + self.vision_model + ']' if self.use_vision else 'OFF'})."
+            f"Agent Ready (Ollama Vision: {'ON [' + self.vision_model + ']' if self.use_vision else 'OFF'}"
+            f"{', Debug: ON' if self.debug else ''})."
         )
 
     def _verify_resolution(self) -> None:
@@ -281,6 +293,145 @@ class IKAutomationAgent:
                 return True
         return False
 
+    def get_top_template_matches(
+        self, screen: np.ndarray | None, top_n: int = 5
+    ) -> list[tuple[str, float, int, int]]:
+        """Scores all bundled templates against screen for debug diagnostics."""
+        if screen is None:
+            return []
+        tpl_dir = os.path.join(BUNDLE_DIR, "templates")
+        if not os.path.isdir(tpl_dir):
+            return []
+        scores: list[tuple[str, float, int, int]] = []
+        for fname in sorted(os.listdir(tpl_dir)):
+            if not fname.lower().endswith(".png"):
+                continue
+            rel_path = f"templates/{fname}"
+            tpl = self._get_template(rel_path)
+            if tpl is None or screen.shape[0] < tpl.shape[0] or screen.shape[1] < tpl.shape[1]:
+                continue
+            res = cv2.matchTemplate(screen, tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            cx = int(max_loc[0] + tpl.shape[1] // 2)
+            cy = int(max_loc[1] + tpl.shape[0] // 2)
+            scores.append((fname, round(float(max_val), 3), cx, cy))
+        scores.sort(key=lambda item: item[1], reverse=True)
+        return scores[: max(1, int(top_n))]
+
+    def save_debug_snapshot(
+        self,
+        screen: np.ndarray | None,
+        ocr_items: list[tuple[str, str, int, int]] | None,
+        reason: str,
+        tap_point: tuple[int, int] | None = None,
+        extra: dict | None = None,
+    ) -> str | None:
+        """Saves an annotated debug PNG + JSON metadata into debug_captures/ (auto-pruned)."""
+        if screen is None:
+            return None
+        try:
+            os.makedirs(DEBUG_DIR, exist_ok=True)
+            safe_reason = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(reason or "snapshot")).strip("_")[:40] or "snapshot"
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            stem = f"{safe_reason}_{stamp}"
+            png_path = os.path.join(DEBUG_DIR, f"{stem}.png")
+            json_path = os.path.join(DEBUG_DIR, f"{stem}.json")
+
+            annotated = screen.copy()
+            for _, raw, cx, cy in (ocr_items or [])[:60]:
+                cv2.circle(annotated, (int(cx), int(cy)), 4, (0, 220, 90), -1)
+                cv2.putText(
+                    annotated,
+                    str(raw)[:26],
+                    (max(4, int(cx) - 40), max(16, int(cy) - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (0, 255, 120),
+                    1,
+                    cv2.LINE_AA,
+                )
+            if tap_point is not None:
+                tx, ty = int(tap_point[0]), int(tap_point[1])
+                cv2.drawMarker(annotated, (tx, ty), (0, 0, 255), cv2.MARKER_CROSS, 26, 2)
+
+            cv2.imwrite(png_path, annotated)
+            payload = {
+                "timestamp": stamp,
+                "reason": safe_reason,
+                "tap_point": list(tap_point) if tap_point else None,
+                "top_templates": [
+                    {"name": n, "conf": c, "x": x, "y": y}
+                    for n, c, x, y in self.get_top_template_matches(screen, top_n=5)
+                ],
+                "ocr_items": [
+                    {"clean": cl, "raw": rw, "x": int(cx), "y": int(cy)}
+                    for cl, rw, cx, cy in (ocr_items or [])[:80]
+                ],
+                "extra": extra or {},
+            }
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+
+            # Prune old captures beyond MAX_DEBUG_CAPTURES pairs
+            pngs = sorted(
+                (os.path.join(DEBUG_DIR, p) for p in os.listdir(DEBUG_DIR) if p.endswith(".png")),
+                key=os.path.getmtime,
+            )
+            while len(pngs) > MAX_DEBUG_CAPTURES:
+                old_png = pngs.pop(0)
+                old_json = os.path.splitext(old_png)[0] + ".json"
+                for victim in (old_png, old_json):
+                    try:
+                        if os.path.exists(victim):
+                            os.remove(victim)
+                    except OSError:
+                        pass
+
+            logger.info(f"[DEBUG] Saved snapshot: {os.path.basename(png_path)}")
+            return png_path
+        except Exception as exc:
+            logger.debug(f"[DEBUG] Snapshot write skipped: {exc}")
+            return None
+
+    @staticmethod
+    def _is_placeholder_text(val: object) -> bool:
+        if val is None:
+            return True
+        s = str(val).strip()
+        if not s or s.lower() in ("null", "none", "n/a", "short description", "text or null"):
+            return True
+        return bool(re.match(r"^<.*>$", s) or s.startswith("</"))
+
+    def _sanitize_vision_response(self, parsed: dict | None) -> dict | None:
+        if not isinstance(parsed, dict):
+            return None
+        screen_state = parsed.get("screen_state")
+        clean_state = "" if self._is_placeholder_text(screen_state) else str(screen_state).strip()[:80]
+        raw_action = str(parsed.get("action") or "").strip().lower()
+        action = "tap" if raw_action == "tap" else "none"
+        raw_btn = parsed.get("button_text")
+        btn_text = None if self._is_placeholder_text(raw_btn) else str(raw_btn).strip()[:48]
+
+        rx, ry = parsed.get("x"), parsed.get("y")
+        scaled_x = scaled_y = None
+        if isinstance(rx, (int, float)) and isinstance(ry, (int, float)):
+            if 0 <= float(rx) <= 960 and 0 <= float(ry) <= 540:
+                scaled_x = int((float(rx) / 960.0) * self.screen_w)
+                scaled_y = int((float(ry) / 540.0) * self.screen_h)
+
+        if not btn_text and (scaled_x is None or scaled_y is None):
+            return None
+
+        out = {
+            "screen_state": clean_state or "Unknown popup",
+            "action": "tap" if (action == "tap" or btn_text or scaled_x is not None) else "none",
+            "button_text": btn_text,
+        }
+        if scaled_x is not None and scaled_y is not None:
+            out["scaled_x"] = scaled_x
+            out["scaled_y"] = scaled_y
+        return out
+
     def ask_ollama_vision(self, screen: np.ndarray, instruction: str) -> dict | None:
         """Queries local Ollama VLM on a 960x540 resized frame and scales coordinates back to 1920x1080."""
         if not self.use_vision or screen is None:
@@ -295,8 +446,9 @@ class IKAutomationAgent:
         prompt = (
             "You are inspecting a 960x540 screenshot of the mobile game Infinity Kingdom. "
             f"{instruction} "
-            'Respond ONLY with raw JSON: {"screen_state": "<short description>", '
-            '"action": "<tap|none>", "x": <0-960 or null>, "y": <0-540 or null>, "button_text": "<text or null>"}'
+            'Return ONLY valid JSON with real values (do NOT copy placeholder words). '
+            'Keys: "screen_state" (brief string), "action" ("tap" or "none"), '
+            '"x" (integer 0-960 or null), "y" (integer 0-540 or null), "button_text" (exact visible label or null).'
         )
 
         payload = json.dumps({
@@ -318,11 +470,10 @@ class IKAutomationAgent:
                 if not match:
                     return None
                 parsed = json.loads(match.group(0))
-                # Scale coordinates from 960x540 back to native screen resolution
-                if isinstance(parsed.get("x"), (int, float)) and isinstance(parsed.get("y"), (int, float)):
-                    parsed["scaled_x"] = int((parsed["x"] / 960.0) * self.screen_w)
-                    parsed["scaled_y"] = int((parsed["y"] / 540.0) * self.screen_h)
-                return parsed
+                cleaned = self._sanitize_vision_response(parsed)
+                if cleaned is None:
+                    logger.debug(f"[VISION] Rejected placeholder/empty VLM reply: {raw_reply[:160]}")
+                return cleaned
         except Exception as e:
             logger.warning(f"[VISION] Ollama request skipped/unavailable: {e}")
             return None
@@ -714,39 +865,47 @@ class IKAutomationAgent:
                 break
         return " | ".join(tokens)[:80]
 
-    def _try_vision_memory(self, ocr_items: list[tuple[str, str, int, int]]) -> bool:
-        """Recalls a previously learned Ollama Vision recovery action from agent_brain.json."""
+    def _try_vision_memory(self, ocr_items: list[tuple[str, str, int, int]]) -> str | None:
+        """Recalls a previously learned Vision recovery action; returns matched key if tapped."""
         v_mem = (self.brain or {}).get("vision_memory", {})
         if not isinstance(v_mem, dict) or not v_mem:
-            return False
+            return None
         sig = self._ocr_screen_signature(ocr_items)
         entry = v_mem.get(sig) if sig else None
         if not isinstance(entry, dict):
-            # Fallback: match any remembered screen whose button_text is visible on current OCR
             for cand_key, candidate in v_mem.items():
                 if not isinstance(candidate, dict):
                     continue
                 btn_txt = candidate.get("button_text")
                 if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
-                    self.brain = save_brain(vision_memory_update={cand_key: candidate})
+                    self.brain = save_brain(
+                        vision_memory_update={cand_key: candidate},
+                        telemetry_deltas={"vision_recalls": 1},
+                    )
                     logger.info(f"[VISION BRAIN] Recalled learned button '{btn_txt}' from vision_memory.")
-                    return True
-            return False
+                    return cand_key
+            return None
 
         btn_txt = entry.get("button_text")
         if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
-            self.brain = save_brain(vision_memory_update={sig: entry})
+            self.brain = save_brain(
+                vision_memory_update={sig: entry},
+                telemetry_deltas={"vision_recalls": 1},
+            )
             logger.info(f"[VISION BRAIN] Recalled '{btn_txt}' for screen '{sig}'.")
-            return True
+            return sig
         sx, sy = entry.get("x"), entry.get("y")
         if isinstance(sx, (int, float)) and isinstance(sy, (int, float)):
             ix, iy = int(sx), int(sy)
             if 0 <= ix < self.screen_w and 0 <= iy < self.screen_h:
                 self.tap_point(ix, iy)
-                self.brain = save_brain(vision_memory_update={sig: entry})
+                self.brain = save_brain(
+                    vision_memory_update={sig: entry},
+                    telemetry_deltas={"vision_recalls": 1},
+                )
                 logger.info(f"[VISION BRAIN] Recalled tap ({ix}, {iy}) for screen '{sig}'.")
-                return True
-        return False
+                return sig
+        return None
 
     def _remember_vision_recovery(
         self, ocr_items: list[tuple[str, str, int, int]], vision: dict
@@ -785,9 +944,28 @@ class IKAutomationAgent:
                 time.sleep(1.0)
                 continue
 
+            if attempt == 0:
+                top_tpls = self.get_top_template_matches(screen, top_n=5)
+                if top_tpls:
+                    logger.info(
+                        "[DEBUG TEMPLATES] "
+                        + ", ".join(f"{n}={c:.2f}" for n, c, _, _ in top_tpls)
+                    )
+                if getattr(self, "debug", False):
+                    self.save_debug_snapshot(screen, ocr_items, reason="recover_to_city")
+
             # Recall previously learned Vision recovery from agent_brain.json before calling Ollama
-            if self._try_vision_memory(ocr_items):
+            prev_sig = self._ocr_screen_signature(ocr_items)
+            recalled_key = self._try_vision_memory(ocr_items)
+            if recalled_key:
                 time.sleep(1.2)
+                _, after_ocr = self.capture_state()
+                if prev_sig and self._ocr_screen_signature(after_ocr) == prev_sig:
+                    self.brain = save_brain(
+                        vision_memory_update={recalled_key: {"_outcome": "failure"}},
+                        telemetry_deltas={"vision_failures": 1},
+                    )
+                    logger.info(f"[VISION BRAIN] Recalled tap did not clear '{recalled_key}'; recorded failure.")
                 continue
 
             # Ask Ollama Vision what is blocking the screen and where to tap to close/return
@@ -805,6 +983,19 @@ class IKAutomationAgent:
                 btn_txt = vision.get("button_text")
                 if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
                     self._remember_vision_recovery(ocr_items, vision)
+                    if read_github_sync_prefs().get("knowledge_capture", True):
+                        capture_learned_knowledge_async(
+                            screen,
+                            label=str(vision.get("screen_state") or btn_txt),
+                            kind="vision_recovery",
+                            note=f"Dismiss via '{btn_txt}'",
+                            source="bot_vision",
+                            tap_point=(vision.get("scaled_x"), vision.get("scaled_y")) if "scaled_x" in vision else None,
+                            ocr_items=ocr_items,
+                            vision_model=self.vision_model,
+                            use_vision=self.use_vision,
+                            auto_sync=read_github_sync_prefs().get("enabled", False),
+                        )
                     time.sleep(1.2)
                     continue
                 if vision.get("action") == "tap" and "scaled_x" in vision and "scaled_y" in vision:
@@ -812,6 +1003,19 @@ class IKAutomationAgent:
                     if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
                         self.tap_point(sx, sy)
                         self._remember_vision_recovery(ocr_items, vision)
+                        if read_github_sync_prefs().get("knowledge_capture", True):
+                            capture_learned_knowledge_async(
+                                screen,
+                                label=str(vision.get("screen_state") or "Popup"),
+                                kind="vision_recovery",
+                                note=f"Dismiss tap ({sx}, {sy})",
+                                source="bot_vision",
+                                tap_point=(sx, sy),
+                                ocr_items=ocr_items,
+                                vision_model=self.vision_model,
+                                use_vision=self.use_vision,
+                                auto_sync=read_github_sync_prefs().get("enabled", False),
+                            )
                         logger.info(f"[VISION TAP] Tapped ({sx}, {sy}) suggested by {self.vision_model}.")
                         time.sleep(1.2)
                         continue
@@ -836,6 +1040,23 @@ class IKAutomationAgent:
         if helped:
             self.brain = save_brain(task_deltas={"Alliance Help": 0.5})
         time.sleep(0.6)
+
+    @staticmethod
+    def compute_effective_building_priority(b_name: str, brain: dict | None) -> float:
+        """Adds bounded prerequisite-chain boost when high-priority buildings depend on b_name."""
+        if not isinstance(brain, dict):
+            return 0.0
+        scores = brain.get("building_scores", {})
+        base = float(scores.get(b_name, 0.0))
+        prereqs_map = brain.get("prerequisites", {})
+        dep_bonus = 0.0
+        if isinstance(prereqs_map, dict):
+            for dependent, req_list in prereqs_map.items():
+                if dependent == b_name or not isinstance(req_list, list):
+                    continue
+                if b_name in req_list and float(scores.get(dependent, 0.0)) >= 7.0:
+                    dep_bonus += 0.5
+        return round(min(12.0, base + min(2.0, dep_bonus)), 2)
 
     def check_buildings(self, city_screen: np.ndarray) -> int | None:
         logger.info("--- 2. Checking Building Management (RL Agent) ---")
@@ -897,9 +1118,10 @@ class IKAutomationAgent:
                         attempted_on_page.add(b_name)
                         continue
 
-                    score = self.brain["building_scores"].get(b_name, 0.0)
-                    if score <= -3.0 and random.random() > 0.15:
-                        logger.info(f"[SKIP] '{b_name}' (score: {score})")
+                    base_score = self.brain["building_scores"].get(b_name, 0.0)
+                    score = self.compute_effective_building_priority(b_name, self.brain)
+                    if base_score <= -3.0 and random.random() > 0.15:
+                        logger.info(f"[SKIP] '{b_name}' (score: {base_score})")
                         attempted_on_page.add(b_name)
                         continue
 
@@ -947,16 +1169,40 @@ class IKAutomationAgent:
                         observed_idle_buildings.discard(b_name)
                         if shortest_timer is None or verified_timer < shortest_timer:
                             shortest_timer = verified_timer
+                    unlocked_deps = {
+                        dep: 0.0
+                        for dep, reqs in (self.brain.get("prerequisites", {}) or {}).items()
+                        if isinstance(reqs, list) and b_name in reqs and dep in (self.brain.get("cooldowns", {}) or {})
+                    }
                     self.brain = save_brain(
                         building_deltas={b_name: 1.5},
                         stat_deltas={"upgrades_started": 1},
+                        cooldowns_update=unlocked_deps or None,
                         active_timers_update=timer_update,
                         learned_events_append=[
                             {"name": b_name, "kind": "building", "note": "Upgrade verified (+1.5)"}
                         ],
                     )
+                    if unlocked_deps:
+                        logger.info(
+                            f"[UNLOCKED] '{b_name}' upgraded -> cleared cooldowns for dependents: {sorted(unlocked_deps)}"
+                        )
                     new_score = self.brain["building_scores"].get(b_name, score)
                     logger.info(f"[REWARD] Verified upgrade for '{b_name}'! New score: {new_score}")
+                    kc_prefs = read_github_sync_prefs()
+                    if kc_prefs.get("knowledge_capture", True):
+                        capture_learned_knowledge_async(
+                            after_screen,
+                            label=b_name,
+                            kind="building",
+                            note="Upgrade verified (+1.5)",
+                            source="bot",
+                            tap_point=(ux, uy),
+                            ocr_items=after_ocr,
+                            vision_model=self.vision_model,
+                            use_vision=self.use_vision,
+                            auto_sync=kc_prefs.get("enabled", False),
+                        )
                     time.sleep(0.8)
                     help_screen, help_ocr = self.capture_state()
                     help_btns = self.find_all_matches(help_screen, "templates/upgrade_btn.png")
@@ -987,6 +1233,20 @@ class IKAutomationAgent:
                     logger.info(
                         f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m (score unchanged: {score})."
                     )
+                    if learned_prereqs:
+                        kc_prefs = read_github_sync_prefs()
+                        if kc_prefs.get("knowledge_capture", True):
+                            capture_learned_knowledge_async(
+                                after_screen,
+                                label=learned_prereqs[0]["name"],
+                                kind="building",
+                                note=learned_prereqs[0]["note"],
+                                source="bot_prereq",
+                                ocr_items=after_ocr,
+                                vision_model=self.vision_model,
+                                use_vision=self.use_vision,
+                                auto_sync=kc_prefs.get("enabled", False),
+                            )
                     self.find_and_tap(after_screen, "templates/close_btn.png")
                     time.sleep(1.0)
 
@@ -1001,6 +1261,14 @@ class IKAutomationAgent:
                         break
 
                 else:
+                    if getattr(self, "debug", False):
+                        self.save_debug_snapshot(
+                            after_screen,
+                            after_ocr,
+                            reason=f"no_effect_{b_name}",
+                            tap_point=(ux, uy),
+                            extra={"building": b_name, "priority": score},
+                        )
                     self.brain = save_brain(building_deltas={b_name: -1.5})
                     new_score = self.brain["building_scores"].get(b_name, score)
                     logger.info(f"[PENALTY] Tap had no effect on '{b_name}'. Score -> {new_score}")
@@ -1316,7 +1584,12 @@ class IKAutomationAgent:
                     continue
 
                 self.any_template_matched_this_cycle = False
-                self.brain = save_brain(stat_deltas={"cycles": 1})
+                cur_cycles = int((self.brain or {}).get("stats", {}).get("cycles", 0)) + 1
+                last_decay = int((self.brain or {}).get("telemetry", {}).get("last_decay_cycle", 0))
+                do_decay = (cur_cycles - last_decay) >= DECAY_INTERVAL_CYCLES
+                self.brain = save_brain(stat_deltas={"cycles": 1}, apply_decay=do_decay)
+                if do_decay:
+                    logger.info(f"[ADAPTIVE] Applied periodic score decay toward defaults (cycle {cur_cycles}).")
 
                 city_screen, city_ocr = self.capture_state()
                 self.clear_popups(city_screen, city_ocr)
@@ -1343,6 +1616,7 @@ class IKAutomationAgent:
                     self.consecutive_idle_cycles = 0
                 else:
                     self.consecutive_idle_cycles += 1
+                    self.brain = save_brain(telemetry_deltas={"template_miss_cycles": 1})
                     logger.warning(
                         f"No known templates matched this cycle ({self.consecutive_idle_cycles}/1) — invoking Vision recovery immediately..."
                     )
@@ -1390,6 +1664,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Disable Ollama Vision fallback.",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable verbose debug logging and diagnostic screen captures.",
+    )
     args = parser.parse_args()
 
     if args.reset_brain:
@@ -1399,5 +1678,6 @@ if __name__ == "__main__":
     agent = IKAutomationAgent(
         vision_model=args.vision_model,
         use_vision=not args.no_vision,
+        debug=args.debug,
     )
     agent.run()

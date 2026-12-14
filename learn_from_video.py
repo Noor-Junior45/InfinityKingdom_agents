@@ -18,6 +18,10 @@ from brain_lock import (
     normalize_task_name,
     save_brain,
 )
+from knowledge_capture import (
+    capture_learned_knowledge_async,
+    read_github_sync_prefs,
+)
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 
@@ -126,6 +130,18 @@ def learn_from_video(video_path: str, model: str = "moondream", sample_seconds: 
             b_norm, t_norm, _ = apply_video_insight(insight)
             if b_norm or t_norm:
                 learned_count += 1
+                kc_prefs = read_github_sync_prefs()
+                if kc_prefs.get("knowledge_capture", True):
+                    capture_learned_knowledge_async(
+                        frame,
+                        label=b_norm or t_norm,
+                        kind="building" if b_norm else "task",
+                        note=str((insight or {}).get("reason") or "Learned from video"),
+                        source="learn_from_video",
+                        vision_model=model,
+                        use_vision=True,
+                        auto_sync=kc_prefs.get("enabled", False),
+                    )
                 print(
                     f"[Frame {frame_idx}] Learned -> Building: {b_norm}, Task: {t_norm} "
                     f"({(insight or {}).get('reason', '')})"
