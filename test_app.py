@@ -292,11 +292,31 @@ def _make_fake_tk_modules():
         Toplevel=lambda _parent=None: _FakeRoot(),
         PhotoImage=lambda **_kw: object(),
     )
+    class _FakeCombobox(_FakeWidget):
+        def get(self):
+            var = self.config.get("textvariable")
+            return var.get() if var is not None else self.config.get("value", "")
+
+        def set(self, val):
+            var = self.config.get("textvariable")
+            if var is not None:
+                var.set(val)
+            else:
+                self.config["value"] = val
+
+        def trigger_select(self, val):
+            self.set(val)
+            cb = self.bindings.get("<<ComboboxSelected>>")
+            if cb:
+                cb(types.SimpleNamespace(widget=self))
+
     fake_ttk = types.SimpleNamespace(
         Style=_FakeStyle,
         PanedWindow=_FakeWidget,
         Treeview=_FakeTreeview,
         Scrollbar=_FakeWidget,
+        Combobox=_FakeCombobox,
+        Notebook=_FakeWidget,
     )
     fake_msgbox = types.SimpleNamespace(askyesno=lambda *_a, **_kw: True)
     return fake_tk, fake_ttk, fake_msgbox
@@ -1017,6 +1037,7 @@ class TestPureHelpers(unittest.TestCase):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import brain_lock
+            import game_state
             import teach_agent
 
             import numpy as _np
@@ -1037,9 +1058,14 @@ class TestPureHelpers(unittest.TestCase):
                 tmp_brain = os.path.join(tmpdir, "agent_brain.json")
                 tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
                 tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                tmp_db = os.path.join(tmpdir, "game_state.db")
                 with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
                     brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
                 ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    game_state, "DATA_DIR", tmpdir
+                ), mock.patch.object(
+                    game_state, "DB_FILE", tmp_db
+                ), mock.patch.object(
                     teach_agent, "capture_learned_knowledge_async"
                 ):
                     dev = _FakeDevice()
@@ -1340,6 +1366,1760 @@ class TestPureHelpers(unittest.TestCase):
             self.assertTrue(app.dispatch_worker_mode(["--worker-test-agent", "--mode", "dry"]))
             mock_run_path.assert_called_once_with(app.TEST_AGENT_SCRIPT, run_name="__main__")
 
+
+    def test_knowledge_capture_false_skips_capture_and_prefs(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+            import knowledge_capture as kc
+            import numpy as _np
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    json.dump({"knowledge_capture": False, "github_sync_enabled": False}, f)
+
+                with mock.patch.object(kc, "DATA_DIR", tmpdir):
+                    prefs = kc.read_github_sync_prefs()
+                    self.assertFalse(prefs["knowledge_capture"])
+
+                agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                agent.screen_w = 1920
+                agent.screen_h = 1080
+                agent.vision_model = "moondream"
+                agent.use_vision = True
+                agent.debug = False
+                agent.template_cache = {}
+                agent.brain = {
+                    "building_scores": {"Castle": 10.0, "Wall": 8.5},
+                    "task_scores": {"Alliance Help": 10.0},
+                    "prerequisites": {},
+                    "cooldowns": {},
+                    "active_timers": {},
+                    "learned_events": [],
+                    "vision_memory": {},
+                }
+
+                frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+                vision_reply = {
+                    "screen_state": "Promo Popup",
+                    "action": "tap",
+                    "button_text": "Dismiss",
+                    "scaled_x": 1500,
+                    "scaled_y": 200,
+                }
+                ocr_items = [("Promo Popup", "Promo Popup", 960, 200), ("Dismiss", "Dismiss", 1500, 200)]
+
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    kc, "DATA_DIR", tmpdir
+                ), mock.patch.object(
+                    agent, "capture_state", return_value=(frame, ocr_items)
+                ), mock.patch.object(
+                    agent, "find_and_tap", return_value=False
+                ), mock.patch.object(
+                    agent, "get_top_template_matches", return_value=[]
+                ), mock.patch.object(
+                    agent, "_try_vision_memory", return_value=None
+                ), mock.patch.object(
+                    agent, "ask_ollama_vision", return_value=vision_reply
+                ), mock.patch.object(
+                    agent, "tap_text_ocr", return_value=True
+                ), mock.patch.object(
+                    bot, "capture_learned_knowledge_async"
+                ) as mock_async_cap, mock.patch.object(
+                    kc, "capture_learned_knowledge"
+                ) as mock_sync_cap, mock.patch("time.sleep"):
+                    agent.recover_to_city()
+                    mock_async_cap.assert_not_called()
+                    mock_sync_cap.assert_not_called()
+
+    def test_evaluate_upgrade_tap_prioritizes_verified_and_popup_region(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import numpy as _np
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.template_cache = {}
+            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+            frame[410:426, 620:960] = (0, 220, 0)  # Green progress line
+
+            before_ocr = [("Castle", "Castle", 300, 400)]
+            before_btns = [(1700, 400)]
+            # Case 1: Active HH:MM:SS timer + disappeared Upgrade button MUST return 'verified'
+            # even if close_btn matches on screen and 'Speedups' text sits outside popup_modal (x=1710 > 0.85*1920)
+            after_ocr_ver = [
+                ("Castle", "Castle", 300, 400),
+                ("", "00:45:00", 740, 418),
+                ("Speedups", "Speedups", 1710, 400),
+                ("Temporary Builders Left", "Temporary Builders Left", 180, 110),
+            ]
+            with mock.patch.object(agent, "capture_state", return_value=(frame, after_ocr_ver)), mock.patch.object(
+                agent,
+                "find_all_matches",
+                side_effect=lambda _scr, tpl: [] if "upgrade_btn" in tpl else [(1718, 110)],
+            ):
+                outcome, _, _ = agent._evaluate_upgrade_tap(frame, before_ocr, before_btns, 400)
+            self.assertEqual(outcome, "verified")
+
+            # Case 2: No verified upgrade & 'builder'/'speed up' OUTSIDE popup_modal -> 'no_effect'
+            after_ocr_no = [
+                ("Castle", "Castle", 300, 400),
+                ("Speedups", "Speedups", 1710, 400),
+                ("Temporary Builders Left", "Temporary Builders Left", 180, 110),
+            ]
+            with mock.patch.object(agent, "capture_state", return_value=(frame, after_ocr_no)), mock.patch.object(
+                agent,
+                "find_all_matches",
+                side_effect=lambda _scr, tpl: [(1700, 400)] if "upgrade_btn" in tpl else [],
+            ):
+                outcome2, _, _ = agent._evaluate_upgrade_tap(frame, before_ocr, before_btns, 400)
+            self.assertEqual(outcome2, "no_effect")
+
+            # Case 3: 'Speed Up' inside popup_modal -> 'busy_or_resources'
+            after_ocr_busy = [("Speed Up", "Speed Up", 960, 500)]
+            with mock.patch.object(agent, "capture_state", return_value=(frame, after_ocr_busy)), mock.patch.object(
+                agent,
+                "find_all_matches",
+                side_effect=lambda _scr, tpl: [(1700, 400)] if "upgrade_btn" in tpl else [],
+            ):
+                outcome3, _, _ = agent._evaluate_upgrade_tap(frame, before_ocr, before_btns, 400)
+            self.assertEqual(outcome3, "busy_or_resources")
+
+    def test_game_state_dataclass_builder_and_sqlite_lifecycle(self):
+        import sqlite3
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import game_state as gs
+            import numpy as _np
+
+            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+            # Mark top-right Food HUD numeral region red to signal near warehouse cap
+            frame[25:55, 860:940] = (20, 30, 220)
+            now = 1_750_000_000.0
+            ocr_items = [
+                ("Food", "Food 1.2M", 900, 40),
+                ("Wood", "Wood 850K", 1120, 40),
+                ("March", "1/3", 120, 220),
+            ]
+            brain = {
+                "active_timers": {
+                    "Castle": {"duration": 600, "started_at": now - 100},
+                    "Train Troops": {"duration": 180, "started_at": now - 30},
+                },
+                "prerequisites": {"Academy": ["Castle"]},
+                "cooldowns": {"Academy": now + 900},
+            }
+            state = gs.build_game_state(
+                ocr_items=ocr_items,
+                matched_templates={"templates/builder_menu.png": [(100, 100)], "templates/alliance_help.png": [(1500, 900)]},
+                screen=frame,
+                brain=brain,
+                screen_w=1920,
+                screen_h=1080,
+                timestamp=now,
+            )
+            self.assertEqual(state.screen_type, "city")
+            self.assertTrue(state.alliance_help_available)
+            self.assertEqual(state.march_slots_free, 2)
+            self.assertEqual(state.resources["food"], 1_200_000)
+            self.assertIn("food", state.resources_near_cap)
+            self.assertEqual(state.builder_slots[0], {"idle": False, "seconds_left": 500})
+            self.assertEqual(state.builder_slots[1], {"idle": True, "seconds_left": 0})
+            self.assertEqual(state.troop_queues["Train Troops"], {"idle": False, "seconds_left": 150})
+            self.assertEqual(state.open_prerequisites, {"Academy": ["Castle"]})
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(gs, "DB_FILE", db_path):
+                    # Insert rows >90 days old first, then call log_state() and verify automatic pruning
+                    stale_ts = now - (95 * 86400)
+                    old_sid = gs.log_state(gs.GameState(timestamp=stale_ts, screen_type="city"), prune=False)
+                    old_aid = gs.log_action("upgrade", target="Wall", params={"x": 1}, state_id=old_sid, timestamp=stale_ts)
+                    gs.log_outcome(old_aid, verified=True, seconds_to_result=1.5, notes="old", timestamp=stale_ts)
+
+                    new_sid = gs.log_state(state, now=now)
+                    new_aid = gs.log_action("upgrade", target="Castle", params={"priority": 10.0}, state_id=new_sid, timestamp=now)
+                    gs.log_outcome(new_aid, verified=True, seconds_to_result=2.1, notes="verified", timestamp=now)
+
+                    counts = gs.get_table_counts()
+                    self.assertEqual(counts, {"states": 1, "actions": 1, "outcomes": 1})
+
+                    # Verify concurrent thread-safe SQLite writes under _DB_LOCK
+                    def _worker(idx):
+                        aid = gs.log_action("train", target=f"Queue-{idx}", state_id=new_sid, timestamp=now + idx)
+                        gs.log_outcome(aid, verified=True, seconds_to_result=0.5, notes="ok", timestamp=now + idx)
+
+                    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+
+                    self.assertEqual(gs.get_table_counts()["actions"], 7)
+                    self.assertEqual(gs.get_table_counts()["outcomes"], 7)
+
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                        self.assertTrue({"states", "actions", "outcomes"}.issubset(tables))
+                    finally:
+                        conn.close()
+
+    def test_activity_aware_pause_and_wakeup_sleep(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import game_state as gs
+            import bot
+
+            # 1. Windows GetLastInputInfo idle calculation including 32-bit DWORD wraparound
+            class _FakeUser32:
+                def GetLastInputInfo(self, lii_ref):
+                    lii_ref._obj.dwTime = 0xFFFFFF00
+                    return 1
+
+            class _FakeKernel32:
+                def GetTickCount(self):
+                    return 0x00000100  # 512 ms after wraparound
+
+            fake_windll = types.SimpleNamespace(user32=_FakeUser32(), kernel32=_FakeKernel32())
+            with mock.patch.object(gs.os, "name", "nt"), mock.patch.object(gs.ctypes, "windll", fake_windll, create=True):
+                idle = gs.get_user_idle_seconds()
+            self.assertAlmostEqual(idle, 0.512, places=3)
+
+            # 2. Pause while active within 10 minutes (600s); resume after >= 600s; honor launcher_config toggle
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg = os.path.join(tmpdir, "launcher_config.json")
+                app.save_launcher_config({"pause_on_user_active": True}, cfg)
+                self.assertTrue(app.load_launcher_config(cfg)["pause_on_user_active"])
+
+                paused, sec = gs.should_pause_for_user_activity(idle_seconds=120.0, config_path=cfg)
+                self.assertTrue(paused)
+                self.assertEqual(sec, 120.0)
+
+                paused_idle, sec_idle = gs.should_pause_for_user_activity(idle_seconds=650.0, config_path=cfg)
+                self.assertFalse(paused_idle)
+                self.assertEqual(sec_idle, 650.0)
+
+                app.save_launcher_config({"pause_on_user_active": False}, cfg)
+                self.assertFalse(app.load_launcher_config(cfg)["pause_on_user_active"])
+                paused_off, _ = gs.should_pause_for_user_activity(idle_seconds=5.0, config_path=cfg)
+                self.assertFalse(paused_off)
+
+            self.assertEqual(app.classify_log_line("2026-12-14 17:00:00 [INFO] paused: user active"), "warning")
+
+            # 3. Event-driven wakeup calculation: min(builder, queue, march) + 10s, 600s max
+            s_march, val_m, src_m = gs.compute_wakeup_sleep(next_builder_timer=300, next_queue_timer=120, next_march_return=45)
+            self.assertEqual((s_march, val_m, src_m), (55.0, 45, "march"))
+
+            s_capped, val_c, src_c = gs.compute_wakeup_sleep(next_builder_timer=950, next_queue_timer=1400)
+            self.assertEqual((s_capped, val_c, src_c), (600.0, 950, "builder"))
+
+            # 4. bot.py run() logs "paused: user active" and sleeps 30s without touching ADB when active
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(True, 42.0)), mock.patch.object(
+                agent, "ensure_game_foreground"
+            ) as mock_fg, mock.patch("time.sleep", side_effect=KeyboardInterrupt) as mock_sleep:
+                with self.assertLogs("IKAgent", level="INFO") as cm:
+                    agent.run()
+            self.assertTrue(any("paused: user active" in msg for msg in cm.output))
+            mock_sleep.assert_called_once_with(30)
+            mock_fg.assert_not_called()
+
+
+    def test_bot_game_state_telemetry_instrumentation(self):
+        import sqlite3
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+            import game_state as gs
+            import numpy as _np
+
+            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(
+                    gs, "DB_FILE", db_path
+                ), mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch("time.sleep"):
+                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent.screen_w = 1920
+                    agent.screen_h = 1080
+                    agent.debug = False
+                    agent.use_vision = False
+                    agent.vision_model = "moondream"
+                    agent.template_cache = {}
+                    agent._cycle_matched_templates = {}
+                    agent._last_march_timers = []
+                    agent.consecutive_idle_cycles = 0
+                    agent.any_template_matched_this_cycle = True
+                    agent.brain = brain_lock.load_brain()
+
+                    agent.current_state_id = agent._telemetry_log_state(
+                        gs.build_game_state(screen=frame, ocr_items=[("Castle", "Castle", 200, 300)], brain=agent.brain)
+                    )
+                    self.assertIsNotNone(agent.current_state_id)
+
+                    # Exercise instrumented upgrade
+                    with mock.patch.object(agent, "find_and_tap", return_value=True), mock.patch.object(
+                        agent, "capture_state", return_value=(frame, [("Castle", "Castle", 260, 400)])
+                    ), mock.patch.object(
+                        agent, "find_all_matches", side_effect=lambda _s, tpl: [(1600, 400)] if "upgrade_btn" in tpl else []
+                    ), mock.patch.object(
+                        agent, "_evaluate_upgrade_tap", return_value=("verified", frame, [("Castle", "Castle", 260, 400), ("", "00:10:00", 720, 400)])
+                    ), mock.patch.object(
+                        agent, "tap_point"
+                    ), mock.patch.object(agent, "swipe_down_list"):
+                        b_timer = agent.check_buildings(frame)
+                    self.assertIsNone(b_timer)
+
+                    # Exercise instrumented research
+                    res_calls = {"n": 0}
+                    def _res_find(_s, tpl):
+                        res_calls["n"] += 1
+                        return True if res_calls["n"] <= 2 else False
+                    with mock.patch.object(agent, "find_and_tap", side_effect=_res_find), mock.patch.object(
+                        agent, "capture_state", return_value=(frame, [("Research", "Research", 1600, 500)])
+                    ), mock.patch.object(agent, "find_all_matches", return_value=[]), mock.patch.object(
+                        agent, "extract_active_screen_timers", side_effect=[[], [95]]
+                    ), mock.patch.object(agent, "tap_text_ocr", return_value=False):
+                        r_timer = agent.check_academy_research(frame)
+                    self.assertEqual(r_timer, 95)
+
+                    # Exercise instrumented train & heal
+                    tap_counts = {"train": 0}
+                    def _mil_find(_s, tpl):
+                        if any(k in tpl for k in ("military_menu", "train_tab", "heal_tab", "alliance_help", "back_arrow")):
+                            return True
+                        if "train_btn" in tpl and tap_counts["train"] == 0:
+                            tap_counts["train"] += 1
+                            return True
+                        return False
+                    def _mil_ocr(_items, words, _reg=None):
+                        return words == ["Heal", "Collect", "Complete"]
+                    def _mil_timers(_s, _ocr, idle_button_points=None, idle_keywords=()):
+                        return [45] if "heal" in idle_keywords else [120]
+                    with mock.patch.object(agent, "find_and_tap", side_effect=_mil_find), mock.patch.object(
+                        agent, "tap_text_ocr", side_effect=_mil_ocr
+                    ), mock.patch.object(
+                        agent, "capture_state", return_value=(frame, [("Heal", "Heal", 1600, 500)])
+                    ), mock.patch.object(agent, "find_all_matches", return_value=[]), mock.patch.object(
+                        agent, "extract_active_screen_timers", side_effect=_mil_timers
+                    ):
+                        m_timer = agent.check_military_and_hospital(frame)
+                    self.assertEqual(m_timer, 45)
+
+                    # Exercise instrumented march
+                    with mock.patch.object(agent, "find_and_tap", side_effect=[True, False, True, False, True]), mock.patch.object(
+                        agent, "choose_world_activity", return_value="gnome"
+                    ), mock.patch.object(agent, "tap_text_ocr", return_value=True), mock.patch.object(
+                        agent, "_locate_and_tap_world_target", return_value=True
+                    ), mock.patch.object(
+                        agent, "capture_state", return_value=(frame, [("", "01:15", 200, 250)])
+                    ):
+                        w_timer = agent.farm_world_and_gnomes(frame, [])
+                    self.assertEqual(w_timer, 75)
+
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        acts = [r[0] for r in conn.execute("SELECT action FROM actions ORDER BY id").fetchall()]
+                        outs = conn.execute("SELECT verified FROM outcomes ORDER BY id").fetchall()
+                    finally:
+                        conn.close()
+                    self.assertTrue({"upgrade", "research", "train", "heal", "march"}.issubset(set(acts)), acts)
+                    self.assertEqual(len(outs), len(acts))
+                    self.assertTrue(all(row[0] == 1 for row in outs))
+
+
+    def test_shadow_human_tap_mapping_and_prediction_matching(self):
+        import sqlite3
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+            import game_state as gs
+            import teach_agent as ta
+
+            # 1. Canonical action mapping across all 8 required forms
+            self.assertEqual(
+                ta.classify_human_tap_action(
+                    [("Castle Lv.10", 280, 400), ("Upgrade", 1500, 400)], 1500, 400, 1920, 1080
+                ),
+                ("upgrade:Castle", "Castle", "builders"),
+            )
+            cases = [
+                ("Train", ("train", "Train Troops", "troops")),
+                ("Heal", ("heal", "Heal Wounded", "troops")),
+                ("Research", ("research", "Academy Research", "research")),
+                ("Gather", ("gather", "Resource Gathering", "world")),
+                ("Gnome", ("gnome_hunt", "Gnome Hunting", "world")),
+                ("Help", ("alliance_help", "Alliance Help", "")),
+                ("Collect", ("collect", "Collect Troops", "troops")),
+            ]
+            for word, expected in cases:
+                self.assertEqual(
+                    ta.classify_human_tap_action([(word, 900, 500)], 900, 500, 1920, 1080),
+                    expected,
+                )
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(
+                    gs, "DB_FILE", db_path
+                ), mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    brain = brain_lock.load_brain()
+                    t0 = 1_750_000_000.0
+
+                    # 2. 5-minute prediction only runs while user is active & >=5m since last prediction
+                    self.assertIsNone(ta.run_shadow_prediction_tick(brain=brain, now=t0, idle_seconds=900.0, last_touch_ts=0.0))
+                    pred_id = ta.run_shadow_prediction_tick(brain=brain, now=t0, idle_seconds=12.0)
+                    self.assertIsNotNone(pred_id)
+                    # Within 5 minutes (120s later) must skip duplicate prediction
+                    self.assertIsNone(ta.run_shadow_prediction_tick(brain=brain, now=t0 + 120.0, idle_seconds=10.0))
+                    # After 5 minutes (305s later) stores a fresh shadow_prediction
+                    pred_id2 = ta.run_shadow_prediction_tick(brain=brain, now=t0 + 305.0, idle_seconds=10.0)
+                    self.assertIsNotNone(pred_id2)
+
+                    # 3. Human actions match vs mismatch against latest shadow_prediction
+                    # Default planner predicts builders->upgrade:Castle, troops->collect
+                    res_match = gs.record_human_action_and_compare("upgrade:Castle", target="Castle", timestamp=t0 + 320.0)
+                    self.assertTrue(res_match["match"])
+                    self.assertEqual(res_match["decision_type"], "builders")
+
+                    res_miss = gs.record_human_action_and_compare("upgrade:Wall", target="Wall", timestamp=t0 + 340.0)
+                    self.assertFalse(res_miss["match"])
+                    self.assertEqual(res_miss["decision_type"], "builders")
+
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        rows = conn.execute(
+                            'SELECT source, action, decision_type, "match" FROM actions ORDER BY id'
+                        ).fetchall()
+                    finally:
+                        conn.close()
+                    self.assertEqual(rows[0][0], "shadow_prediction")
+                    self.assertEqual(rows[-2], ("human", "upgrade:Castle", "builders", 1))
+                    self.assertEqual(rows[-1], ("human", "upgrade:Wall", "builders", 0))
+
+    def test_shadow_rolling_50_stats_and_autonomy_gating(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+            import game_state as gs
+
+            # Gate unit checks
+            self.assertFalse(brain_lock.can_promote_to_auto(29, 100.0))
+            self.assertFalse(brain_lock.can_promote_to_auto(35, 79.9))
+            self.assertTrue(brain_lock.can_promote_to_auto(30, 80.0))
+            self.assertEqual(brain_lock.compute_autonomy_level(29, 100.0, "shadow", manual_override=False), "shadow")
+            self.assertEqual(brain_lock.compute_autonomy_level(10, 20.0, "auto", manual_override=True), "auto")
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(
+                    gs, "DB_FILE", db_path
+                ), mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    brain = brain_lock.load_brain()
+                    self.assertEqual(brain["autonomy_level"]["builders"], "shadow")
+                    t0 = 1_750_000_000.0
+                    gs.record_shadow_prediction(brain, now=t0)
+
+                    # 20 initial mismatches -> rolling agreement 0% -> remains 'shadow'
+                    for i in range(20):
+                        gs.record_human_action_and_compare("upgrade:Wall", target="Wall", timestamp=t0 + 1 + i)
+                    st1 = gs.get_decision_type_stats("builders")
+                    self.assertEqual(st1["total"], 20)
+                    self.assertEqual(st1["matches"], 0)
+                    self.assertEqual(st1["rolling_agreement_pct"], 0.0)
+                    self.assertEqual(brain_lock.load_brain()["autonomy_level"]["builders"], "shadow")
+
+                    # Next 50 samples: 45 matches + 5 mismatches -> total=70, matches=45, rolling_50 = 90.0% -> promotes to 'auto'
+                    for i in range(45):
+                        gs.record_human_action_and_compare("upgrade:Castle", target="Castle", timestamp=t0 + 30 + i)
+                    for i in range(5):
+                        gs.record_human_action_and_compare("upgrade:Wall", target="Wall", timestamp=t0 + 80 + i)
+
+                    st2 = gs.get_decision_type_stats("builders")
+                    self.assertEqual(st2["total"], 70)
+                    self.assertEqual(st2["matches"], 45)
+                    self.assertEqual(st2["rolling_agreement_pct"], 90.0)
+                    self.assertEqual(brain_lock.load_brain()["autonomy_level"]["builders"], "auto")
+
+                    # Manual UI override to 'suggest' persists even though rolling stats are 90%
+                    updated = brain_lock.set_manual_autonomy_level("builders", "suggest")
+                    self.assertEqual(updated["autonomy_level"]["builders"], "suggest")
+                    self.assertTrue(updated["autonomy_manual_overrides"].get("builders"))
+                    synced = brain_lock.sync_autonomy_from_shadow_stats(gs.get_decision_type_stats())
+                    self.assertEqual(synced["autonomy_level"]["builders"], "suggest")
+
+    def test_bot_skips_shadow_mode_decision_types_and_logs_reason(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+            import game_state as gs
+            import numpy as _np
+
+            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(
+                    gs, "DB_FILE", db_path
+                ), mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    brain_lock.save_brain(
+                        autonomy_level_update={
+                            "builders": "shadow",
+                            "troops": "auto",
+                            "research": "suggest",
+                            "world": "shadow",
+                        }
+                    )
+                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent.screen_w = 1920
+                    agent.screen_h = 1080
+                    agent.debug = False
+                    agent.use_vision = False
+                    agent.vision_model = "moondream"
+                    agent.template_cache = {}
+                    agent._cycle_matched_templates = {}
+                    agent._last_march_timers = []
+                    agent.current_state_id = None
+                    agent.last_game_state = None
+                    agent.consecutive_idle_cycles = 0
+                    agent.any_template_matched_this_cycle = False
+                    agent.brain = brain_lock.load_brain()
+
+                    with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(False, 999.0)), mock.patch.object(
+                        agent, "ensure_game_foreground", return_value=True
+                    ), mock.patch.object(
+                        agent, "capture_state", return_value=(frame, [("Castle", "Castle", 260, 400)])
+                    ), mock.patch.object(
+                        agent, "clear_popups"
+                    ), mock.patch.object(
+                        agent, "check_city_claims"
+                    ), mock.patch.object(
+                        agent, "check_buildings"
+                    ) as m_bld, mock.patch.object(
+                        agent, "check_military_and_hospital", return_value=120
+                    ) as m_mil, mock.patch.object(
+                        agent, "check_academy_research", return_value=180
+                    ) as m_res, mock.patch.object(
+                        agent, "farm_world_and_gnomes"
+                    ) as m_wld, mock.patch.object(
+                        agent, "recover_to_city"
+                    ) as m_rec, mock.patch("time.sleep", side_effect=KeyboardInterrupt):
+                        with self.assertLogs("IKAgent", level="INFO") as cm:
+                            agent.run()
+
+                    m_bld.assert_not_called()
+                    m_wld.assert_not_called()
+                    m_mil.assert_called_once()
+                    m_res.assert_called_once()
+                    m_rec.assert_not_called()
+                    joined = "\n".join(cm.output)
+                    self.assertIn("[SHADOW SKIP] Skipping 'builders'", joined)
+                    self.assertIn("[SHADOW SKIP] Skipping 'world'", joined)
+                    self.assertIn("[SUGGEST] 'research'", joined)
+
+
+    def test_planner_enumerate_prompt_validate_and_mocked_http_server(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import sqlite3
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+            import game_state as gs
+            import planner
+
+            now = 1_750_000_000.0
+            state = gs.GameState(
+                timestamp=now,
+                builder_slots=[{"idle": True, "seconds_left": 0}, {"idle": False, "seconds_left": 120}],
+                resources={"food": 1_200_000, "wood": 800_000},
+                resources_near_cap=["food"],
+                march_slots_free=2,
+                troop_queues={
+                    "Train Troops": {"idle": True, "seconds_left": 0},
+                    "Heal Wounded": {"idle": False, "seconds_left": 45},
+                    "Academy Research": {"idle": True, "seconds_left": 0},
+                },
+                alliance_help_available=True,
+                open_prerequisites={"Castle": ["Wall"]},
+                screen_type="city",
+            )
+            brain = {
+                "building_scores": {"Castle": 10.0, "Wall": 8.5, "Farm": 3.0},
+                "task_scores": {"Train Troops": 9.0, "Academy Research": 8.5, "Resource Gathering": 7.5, "Gnome Hunting": 7.0},
+                "prerequisites": {"Castle": ["Wall"]},
+                "cooldowns": {"Castle": now + 1800},  # Castle on cooldown must be excluded
+                "active_timers": {},
+            }
+
+            # 1. enumerate_legal_actions excludes cooldown Castle & busy Heal Wounded queue
+            legal = planner.enumerate_legal_actions(state, brain, now=now, skills=[])
+            ids = [a["id"] for a in legal]
+            self.assertNotIn("upgrade:Castle", ids)
+            self.assertNotIn("heal", ids)
+            self.assertIn("upgrade:Wall", ids)
+            self.assertIn("train", ids)
+            self.assertIn("research", ids)
+            self.assertIn("gather", ids)
+            self.assertIn("gnome_hunt", ids)
+            for item in legal:
+                self.assertEqual(set(item.keys()), {"id", "type", "target", "est_seconds", "cost_summary"})
+
+            # Zero idle builders + zero march slots -> no builders & no world actions
+            busy_state = gs.GameState(
+                timestamp=now,
+                builder_slots=[{"idle": False, "seconds_left": 50}, {"idle": False, "seconds_left": 90}],
+                march_slots_free=0,
+                troop_queues={"Train Troops": {"idle": False, "seconds_left": 30}},
+            )
+            self.assertEqual(planner.enumerate_legal_actions(busy_state, brain, now=now, skills=[]), [])
+
+            # 2. build_prompt includes rules, outcomes, legal actions, zero coordinates
+            prompt = planner.build_prompt(
+                state,
+                legal[:4],
+                top_playbook_rules=["Rule A: prioritize Wall", "Rule B: save gems"],
+                last_10_outcomes=[{"action": "upgrade", "target": "Farm", "verified": True, "notes": "ok"}],
+            )
+            self.assertIn("Rule A: prioritize Wall", prompt)
+            self.assertIn("upgrade(Farm) verified=True", prompt)
+            self.assertIn("upgrade:Wall", prompt)
+            self.assertNotIn("scaled_x", prompt)
+
+            # 3. validate_plan rules (legal, confidence >= 0.5, no gems, no research blocking Castle, no march w/ wounded)
+            ok, _ = planner.validate_plan(
+                {"action_id": "upgrade:Wall", "reason": "Unlocks Castle prerequisite", "confidence": 0.85},
+                legal,
+                game_state=state,
+                brain=brain,
+            )
+            self.assertTrue(ok)
+            self.assertFalse(planner.validate_plan({"action_id": "upgrade:Fake", "reason": "hallucinated", "confidence": 0.99}, legal, state, brain)[0])
+            self.assertFalse(planner.validate_plan({"action_id": "upgrade:Wall", "reason": "low conf", "confidence": 0.49}, legal, state, brain)[0])
+            self.assertFalse(planner.validate_plan({"action_id": "upgrade:Wall", "reason": "spend 200 gems now", "confidence": 0.9}, legal, state, brain)[0])
+            ok_res, r_res = planner.validate_plan({"action_id": "research", "reason": "start tech", "confidence": 0.9}, legal, state, brain)
+            self.assertFalse(ok_res)
+            self.assertIn("research_blocks_castle_prerequisite", r_res)
+
+            wounded_state = gs.GameState(
+                timestamp=now,
+                builder_slots=[{"idle": True, "seconds_left": 0}],
+                march_slots_free=2,
+                troop_queues={"Heal Wounded": {"idle": True, "seconds_left": 0, "has_wounded": True}},
+            )
+            w_legal = planner.enumerate_legal_actions(wounded_state, brain, now=now, skills=[])
+            ok_m, r_m = planner.validate_plan({"action_id": "gather", "reason": "farm food", "confidence": 0.9}, w_legal, wounded_state, brain)
+            self.assertFalse(ok_m)
+            self.assertIn("march_with_wounded_troops", r_m)
+
+            # 4. Real local HTTP mocked Ollama server for valid, invalid JSON, hallucinated action_id, and offline fallback
+            server_state = {"mode": "valid", "requests": []}
+
+            class _Handler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    server_state["requests"].append(body)
+                    mode = server_state["mode"]
+                    if mode == "valid":
+                        content = json.dumps({"action_id": "train", "reason": "Keep barracks training", "confidence": 0.88})
+                    elif mode == "hallucinated":
+                        content = json.dumps({"action_id": "upgrade:DragonCitadel", "reason": "Hallucinated", "confidence": 0.95})
+                    else:
+                        content = "INVALID JSON {{{"
+                    resp_bytes = json.dumps({"message": {"role": "assistant", "content": content}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp_bytes)))
+                    self.end_headers()
+                    self.wfile.write(resp_bytes)
+
+                def log_message(self, *_args):
+                    pass
+
+            srv = HTTPServer(("127.0.0.1", 0), _Handler)
+            port = srv.server_port
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                url = f"http://127.0.0.1:{port}/api/chat"
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    db_path = os.path.join(tmpdir, "game_state.db")
+                    cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                    app.save_launcher_config({"vision_model": "qwen2.5vl:3b", "use_ollama_planner": True}, cfg_path)
+                    with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(
+                        gs, "DB_FILE", db_path
+                    ), mock.patch.object(planner, "DATA_DIR", tmpdir):
+                        sid = gs.log_state(state)
+
+                        # a) Valid Ollama structured output
+                        server_state["mode"] = "valid"
+                        res_ok = planner.plan_next_action(state, brain, legal_actions=legal, state_id=sid, url=url, config_path=cfg_path, db_path=db_path)
+                        self.assertFalse(res_ok["fallback_used"])
+                        self.assertEqual(res_ok["chosen"], "train")
+                        self.assertEqual(res_ok["confidence"], 0.88)
+                        req_payload = server_state["requests"][-1]
+                        self.assertEqual(req_payload["model"], "qwen2.5vl:3b")
+                        self.assertEqual(req_payload["options"]["temperature"], 0.2)
+                        self.assertEqual(req_payload["format"], planner.PLAN_JSON_SCHEMA)
+
+                        # b) Invalid JSON -> deterministic score fallback ('train' is top 9.0 among legal actions)
+                        server_state["mode"] = "invalid_json"
+                        with self.assertLogs("IKPlanner", level="WARNING") as cm_bad:
+                            res_bad = planner.plan_next_action(state, brain, legal_actions=legal, state_id=sid, url=url, config_path=cfg_path, db_path=db_path)
+                        self.assertTrue(res_bad["fallback_used"])
+                        self.assertIn("invalid_json", res_bad["reason"])
+                        self.assertTrue(any("invalid_json" in m for m in cm_bad.output))
+
+                        # c) Hallucinated action_id -> validation fails & falls back
+                        server_state["mode"] = "hallucinated"
+                        with self.assertLogs("IKPlanner", level="WARNING") as cm_hal:
+                            res_hal = planner.plan_next_action(state, brain, legal_actions=legal, state_id=sid, url=url, config_path=cfg_path, db_path=db_path)
+                        self.assertTrue(res_hal["fallback_used"])
+                        self.assertIn("illegal_action_id", res_hal["reason"])
+                        self.assertTrue(any("illegal_action_id" in m for m in cm_hal.output))
+
+                        # d) Offline / unreachable Ollama -> fallback cleanly
+                        with self.assertLogs("IKPlanner", level="WARNING") as cm_off:
+                            res_off = planner.plan_next_action(state, brain, legal_actions=legal, state_id=sid, url="http://127.0.0.1:9/api/chat", timeout=0.5, config_path=cfg_path, db_path=db_path)
+                        self.assertTrue(res_off["fallback_used"])
+                        self.assertTrue(any("ollama_offline" in m or "ollama_timeout" in m for m in cm_off.output))
+
+                        conn = sqlite3.connect(db_path)
+                        try:
+                            dec_rows = conn.execute(
+                                "SELECT state_id, chosen, reason, confidence, fallback_used FROM planner_decisions ORDER BY id"
+                            ).fetchall()
+                        finally:
+                            conn.close()
+                        self.assertEqual(len(dec_rows), 4)
+                        self.assertEqual(dec_rows[0][0], sid)
+                        self.assertEqual(dec_rows[0][1], "train")
+                        self.assertEqual(dec_rows[0][4], 0)
+                        self.assertTrue(all(r[4] == 1 for r in dec_rows[1:]))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_bot_ollama_planner_toggle_and_autonomy_gating(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import game_state as gs
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.current_state_id = 7
+            agent._planner_world_override = None
+            agent.brain = {
+                "building_scores": {"Castle": 10.0, "Wall": 8.5},
+                "task_scores": {
+                    "Alliance Help": 10.0,
+                    "Collect Troops": 9.5,
+                    "Train Troops": 9.0,
+                    "Academy Research": 8.5,
+                    "Heal Wounded": 8.0,
+                    "Resource Gathering": 7.5,
+                    "Gnome Hunting": 7.0,
+                },
+                "prerequisites": {},
+                "cooldowns": {},
+                "active_timers": {},
+                "autonomy_level": {
+                    "builders": "shadow",
+                    "troops": "auto",
+                    "research": "auto",
+                    "world": "suggest",
+                },
+            }
+            st = gs.GameState(
+                builder_slots=[{"idle": True, "seconds_left": 0}],
+                troop_queues={"Train Troops": {"idle": True, "seconds_left": 0}},
+                march_slots_free=1,
+            )
+
+            # 1. Toggle OFF -> does NOT call plan_next_action
+            agent.use_ollama_planner = False
+            with mock.patch.object(bot, "plan_next_action") as mock_plan:
+                plan, dec = agent.select_planner_stage_order(st, base_plan=["city_claims", "buildings", "military", "research", "world"])
+            mock_plan.assert_not_called()
+            self.assertIsNone(dec)
+            self.assertEqual(plan[0], "city_claims")
+
+            # 2. Toggle ON -> filters out 'shadow' builders and promotes planner's chosen world stage
+            agent.use_ollama_planner = True
+            with mock.patch.object(
+                bot,
+                "plan_next_action",
+                return_value={"chosen": "gnome_hunt", "chosen_type": "world", "chosen_target": "Gnome Hunting", "reason": "AP full", "confidence": 0.9, "fallback_used": False},
+            ) as mock_plan:
+                with self.assertLogs("IKAgent", level="INFO") as cm:
+                    plan2, dec2 = agent.select_planner_stage_order(st, base_plan=["city_claims", "buildings", "military", "research", "world"])
+            passed_legal = mock_plan.call_args.kwargs["legal_actions"]
+            self.assertTrue(all(a["type"] != "builders" for a in passed_legal))
+            self.assertEqual(plan2[:2], ["city_claims", "world"])
+            self.assertEqual(agent.choose_world_activity(), "gnome")
+            self.assertTrue(any("[SUGGEST] Ollama planner recommends gnome_hunt" in m for m in cm.output))
+
+
+    def test_memory_playbook_decay_pruning_pinned_and_merge(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import game_state as gs
+            import memory as mem
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(gs, "DB_FILE", db_path):
+                    t0 = 1_750_000_000.0
+                    # 1. Duplicate rule merge increases evidence_count instead of adding a new row
+                    r1 = mem.add_or_merge_playbook_rule("Always prioritize Castle upgrades first", "builders", evidence_count=2, confidence=0.75, now=t0, db_path=db_path)
+                    r2 = mem.add_or_merge_playbook_rule("Always prioritize Castle upgrades first!", "builders", evidence_count=3, confidence=0.8, now=t0 + 10, db_path=db_path)
+                    self.assertFalse(r1["merged"])
+                    self.assertTrue(r2["merged"])
+                    self.assertEqual(r2["evidence_count"], 5)
+
+                    # 2. Pinned rule with low confidence is NEVER pruned by decay or max-60 overflow
+                    pinned_res = mem.add_or_merge_playbook_rule(
+                        "Pinned core safety rule: never spend gems",
+                        "general",
+                        evidence_count=1,
+                        confidence=0.10,
+                        pinned=True,
+                        now=t0,
+                        db_path=db_path,
+                    )
+                    unpinned_weak = mem.add_or_merge_playbook_rule(
+                        "Unpinned decaying rule for wood farm",
+                        "world",
+                        evidence_count=1,
+                        confidence=0.30,
+                        pinned=False,
+                        now=t0,
+                        db_path=db_path,
+                    )
+                    # Advance 15 days -> 0.30 * (0.98 ** 15) ~= 0.2216 < 0.25 -> weak unpinned pruned, pinned kept
+                    dec_rep = mem.apply_confidence_decay(now=t0 + 15 * 86400.0, prune=True, db_path=db_path)
+                    self.assertGreaterEqual(dec_rep["pruned"], 1)
+                    remaining_ids = {r["id"] for r in mem.list_playbook_rules(db_path=db_path)}
+                    self.assertIn(pinned_res["id"], remaining_ids)
+                    self.assertNotIn(unpinned_weak["id"], remaining_ids)
+
+                    # 3. Overflow > 60 rules caps total at 60 while keeping user-pinned rule intact
+                    import hashlib
+                    for idx in range(65):
+                        tag = hashlib.sha1(f"unique-{idx}".encode()).hexdigest()[:12]
+                        tag2 = hashlib.md5(f"strat-{idx}".encode()).hexdigest()[:12]
+                        mem.add_or_merge_playbook_rule(
+                            f"Policy {tag} balances garrison {tag2} step {idx}",
+                            "builders",
+                            evidence_count=2,
+                            confidence=0.6 + (idx % 20) * 0.01,
+                            now=t0 + 16 * 86400.0 + idx,
+                            db_path=db_path,
+                        )
+                    all_rules = mem.list_playbook_rules(db_path=db_path)
+                    self.assertEqual(len(all_rules), 60)
+                    self.assertIn(pinned_res["id"], {r["id"] for r in all_rules})
+
+    def test_memory_reflect_daily_embeddings_retrieval_and_fallback(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import game_state as gs
+            import memory as mem
+
+            server_state = {"embed_fail": False, "chat_bodies": [], "embed_models": []}
+
+            def _fake_embed_vec(txt):
+                low = txt.lower()
+                return [
+                    1.0 if ("heal" in low or "wounded" in low) else 0.0,
+                    1.0 if ("castle" in low or "wall" in low) else 0.0,
+                    1.0 if ("gather" in low or "resource" in low) else 0.0,
+                ]
+
+            class _Handler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if self.path.endswith("/api/embeddings"):
+                        if server_state["embed_fail"]:
+                            self.send_response(503)
+                            self.end_headers()
+                            return
+                        server_state["embed_models"].append(body.get("model"))
+                        vec = _fake_embed_vec(body.get("prompt", ""))
+                        out = json.dumps({"embedding": vec}).encode("utf-8")
+                    else:
+                        server_state["chat_bodies"].append(body)
+                        rules_payload = {
+                            "rules": [
+                                {"decision_type": "world", "rule_text": "Heal wounded troops before dispatching any march", "evidence": 4},
+                                {"decision_type": "builders", "rule_text": "Build Wall prerequisite before attempting Castle upgrade", "evidence": 3},
+                                {"decision_type": "world", "rule_text": "Gather food and wood when march slots are free", "evidence": 2},
+                            ]
+                        }
+                        out = json.dumps({"message": {"role": "assistant", "content": json.dumps(rules_payload)}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+                def log_message(self, *_args):
+                    pass
+
+            srv = HTTPServer(("127.0.0.1", 0), _Handler)
+            port = srv.server_port
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                chat_url = f"http://127.0.0.1:{port}/api/chat"
+                embed_url = f"http://127.0.0.1:{port}/api/embeddings"
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    db_path = os.path.join(tmpdir, "game_state.db")
+                    cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                    app.save_launcher_config({"vision_model": "moondream", "embedding_model": "nomic-embed-text"}, cfg_path)
+                    with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(gs, "DB_FILE", db_path), mock.patch.object(mem, "DATA_DIR", tmpdir):
+                        now = 1_750_100_000.0
+                        sid = gs.log_state(gs.GameState(timestamp=now - 1000, screen_type="city"), db_path=db_path)
+                        aid = gs.log_action("upgrade", target="Castle", state_id=sid, db_path=db_path, timestamp=now - 900)
+                        gs.log_outcome(aid, verified=False, seconds_to_result=1.5, notes="blocked_popup prereqs=['Wall']", db_path=db_path, timestamp=now - 898)
+
+                        # 1. Idle < 10m -> reflect_daily skips
+                        r_short = mem.reflect_daily(bot_idle_seconds=300.0, now=now, url=chat_url, embed_url=embed_url, config_path=cfg_path, db_path=db_path)
+                        self.assertFalse(r_short["ran"])
+                        self.assertEqual(r_short["reason"], "not_idle_10m")
+
+                        # 2. Idle >= 10m -> sends aggregated summary (no screenshots), saves 3 rules
+                        r_ok = mem.reflect_daily(bot_idle_seconds=700.0, now=now, url=chat_url, embed_url=embed_url, config_path=cfg_path, db_path=db_path)
+                        self.assertTrue(r_ok["ran"])
+                        self.assertEqual(r_ok["added"], 3)
+                        prompt_sent = server_state["chat_bodies"][0]["messages"][-1]["content"]
+                        self.assertIn("states_total", prompt_sent)
+                        self.assertNotIn("base64", prompt_sent)
+
+                        # 3. Within 24h -> reflect_daily skips
+                        r_dup = mem.reflect_daily(bot_idle_seconds=900.0, now=now + 3600.0, url=chat_url, embed_url=embed_url, config_path=cfg_path, db_path=db_path)
+                        self.assertFalse(r_dup["ran"])
+                        self.assertEqual(r_dup["reason"], "ran_within_24h")
+
+                        # 4. Retrieval via /api/embeddings cosine similarity ranks heal rule #1
+                        top_emb, mode_emb = mem.retrieve_top_playbook_rules("heal wounded troops", top_k=5, db_path=db_path, embed_url=embed_url, config_path=cfg_path)
+                        self.assertEqual(mode_emb, "embeddings")
+                        self.assertIn("Heal wounded", top_emb[0]["rule_text"])
+                        self.assertIn("nomic-embed-text", server_state["embed_models"])
+
+                        # 5. Embeddings fail -> graceful fallback to keyword overlap ranking Castle/Wall #1
+                        server_state["embed_fail"] = True
+                        top_kw, mode_kw = mem.retrieve_top_playbook_rules("Castle Wall prerequisite upgrade", top_k=5, db_path=db_path, embed_url=embed_url, config_path=cfg_path)
+                        self.assertEqual(mode_kw, "keyword_fallback")
+                        self.assertIn("Castle", top_kw[0]["rule_text"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_memory_skill_library_and_planner_skill_action(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import game_state as gs
+            import memory as mem
+            import planner
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(gs, "DB_FILE", db_path):
+                    t0 = 1_750_200_000.0
+                    sid = gs.log_state(gs.GameState(timestamp=t0, screen_type="city"), db_path=db_path)
+                    # Verified 2-step routine executed 5 consecutive times
+                    for cycle_i in range(5):
+                        a1 = gs.log_action("upgrade", target="Wall", state_id=sid, db_path=db_path, timestamp=t0 + cycle_i * 10)
+                        gs.log_outcome(a1, verified=True, seconds_to_result=1.2, notes="ok", db_path=db_path, timestamp=t0 + cycle_i * 10 + 1)
+                        a2 = gs.log_action("train", target="Train Troops", state_id=sid, db_path=db_path, timestamp=t0 + cycle_i * 10 + 2)
+                        gs.log_outcome(a2, verified=True, seconds_to_result=1.0, notes="ok", db_path=db_path, timestamp=t0 + cycle_i * 10 + 3)
+
+                    stored = mem.detect_and_store_skills_from_history(db_path=db_path, now=t0 + 100)
+                    self.assertTrue(len(stored) >= 1)
+                    sk = stored[0]
+                    self.assertEqual(sk["steps"], ["upgrade:Wall", "train"])
+                    self.assertEqual(sk["success_rate"], 1.0)
+
+                    # Planner includes skill_id when constituent actions are legal
+                    st = gs.GameState(
+                        timestamp=t0 + 120,
+                        builder_slots=[{"idle": True, "seconds_left": 0}],
+                        troop_queues={"Train Troops": {"idle": True, "seconds_left": 0}},
+                        march_slots_free=1,
+                    )
+                    brain = {"building_scores": {"Wall": 8.5}, "task_scores": {"Train Troops": 9.0}, "autonomy_level": {"builders": "auto", "troops": "auto", "research": "auto", "world": "auto"}}
+                    legal = planner.enumerate_legal_actions(st, brain, now=t0 + 120, db_path=db_path)
+                    self.assertIn(sk["skill_id"], [a["id"] for a in legal])
+
+                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent.screen_w, agent.screen_h = 1920, 1080
+                    agent.current_state_id = sid
+                    agent._planner_world_override = None
+                    agent.use_ollama_planner = True
+                    agent.brain = brain
+                    with mock.patch.object(bot, "enumerate_legal_actions", return_value=legal), mock.patch.object(
+                        bot,
+                        "plan_next_action",
+                        return_value={"chosen": sk["skill_id"], "chosen_type": "general", "chosen_target": sk["name"], "reason": "Verified skill", "confidence": 0.92, "fallback_used": False},
+                    ), mock.patch.object(bot, "get_skill_by_id", return_value=sk):
+                        plan, dec = agent.select_planner_stage_order(st, base_plan=["city_claims", "research", "world", "buildings", "military"])
+                    self.assertEqual(dec["chosen"], sk["skill_id"])
+                    self.assertEqual(plan[1:3], ["buildings", "military"])
+
+
+    def test_progress_reward_epsilon_greedy_and_clamping(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+
+            r_ver_long = brain_lock.compute_progress_reward("verified", verified_timer_sec=3600, idle_builder_seconds=0.0)
+            r_ver_idle = brain_lock.compute_progress_reward("verified", verified_timer_sec=3600, idle_builder_seconds=3600.0)
+            self.assertGreater(r_ver_long, r_ver_idle)
+            self.assertGreater(r_ver_idle, 0.0)
+
+            r_no = brain_lock.compute_progress_reward("no_effect", idle_builder_seconds=600.0)
+            r_blk = brain_lock.compute_progress_reward("blocked_popup", idle_builder_seconds=0.0)
+            r_idle = brain_lock.compute_progress_reward("builder_idle", idle_builder_seconds=1800.0)
+            self.assertLess(r_no, 0.0)
+            self.assertLess(r_blk, 0.0)
+            self.assertLess(r_idle, 0.0)
+
+            cands = [(10.0, "Castle"), (8.5, "Wall"), (4.0, "Farm")]
+            self.assertEqual(brain_lock.select_epsilon_greedy(cands, epsilon=0.1, rng_value=0.25), ((10.0, "Castle"), False))
+            chosen_exp, did_exp = brain_lock.select_epsilon_greedy(cands, epsilon=0.1, rng_value=0.05, choice_index=2)
+            self.assertTrue(did_exp)
+            self.assertEqual(chosen_exp, (4.0, "Farm"))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    # Verify scores stay clamped within [-5.0, 10.0] across large rewards/penalties
+                    b1 = brain_lock.save_brain(building_deltas={"Castle": 50.0, "Farm": -50.0})
+                    self.assertEqual(b1["building_scores"]["Castle"], 10.0)
+                    self.assertEqual(b1["building_scores"]["Farm"], -5.0)
+
+    def test_brain_snapshot_pruning_14_and_rollback(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                vdir = os.path.join(tmpdir, "brain_versions")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    brain_lock, "BRAIN_VERSIONS_DIR", vdir
+                ):
+                    t0 = 1_750_000_000.0
+                    created_names = []
+                    for i in range(18):
+                        brain_lock.save_brain(building_deltas={"Farm": 0.1})
+                        name = brain_lock.snapshot_brain_version(label=f"v{i}", now=t0 + i * 60.0)
+                        created_names.append(name)
+
+                    versions = brain_lock.list_brain_versions()
+                    # Keeps only the newest 14 snapshots
+                    self.assertEqual(len(versions), 14)
+                    self.assertNotIn(created_names[0], versions)
+                    self.assertNotIn(created_names[3], versions)
+                    self.assertIn(created_names[-1], versions)
+
+                    # Mutate Castle priority and rollback to snapshot v4 (created_names[4])
+                    snap_target = created_names[4]
+                    expected_farm = json.loads(open(os.path.join(vdir, snap_target), "r", encoding="utf-8").read())["building_scores"]["Farm"]
+                    brain_lock.save_brain(building_deltas={"Castle": -9.0, "Farm": -10.0})
+                    self.assertEqual(brain_lock.load_brain()["building_scores"]["Castle"], 1.0)
+
+                    restored = brain_lock.rollback_brain(snap_target)
+                    self.assertEqual(restored["building_scores"]["Castle"], 10.0)
+                    self.assertEqual(restored["building_scores"]["Farm"], expected_farm)
+
+    def test_sqlite_daily_metrics_and_3_day_regression_warning(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import game_state as gs
+            import memory as mem
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(gs, "DB_FILE", db_path):
+                    now = 1_750_600_000.0
+                    lt = time.localtime(now)
+                    today_mid = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, lt.tm_wday, lt.tm_yday, lt.tm_isdst))
+                    start_mid = today_mid - 6 * 86400.0
+
+                    # Record a nightly learning update on day 2
+                    learning_ts = start_mid + 2 * 86400.0 + 3600.0
+                    mem.init_memory_db(db_path=db_path)
+                    with gs._db_connection(db_path) as conn:
+                        conn.execute(
+                            "INSERT INTO memory_meta (key, value) VALUES ('last_learning_update_at', ?)",
+                            (str(learning_ts),),
+                        )
+
+                    # Days 2..6 worsening builder_idle_pct (25 -> 50 -> 75 -> 100 on days 3, 4, 5, 6), blocked_rate, fallback_rate, upgrades_per_day
+                    # Day 3: 1 idle/4 slots (25%), 4 upgrades, 0 wasted, 0% blocked, 0 recoveries, 0% fallback
+                    # Day 4: 2 idle/4 slots (50%), 3 upgrades, 1 wasted, 25% blocked, 1 recovery, 25% fallback
+                    # Day 5: 3 idle/4 slots (75%), 2 upgrades, 2 wasted, 50% blocked, 2 recoveries, 50% fallback
+                    # Day 6: 4 idle/4 slots (100%), 1 upgrade, 3 wasted, 75% blocked, 3 recoveries, 75% fallback
+                    for day_off, (idle_cnt, upg_ok, upg_blk, wasted, recov, fb_cnt) in (
+                        (3, (1, 4, 0, 0, 0, 0)),
+                        (4, (2, 3, 1, 1, 1, 1)),
+                        (5, (3, 2, 2, 2, 2, 2)),
+                        (6, (4, 1, 3, 3, 3, 3)),
+                    ):
+                        ts_d = start_mid + day_off * 86400.0 + 4000.0
+                        slots = [{"idle": True, "seconds_left": 0} for _ in range(idle_cnt)] + [
+                            {"idle": False, "seconds_left": 600} for _ in range(4 - idle_cnt)
+                        ]
+                        caps = ["food"] * wasted
+                        sid = gs.log_state(
+                            gs.GameState(timestamp=ts_d, builder_slots=slots, resources_near_cap=caps, screen_type="city"),
+                            db_path=db_path,
+                            prune=False,
+                        )
+                        for j in range(upg_ok):
+                            aid = gs.log_action("upgrade", target="Castle", state_id=sid, db_path=db_path, timestamp=ts_d + j)
+                            gs.log_outcome(aid, verified=True, seconds_to_result=1.0, notes="verified", db_path=db_path, timestamp=ts_d + j)
+                        for j in range(upg_blk):
+                            aid = gs.log_action("upgrade", target="Academy", state_id=sid, db_path=db_path, timestamp=ts_d + 20 + j)
+                            gs.log_outcome(aid, verified=False, seconds_to_result=1.0, notes="blocked_popup", db_path=db_path, timestamp=ts_d + 20 + j)
+                        for j in range(recov):
+                            gs.log_action("recover", target="city", state_id=sid, db_path=db_path, timestamp=ts_d + 40 + j)
+                        for j in range(4):
+                            gs.log_planner_decision("train", reason="ok", confidence=0.8, fallback_used=(j < fb_cnt), state_id=sid, db_path=db_path, timestamp=ts_d + 60 + j)
+
+                    rep = gs.compute_daily_metrics(days=7, now=now, db_path=db_path)
+                    self.assertEqual(len(rep["daily"]), 7)
+                    self.assertEqual(rep["daily"][-1]["builder_idle_pct"], 100.0)
+                    self.assertEqual(rep["daily"][-1]["upgrades_per_day"], 1)
+                    self.assertEqual(rep["daily"][-1]["resources_wasted_at_cap"], 3)
+                    self.assertEqual(rep["daily"][-1]["blocked_rate"], 75.0)
+                    self.assertEqual(rep["daily"][-1]["recoveries_per_day"], 3)
+                    self.assertEqual(rep["daily"][-1]["planner_fallback_rate"], 75.0)
+                    reg_keys = {r["metric"] for r in rep["regressions"]}
+                    self.assertTrue(
+                        {"builder_idle_pct", "upgrades_per_day", "resources_wasted_at_cap", "blocked_rate", "recoveries_per_day", "planner_fallback_rate"}.issubset(reg_keys),
+                        reg_keys,
+                    )
+
+
+    def test_reliability_modes_auto_switch_and_watch_together_execution(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+            import reliability as rel
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(rel, "DATA_DIR", tmpdir), mock.patch.object(
+                    brain_lock, "BRAIN_FILE", tmp_brain
+                ), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(
+                    brain_lock, "LOCK_FILE", tmp_lock
+                ):
+                    import shutil
+                    shutil.copyfile(os.path.join(app.BASE_DIR, "agent_brain.default.json"), tmp_default)
+                    brain_lock.reset_brain()
+
+                    # Save 'away' mode + auto switch enabled
+                    app.save_launcher_config(
+                        {
+                            "mode": "away",
+                            "auto_mode_switch": True,
+                            "pause_on_user_active": True,
+                            "server_timezone": "UTC+2",
+                            "server_reset_hour": 4,
+                            "hourly_action_cap": 25,
+                            "stop_on_repeated_failure": True,
+                            "max_failed_recoveries": 3,
+                            "telegram_enabled": True,
+                            "telegram_bot_token": "tg-secret",
+                            "telegram_chat_id": "12345",
+                            "discord_enabled": True,
+                            "discord_webhook_url": "https://discord.example/hook",
+                        },
+                        cfg_path,
+                    )
+                    loaded = app.load_launcher_config(cfg_path)
+                    self.assertEqual(loaded["mode"], "away")
+                    self.assertEqual(loaded["server_timezone"], "UTC+2")
+                    self.assertEqual(loaded["server_reset_hour"], 4)
+                    self.assertEqual(loaded["hourly_action_cap"], 25)
+                    self.assertEqual(loaded["max_failed_recoveries"], 3)
+
+                    # User active within 10m (<600s) switches 'away' -> 'together'
+                    m1 = rel.resolve_operation_mode(config_path=cfg_path, idle_seconds=90.0)
+                    self.assertEqual(m1["mode"], "together")
+                    self.assertTrue(m1["switched"])
+                    self.assertFalse(m1["allow_taps"])
+                    self.assertEqual(app.load_launcher_config(cfg_path)["mode"], "together")
+
+                    # User idle >=10m (>=600s) switches automatically back to 'away'
+                    m2 = rel.resolve_operation_mode(config_path=cfg_path, idle_seconds=650.0)
+                    self.assertEqual(m2["mode"], "away")
+                    self.assertTrue(m2["switched"])
+                    self.assertTrue(m2["allow_taps"])
+                    self.assertEqual(app.load_launcher_config(cfg_path)["mode"], "away")
+
+                    # 'watch' mode stays learn-only even when user is idle (never taps)
+                    app.save_launcher_config({"mode": "watch", "auto_restore_mode": ""}, cfg_path)
+                    m_watch = rel.resolve_operation_mode(config_path=cfg_path, idle_seconds=900.0)
+                    self.assertEqual(m_watch["mode"], "watch")
+                    self.assertFalse(m_watch["switched"])
+                    self.assertTrue(m_watch["learn_only"])
+                    self.assertFalse(m_watch["allow_taps"])
+
+                    # bot.run() in 'watch' mode never calls ensure_game_foreground and sleeps 30s
+                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(False, 999.0)), mock.patch.object(
+                        agent, "ensure_game_foreground"
+                    ) as m_fg, mock.patch("time.sleep", side_effect=KeyboardInterrupt) as m_sleep:
+                        with self.assertLogs("IKAgent", level="INFO") as cm:
+                            agent.run()
+                    self.assertTrue(any("[MODE: WATCH]" in ln for ln in cm.output))
+                    m_fg.assert_not_called()
+                    m_sleep.assert_called_once_with(30)
+
+                    # bot.run() in 'together' mode records suggestion but makes no taps
+                    app.save_launcher_config({"mode": "together", "auto_restore_mode": ""}, cfg_path)
+                    with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(False, 999.0)), mock.patch.object(
+                        agent, "ensure_game_foreground"
+                    ) as m_fg2, mock.patch.object(
+                        bot, "record_shadow_prediction", return_value=77
+                    ) as m_pred, mock.patch("time.sleep", side_effect=KeyboardInterrupt) as m_sleep2:
+                        with self.assertLogs("IKAgent", level="INFO") as cm2:
+                            agent.run()
+                    self.assertTrue(any("[MODE: TOGETHER]" in ln for ln in cm2.output))
+                    m_pred.assert_called_once()
+                    m_fg2.assert_not_called()
+                    m_sleep2.assert_called_once_with(30)
+
+    def test_watchdogs_bluestacks_registry_backoff_mocked_adb_and_relaunch(self):
+        import reliability as rel
+
+        # 1. Registry + known folder detection
+        reg_exe = rel.find_bluestacks_exe(
+            registry_reader=lambda k, v: r"D:\\Games\BlueStacks_nxt" if (k == r"SOFTWARE\BlueStacks_nxt" and v == "InstallDir") else None,
+            path_exists=lambda path: path == r"D:\\Games\BlueStacks_nxt\HD-Player.exe",
+            os_name="nt",
+        )
+        self.assertEqual(reg_exe, r"D:\\Games\BlueStacks_nxt\HD-Player.exe")
+
+        folder_exe = rel.find_bluestacks_exe(
+            registry_reader=lambda _k, _v: None,
+            path_exists=lambda path: path == r"D:\Program Files\BlueStacks_nxt\HD-Player.exe",
+            os_name="nt",
+        )
+        self.assertEqual(folder_exe, r"D:\Program Files\BlueStacks_nxt\HD-Player.exe")
+
+        # 2. BlueStacks watchdog launch, backoff wait & retry limit
+        wd = rel.WatchdogManager(adb_connect_port="5555", max_bs_retries=2, bs_backoff_base=10.0)
+        popen_calls: list[list[str]] = []
+        clock = [1000.0]
+
+        def fake_popen(cmd, **_kw):
+            popen_calls.append(cmd)
+            return mock.MagicMock()
+
+        ok1, r1 = wd.ensure_bluestacks_running(
+            is_running_fn=lambda: False,
+            find_exe_fn=lambda: r"C:\Program Files\BlueStacks_nxt\HD-Player.exe",
+            popen_fn=fake_popen,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: clock[0],
+            wait_ready_seconds=0.0,
+        )
+        self.assertTrue(ok1)
+        self.assertEqual(r1, "bluestacks_launched")
+        self.assertEqual(len(popen_calls), 1)
+
+        # Backoff blocks immediate retry before next_bs_retry_at (1000 + 10 = 1010)
+        clock[0] = 1005.0
+        ok_wait, r_wait = wd.ensure_bluestacks_running(
+            is_running_fn=lambda: False,
+            find_exe_fn=lambda: r"C:\Program Files\BlueStacks_nxt\HD-Player.exe",
+            popen_fn=fake_popen,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: clock[0],
+            wait_ready_seconds=0.0,
+        )
+        self.assertFalse(ok_wait)
+        self.assertEqual(r_wait, "bluestacks_backoff_wait")
+
+        # Advance past backoff -> 2nd launch succeeds; 3rd hits retry limit
+        clock[0] = 1015.0
+        ok2, r2 = wd.ensure_bluestacks_running(
+            is_running_fn=lambda: False,
+            find_exe_fn=lambda: r"C:\Program Files\BlueStacks_nxt\HD-Player.exe",
+            popen_fn=fake_popen,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: clock[0],
+            wait_ready_seconds=0.0,
+        )
+        self.assertTrue(ok2)
+        self.assertEqual(r2, "bluestacks_launched")
+
+        clock[0] = 2000.0
+        ok_limit, r_limit = wd.ensure_bluestacks_running(
+            is_running_fn=lambda: False,
+            find_exe_fn=lambda: r"C:\Program Files\BlueStacks_nxt\HD-Player.exe",
+            popen_fn=fake_popen,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: clock[0],
+            wait_ready_seconds=0.0,
+        )
+        self.assertFalse(ok_limit)
+        self.assertEqual(r_limit, "bluestacks_retry_limit_reached")
+
+        # Running resets retry counter
+        ok_run, r_run = wd.ensure_bluestacks_running(is_running_fn=lambda: True)
+        self.assertTrue(ok_run)
+        self.assertEqual(r_run, "running")
+        self.assertEqual(wd.bs_retry_count, 0)
+
+        # 3. Mocked ADB reconnect watchdog & game foreground relaunch
+        class FakeDevice:
+            def __init__(self):
+                self.serial = "127.0.0.1:5555"
+                self.launched = False
+                self.commands = []
+
+            def shell(self, cmd: str) -> str:
+                self.commands.append(cmd)
+                if cmd == "echo ik_ok":
+                    return "ik_ok"
+                if "monkey -p com.gtarcade.ioe.global" in cmd:
+                    self.launched = True
+                    return "Events injected: 1"
+                if "mCurrentFocus" in cmd:
+                    return (
+                        "mCurrentFocus=Window{123 com.gtarcade.ioe.global/MainActivity}"
+                        if self.launched
+                        else "mCurrentFocus=Window{123 com.android.launcher3/Launcher}"
+                    )
+                return ""
+
+        client_calls = [0]
+        fake_dev = FakeDevice()
+
+        class FakeAdbClient:
+            def __init__(self, host="127.0.0.1", port=5037):
+                pass
+
+            def devices(self):
+                client_calls[0] += 1
+                # Empty before adb connect runs, connected afterwards
+                return [] if client_calls[0] == 1 else [fake_dev]
+
+        adb_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            adb_cmds.append(cmd)
+            return mock.MagicMock(returncode=0, stdout="connected to 127.0.0.1:5555", stderr="")
+
+        dev_out, adb_status = wd.reconnect_adb(
+            current_device=None,
+            adb_client_cls=FakeAdbClient,
+            run_cmd=fake_run,
+            adb_exe=r"C:\BS\HD-Adb.exe",
+            sleep_fn=lambda _s: None,
+            retry_delay=0.0,
+        )
+        self.assertIs(dev_out, fake_dev)
+        self.assertEqual(adb_status, "adb_reconnected")
+        self.assertTrue(any("127.0.0.1:5555" in cmd for cmd in adb_cmds))
+
+        fg_ok, fg_status = wd.ensure_game_foreground(fake_dev, sleep_fn=lambda _s: None, relaunch_wait=0.0)
+        self.assertTrue(fg_ok)
+        self.assertEqual(fg_status, "relaunched")
+        self.assertTrue(any("monkey -p com.gtarcade.ioe.global" in c for c in fake_dev.commands))
+
+    def test_daily_scheduler_and_safety_guardrails(self):
+        from datetime import datetime, timezone
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import reliability as rel
+
+            # 1. Server reset key respects configurable timezone & reset hour
+            with tempfile.TemporaryDirectory() as tmpdir:
+                sched_file = os.path.join(tmpdir, "daily_schedule_state.json")
+                sched = rel.DailyScheduler(server_tz="UTC+2", reset_hour=4, state_path=sched_file)
+
+                # 2026-12-14 01:30 UTC -> 03:30 UTC+2 -> before 04:00 reset -> logical day 2026-12-13
+                t_before = datetime(2026, 12, 14, 1, 30, tzinfo=timezone.utc).timestamp()
+                # 2026-12-14 02:30 UTC -> 04:30 UTC+2 -> after 04:00 reset -> logical day 2026-12-14
+                t_after = datetime(2026, 12, 14, 2, 30, tzinfo=timezone.utc).timestamp()
+
+                st1 = sched.refresh_schedule(now=t_before)
+                self.assertEqual(st1["reset_key"], "2026-12-13")
+                self.assertTrue(st1["reset_occurred"])
+                self.assertEqual(len(st1["due_tasks"]), len(rel.DEFAULT_DAILY_TASKS))
+
+                sched.mark_all_completed(now=t_before)
+                st1_done = sched.refresh_schedule(now=t_before + 60)
+                self.assertEqual(st1_done["due_tasks"], [])
+
+                st2 = sched.refresh_schedule(now=t_after)
+                self.assertEqual(st2["reset_key"], "2026-12-14")
+                self.assertTrue(st2["reset_occurred"])
+                self.assertEqual(len(st2["due_tasks"]), len(rel.DEFAULT_DAILY_TASKS))
+
+            # 2. SafetyGuard: hourly cap, human delays, and hard no-gems rule
+            sleeps: list[float] = []
+            guard = rel.SafetyGuard(hourly_action_cap=2, delay_enabled=True, delay_min=0.4, delay_max=0.9)
+            self.assertTrue(guard.record_action(now=1000.0))
+            self.assertTrue(guard.record_action(now=1010.0))
+            can_3, used_3, cap_3 = guard.can_perform_action(now=1020.0)
+            self.assertFalse(can_3)
+            self.assertEqual((used_3, cap_3), (2, 2))
+            self.assertFalse(guard.record_action(now=1020.0))
+            # After 1 hour expires, capacity frees up
+            self.assertTrue(guard.record_action(now=4601.0))
+
+            d_val = guard.human_delay(sleep_fn=sleeps.append)
+            self.assertTrue(0.4 <= d_val <= 0.9)
+            self.assertEqual(sleeps, [d_val])
+
+            # Hard rule: bot.tap_point & tap_text_ocr block gem/diamond/spend taps
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.device = mock.MagicMock()
+            agent.safety_guard = rel.SafetyGuard(hourly_action_cap=50, delay_enabled=False)
+            agent._last_ocr_items = [
+                ("Spend Gems", "Spend 200 Gems", 960, 620),
+                ("Confirm", "Confirm", 960, 640),
+            ]
+            with self.assertLogs("IKAgent", level="WARNING") as cm:
+                agent.tap_point(960, 635)
+            agent.device.shell.assert_not_called()
+            self.assertTrue(any("[SAFETY BLOCKED]" in ln for ln in cm.output))
+
+            blocked_ocr = agent.tap_text_ocr(agent._last_ocr_items, ["Buy with Gems"])
+            self.assertFalse(blocked_ocr)
+            agent.device.shell.assert_not_called()
+
+    def test_alerts_mocked_http_and_circuit_breaker_stop(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+            import reliability as rel
+
+            received_posts: list[tuple[str, dict]] = []
+
+            class AlertWebhookHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length).decode("utf-8")
+                    received_posts.append((self.path, json.loads(raw)))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
+
+            server = HTTPServer(("127.0.0.1", 0), AlertWebhookHandler)
+            host, port = server.server_address
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                base_url = f"http://{host}:{port}"
+                # 1. Mocked HTTP Telegram + Discord alert delivery
+                ok_tg, _ = rel.send_telegram_alert(
+                    "tok-123",
+                    "999",
+                    "Stuck alert!",
+                    post_fn=lambda _u, body, t: rel._http_post_json(f"{base_url}/bot/tok-123/sendMessage", body, t),
+                )
+                self.assertTrue(ok_tg)
+                ok_dc, _ = rel.send_discord_alert(f"{base_url}/discord/webhook", "Circuit breaker alert!")
+                self.assertTrue(ok_dc)
+                self.assertEqual(len(received_posts), 2)
+                self.assertEqual(received_posts[0][1]["chat_id"], "999")
+                self.assertEqual(received_posts[1][1]["content"], "Circuit breaker alert!")
+
+                # 2. Alert triggers inside bot: logged_out + planner_low_confidence + stuck_over_30m
+                agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                agent.screen_w = 1920
+                agent.screen_h = 1080
+                agent.device = mock.MagicMock()
+                agent.device.screencap.return_value = b"png"
+                sent_events: list[tuple[str, str, str]] = []
+
+                class StubAlerts:
+                    def send_alert(self, key, title, details="", **_kw):
+                        sent_events.append((key, title, details))
+                        return {"sent": True}
+
+                agent.alert_manager = StubAlerts()
+                import numpy as _np
+                fake_screen = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+                with mock.patch.object(bot.cv2, "imdecode", return_value=fake_screen), mock.patch.object(
+                    agent, "run_ocr", return_value=[("Logged Out", "Logged Out - Session Expired", 960, 540)]
+                ):
+                    agent.capture_state()
+                self.assertTrue(any(ev[0] == "logged_out" for ev in sent_events))
+
+                # Low-confidence planner alert
+                import shutil
+                with open(os.path.join(app.BASE_DIR, "agent_brain.default.json"), "r", encoding="utf-8") as _bf:
+                    agent.brain = json.load(_bf)
+                agent.brain["autonomy_level"] = {"builders": "auto", "troops": "auto", "research": "auto", "world": "auto"}
+                agent.use_ollama_planner = True
+                low_dec = {
+                    "chosen": "gather",
+                    "chosen_type": "world",
+                    "chosen_target": "Resource Gathering",
+                    "reason": "confidence low",
+                    "confidence": 0.0,
+                    "fallback_used": True,
+                    "fallback_reason": "validation_failed:confidence_below_threshold:0.35",
+                }
+                with mock.patch.object(bot, "enumerate_legal_actions", return_value=[{"id": "gather", "type": "world", "target": "Resource Gathering"}]), mock.patch.object(
+                    bot, "plan_next_action", return_value=low_dec
+                ):
+                    agent.select_planner_stage_order(None, base_plan=["buildings", "world"])
+                self.assertTrue(any(ev[0] == "planner_low_confidence" for ev in sent_events))
+
+                # 3. 'Stop on repeated failure' circuit breaker + 3 recoveries + stuck >30m in bot.run()
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                    tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                    tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                    tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                    app.save_launcher_config(
+                        {
+                            "mode": "away",
+                            "stop_on_repeated_failure": True,
+                            "max_failed_recoveries": 3,
+                            "stuck_alert_minutes": 30,
+                            "hourly_action_cap": 100,
+                        },
+                        cfg_path,
+                    )
+                    with mock.patch.object(rel, "DATA_DIR", tmpdir), mock.patch.object(
+                        brain_lock, "BRAIN_FILE", tmp_brain
+                    ), mock.patch.object(
+                        brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                    ), mock.patch.object(
+                        brain_lock, "LOCK_FILE", tmp_lock
+                    ), mock.patch.object(
+                        bot, "resolve_operation_mode", return_value={"mode": "away", "switched": False, "previous_mode": "away", "reason": "configured"}
+                    ):
+                        import shutil
+                        shutil.copyfile(os.path.join(app.BASE_DIR, "agent_brain.default.json"), tmp_default)
+                        brain_lock.reset_brain()
+
+                        cb_agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                        cb_agent.screen_w = 1920
+                        cb_agent.screen_h = 1080
+                        cb_agent.device = mock.MagicMock()
+                        cb_agent.use_ollama_planner = False
+                        cb_agent.consecutive_idle_cycles = 0
+                        cb_agent.any_template_matched_this_cycle = False
+                        cb_agent.alert_manager = StubAlerts()
+                        cb_agent.circuit_breaker = rel.CircuitBreaker(enabled=True, max_failed_recoveries=3)
+                        cb_agent._last_progress_ts = time.time() - 2000.0  # > 30m stuck
+                        cb_agent.daily_scheduler = rel.DailyScheduler(state_path=os.path.join(tmpdir, "daily.json"))
+                        cb_agent.daily_scheduler.mark_all_completed()
+
+                        with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(False, 999.0)), mock.patch.object(
+                            cb_agent, "ensure_game_foreground", return_value=True
+                        ), mock.patch.object(
+                            cb_agent, "capture_state", return_value=(fake_screen, [])
+                        ), mock.patch.object(
+                            cb_agent, "clear_popups"
+                        ), mock.patch.object(
+                            cb_agent, "select_planner_stage_order", return_value=([], None)
+                        ), mock.patch.object(
+                            cb_agent, "recover_to_city", return_value=False
+                        ) as m_rec, mock.patch("time.sleep"):
+                            cb_agent.run()
+
+                        self.assertTrue(cb_agent._stopped_by_circuit_breaker)
+                        self.assertEqual(m_rec.call_count, 3)
+                        keys_fired = [k for k, _, _ in sent_events]
+                        self.assertIn("stuck_over_30m", keys_fired)
+                        self.assertIn("consecutive_recoveries_3", keys_fired)
+                        self.assertIn("circuit_breaker_stopped", keys_fired)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+    def test_release_v110_spec_workflow_and_versions(self):
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+
+            self.assertEqual(app.APP_VERSION, "1.1.0")
+            self.assertEqual(bot.APP_VERSION, "1.1.0")
+
+        with open(os.path.join(app.BASE_DIR, "package.json"), "r", encoding="utf-8") as f:
+            pkg = json.load(f)
+        self.assertEqual(pkg["version"], "1.1.0")
+        self.assertIn("discover", pkg["scripts"]["lint"])
+
+        with open(os.path.join(app.BASE_DIR, "installer", "IK-Agent-Setup.iss"), "r", encoding="utf-8") as f:
+            iss = f.read()
+        self.assertIn('#define AppVersion "1.1.0"', iss)
+
+        with open(os.path.join(app.BASE_DIR, "IK-Agent.spec"), "r", encoding="utf-8") as f:
+            spec_txt = f.read()
+        for mod_file in ("game_state.py", "planner.py", "memory.py", "reliability.py"):
+            self.assertIn(f'("{mod_file}", ".")', spec_txt)
+        self.assertIn('"sqlite3"', spec_txt)
+        self.assertNotIn("test_agent.py", spec_txt)
+
+        with open(os.path.join(app.BASE_DIR, ".github", "workflows", "release-windows.yml"), "r", encoding="utf-8") as f:
+            wf_txt = f.read()
+        self.assertIn('unittest discover -p "test_*.py"', wf_txt)
+        for staged in ("game_state.py", "planner.py", "memory.py", "reliability.py"):
+            self.assertIn(f'"{staged}"', wf_txt)
+        self.assertIn("1.1.0", wf_txt)
+
+    def test_first_run_privacy_defaults_off_and_export_diagnostics_redacted(self):
+        import zipfile
+        import knowledge_capture as kc
+        import game_state as gs
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_cfg = os.path.join(tmpdir, "nonexistent_config.json")
+            defaults = app.load_launcher_config(missing_cfg)
+            self.assertFalse(defaults["knowledge_capture"])
+            self.assertFalse(defaults["github_sync_enabled"])
+            self.assertFalse(defaults["privacy_acknowledged"])
+
+            with mock.patch.object(kc, "DATA_DIR", tmpdir):
+                prefs = kc.read_github_sync_prefs()
+                self.assertFalse(prefs["knowledge_capture"])
+                self.assertFalse(prefs["enabled"])
+
+            cfg_path = os.path.join(tmpdir, "launcher_config.json")
+            app.save_launcher_config(
+                {
+                    "github_sync_enabled": True,
+                    "github_token": "ghp_supersecretgithubtoken123456",
+                    "telegram_enabled": True,
+                    "telegram_bot_token": "123456:ABC-DEF_secret_bot_token",
+                    "telegram_chat_id": "999888",
+                    "discord_enabled": True,
+                    "discord_webhook_url": "https://discord.com/api/webhooks/111222/secretwebhook",
+                },
+                cfg_path,
+            )
+            with open(os.path.join(tmpdir, "ik_agent.log"), "w", encoding="utf-8") as f:
+                f.write("2026-12-14 18:10:00 [INFO] Testing ghp_inlineTokenSecret12345678\n")
+                f.write("2026-12-14 18:10:01 [INFO] POST https://discord.com/api/webhooks/555/mysecret\n")
+            with open(os.path.join(tmpdir, "teach_agent.log"), "w", encoding="utf-8") as f:
+                f.write("2026-12-14 18:10:02 [INFO] Learner Authorization: Bearer supersecretbearer\n")
+
+            # Add screenshot files that MUST be excluded from diagnostics zip
+            dbg_dir = os.path.join(tmpdir, "debug_captures")
+            kb_dir = os.path.join(tmpdir, "knowledge_base")
+            os.makedirs(dbg_dir, exist_ok=True)
+            os.makedirs(kb_dir, exist_ok=True)
+            with open(os.path.join(dbg_dir, "secret_screen.png"), "wb") as f:
+                f.write(b"PNG_FAKE")
+            with open(os.path.join(kb_dir, "crop.png"), "wb") as f:
+                f.write(b"PNG_FAKE")
+
+            db_path = os.path.join(tmpdir, "game_state.db")
+            gs.log_state(gs.GameState(screen_type='city'), db_path=db_path)
+            out_zip = os.path.join(tmpdir, "exported_diag.zip")
+            ok, res_path, info = app.export_diagnostics_zip(
+                output_path=out_zip,
+                data_dir=tmpdir,
+                db_path=db_path,
+                config_path=cfg_path,
+                brain_data={"building_scores": {"Castle": 10.0}},
+            )
+            self.assertTrue(ok, res_path)
+            self.assertTrue(os.path.exists(out_zip))
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = zf.namelist()
+                self.assertIn("manifest.json", names)
+                self.assertIn("config/launcher_config_redacted.json", names)
+                self.assertIn("metrics/metrics_7d.json", names)
+                self.assertIn("brain/agent_brain.json", names)
+                self.assertIn("logs/ik_agent.log", names)
+                self.assertIn("logs/teach_agent.log", names)
+                self.assertFalse(any(n.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")) for n in names))
+                self.assertFalse(any("debug_captures" in n or "knowledge_base" in n for n in names))
+
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["app_version"], "1.1.0")
+
+                red_cfg = json.loads(zf.read("config/launcher_config_redacted.json").decode("utf-8"))
+                self.assertEqual(red_cfg["github_token"], "[REDACTED]")
+                self.assertEqual(red_cfg["telegram_bot_token"], "[REDACTED]")
+                self.assertEqual(red_cfg["telegram_chat_id"], "[REDACTED]")
+                self.assertEqual(red_cfg["discord_webhook_url"], "[REDACTED]")
+
+                ik_log_txt = zf.read("logs/ik_agent.log").decode("utf-8")
+                self.assertNotIn("ghp_inlineTokenSecret12345678", ik_log_txt)
+                self.assertNotIn("555/mysecret", ik_log_txt)
+                self.assertIn("[REDACTED", ik_log_txt)
+
+                teach_log_txt = zf.read("logs/teach_agent.log").decode("utf-8")
+                self.assertNotIn("supersecretbearer", teach_log_txt)
+                self.assertIn("[REDACTED]", teach_log_txt)
 
 # --- Strict Constraints Static Audit ---
 
@@ -1653,16 +3433,131 @@ class TestDashboardJourneys(unittest.TestCase):
             self.assertEqual(dash.btn_download_vision.cget("text"), "✓")
             self.assertEqual(dash.btn_download_vision.cget("fg"), "#22C55E")
 
-        # 7. Verify Setup & Diagnostics modal opens cleanly
+        # 7. Verify Setup & Diagnostics modal and Shadow Panel open & override autonomy cleanly
         with mock.patch.object(app, "check_ollama_status", return_value=(True, "Ollama online · 'moondream' installed")):
             dash.open_setup_modal()
             self.assertIsNotNone(dash._setup_win)
+
+        with mock.patch.object(
+            app,
+            "load_shadow_stats_safe",
+            return_value={
+                "builders": {"total": 40, "matches": 35, "rolling_agreement_pct": 87.5, "updated_at": 1.0},
+                "troops": {"total": 10, "matches": 4, "rolling_agreement_pct": 40.0, "updated_at": 1.0},
+                "research": {"total": 0, "matches": 0, "rolling_agreement_pct": 0.0, "updated_at": 0.0},
+                "world": {"total": 0, "matches": 0, "rolling_agreement_pct": 0.0, "updated_at": 0.0},
+            },
+        ), mock.patch.object(
+            app,
+            "set_autonomy_level_safe",
+            return_value={**self._sample_brain(), "autonomy_level": {"builders": "auto", "troops": "suggest", "research": "shadow", "world": "shadow"}, "autonomy_manual_overrides": {"troops": True}},
+        ) as mock_set_lvl:
+            dash.open_shadow_panel()
+            self.assertIsNotNone(dash._shadow_win)
+            self.assertIn("87.5%", dash._shadow_stat_vars["builders"].get())
+            dash._shadow_combos["troops"].trigger_select("suggest")
+            mock_set_lvl.assert_called_once_with("troops", "suggest")
+            self.assertEqual(dash._shadow_level_vars["troops"].get(), "suggest")
+
+        # 7b. Verify Playbook panel opens and pin/edit/delete actions operate cleanly
+        sample_rules = [
+            {"id": 1, "rule_text": "Prioritize Castle first", "decision_type": "builders", "evidence_count": 3, "confidence": 0.88, "pinned": False}
+        ]
+        with mock.patch.object(app, "load_playbook_rules_safe", side_effect=lambda: list(sample_rules)), mock.patch.object(
+            app, "load_skills_safe", return_value=[{"skill_id": "skill:wall__train", "success_rate": 1.0, "steps": ["upgrade:Wall", "train"]}]
+        ), mock.patch.object(
+            app, "pin_playbook_rule_safe", side_effect=lambda rid, pin: (sample_rules[0].__setitem__("pinned", pin) or True)
+        ) as m_pin, mock.patch.object(
+            app, "edit_playbook_rule_safe", side_effect=lambda rid, rule_text=None, decision_type=None: (sample_rules[0].__setitem__("rule_text", rule_text) or True)
+        ) as m_edit, mock.patch.object(
+            app, "delete_playbook_rule_safe", side_effect=lambda rid: (sample_rules.clear() or True)
+        ) as m_del:
+            dash.open_playbook_panel()
+            self.assertIsNotNone(dash._playbook_win)
+            iid = dash.playbook_tree.get_children()[0]
+            dash.playbook_tree.selection_set(iid)
+            self.assertTrue(dash.pin_selected_playbook_rule())
+            m_pin.assert_called_once_with(1, True)
+            dash.playbook_tree.selection_set(dash.playbook_tree.get_children()[0])
+            self.assertTrue(dash.edit_selected_playbook_rule(new_text="Always upgrade Castle prerequisites", new_type="builders"))
+            m_edit.assert_called_once()
+            dash.playbook_tree.selection_set(dash.playbook_tree.get_children()[0])
+            self.assertTrue(dash.delete_selected_playbook_rule())
+            m_del.assert_called_once_with(1)
+
+        # 7c. Verify Metrics tab renders 7-day trend, displays 3-day regression warning, and Rollback restores snapshot
+        fake_metrics = {
+            "daily": [{"date": f"2026-12-0{i+1}", "builder_idle_pct": 25.0 * (i % 4), "upgrades_per_day": 4 - (i % 4), "resources_wasted_at_cap": i, "blocked_rate": 10.0 * i, "recoveries_per_day": i, "planner_fallback_rate": 10.0 * i} for i in range(7)],
+            "summary": {"builder_idle_pct": 50.0, "upgrades_per_day": 2.5, "resources_wasted_at_cap": 6, "blocked_rate": 20.0, "recoveries_per_day": 1.5, "planner_fallback_rate": 15.0},
+            "regressions": [{"metric": "builder_idle_pct", "label": "Builder Idle %", "message": "Builder Idle % worsened for 3 consecutive days (25.0 -> 100.0)"}],
+        }
+        with mock.patch.object(app, "load_daily_metrics_safe", return_value=fake_metrics), mock.patch.object(
+            app, "list_brain_versions_safe", return_value=["brain_20261214_170000_001_nightly.json"]
+        ), mock.patch.object(
+            app, "rollback_brain_safe", return_value=self._sample_brain()
+        ) as m_rb:
+            dash.open_metrics_panel()
+            self.assertIsNotNone(dash._metrics_win)
+            self.assertEqual(len(dash.metrics_tree.get_children()), 7)
+            self.assertIn("Regression Warning", dash.metrics_warning_var.get())
+            self.assertTrue(dash.rollback_selected_brain("brain_20261214_170000_001_nightly.json"))
+            m_rb.assert_called_once_with("brain_20261214_170000_001_nightly.json")
+
+        # 7d. Verify Always-On Reliability & Alerts modal opens cleanly
+        dash.open_reliability_panel()
+        self.assertIsNotNone(dash._reliability_win)
+
+        # 7e. Verify First-Run Privacy panel & Export Diagnostics action
+        dash.open_privacy_panel(first_run=True)
+        self.assertIsNotNone(dash._privacy_win)
+        self.assertFalse(dash.knowledge_capture_var.get())
+        self.assertFalse(dash.github_sync_var.get())
+        dash.accept_privacy_preferences(capture_enabled=False, sync_enabled=False)
+        self.assertTrue(dash.privacy_acknowledged_var.get())
+        with tempfile.TemporaryDirectory() as zdir:
+            zout = os.path.join(zdir, "diag_test.zip")
+            ok_z, path_z, info_z = dash.export_diagnostics_clicked(output_path=zout)
+            self.assertTrue(ok_z, path_z)
+            self.assertTrue(os.path.exists(zout))
+            self.assertIn("manifest.json", info_z["files"])
 
         # 8. Clean shutdown persists preferences safely
         with tempfile.TemporaryDirectory() as tmpdir:
             with mock.patch.object(app, "LAUNCHER_CONFIG", os.path.join(tmpdir, "launcher_config.json")):
                 dash.on_close()
         self.assertTrue(root.destroyed)
+
+
+
+
+    def test_ollama_download_utf8_spinner_bytes_no_charmap_error(self):
+        import io
+        root = _FakeRoot()
+        dash = app.IKAgentDashboard(root)
+        time.sleep(0.1)
+        raw_bytes = b"pulling manifest\r\npulling layers \xe2\xa0\x8f 42%\r\nsuccess\r\n"
+
+        class _FakePopen:
+            def __init__(self, *args, **kwargs):
+                self.kwargs = kwargs
+                self.stdout = io.TextIOWrapper(
+                    io.BytesIO(raw_bytes),
+                    encoding=kwargs.get("encoding", "cp1252"),
+                    errors=kwargs.get("errors", "strict"),
+                )
+
+            def wait(self):
+                return 0
+
+        with mock.patch("subprocess.Popen", side_effect=_FakePopen) as m_popen:
+            dash.download_vision_model("qwen2.5vl:3b")
+            deadline = time.time() + 2.0
+            while "qwen2.5vl:3b" in dash._downloading_vision_models and time.time() < deadline:
+                time.sleep(0.02)
+
+        self.assertIn("qwen2.5vl:3b", dash._downloaded_vision_models)
+        self.assertEqual(m_popen.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(m_popen.call_args.kwargs.get("errors"), "replace")
 
 
 if __name__ == "__main__":

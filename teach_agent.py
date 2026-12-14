@@ -22,6 +22,13 @@ from knowledge_capture import (
     capture_learned_knowledge_async,
     read_github_sync_prefs,
 )
+from game_state import (
+    SHADOW_PREDICTION_INTERVAL_SECONDS,
+    USER_ACTIVITY_PAUSE_SECONDS,
+    get_user_idle_seconds,
+    record_human_action_and_compare,
+    record_shadow_prediction,
+)
 
 GAME_PACKAGE = "com.gtarcade.ioe.global"
 DATA_DIR = get_data_dir()
@@ -39,6 +46,104 @@ if not logger.handlers:
 
 ocr = None
 tap_queue: queue.Queue = queue.Queue(maxsize=1)
+_LAST_TOUCH_ACTIVITY_TS = 0.0
+
+CANONICAL_TASK_ACTIONS: dict[str, tuple[str, str]] = {
+    "Train Troops": ("train", "troops"),
+    "Heal Wounded": ("heal", "troops"),
+    "Collect Troops": ("collect", "troops"),
+    "Academy Research": ("research", "research"),
+    "Resource Gathering": ("gather", "world"),
+    "Gnome Hunting": ("gnome_hunt", "world"),
+    "Alliance Help": ("alliance_help", ""),
+}
+
+
+def classify_human_tap_action(
+    items: list[tuple[str, int, int]],
+    px: int,
+    py: int,
+    width: int,
+    height: int,
+) -> tuple[str, str, str] | None:
+    """Maps a human tap's OCR context to (canonical_action, target, decision_type)."""
+    if not items:
+        return None
+    x_tol_btn = int(0.073 * width)
+    y_tol_btn = int(0.056 * height)
+    x_col_max = int(0.47 * width)
+    y_tol_row = int(0.078 * height)
+
+    tapped_upgrade = any(
+        re.search(r"\bupgrade\b", t, re.IGNORECASE)
+        and abs(cx - px) < x_tol_btn
+        and abs(cy - py) < y_tol_btn
+        for t, cx, cy in items
+    )
+    if tapped_upgrade:
+        candidates: list[tuple[int, str]] = []
+        for t, cx, cy in items:
+            if cx < x_col_max and abs(cy - py) < y_tol_row:
+                b_name = normalize_extra_building_name(t) or normalize_building_name(t)
+                if b_name:
+                    candidates.append((abs(cy - py), b_name))
+        if candidates:
+            candidates.sort(key=lambda it: it[0])
+            b_name = candidates[0][1]
+            return f"upgrade:{b_name}", b_name, "builders"
+
+    nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
+    max_dist = int(0.08 * width)
+    if nearest and (abs(nearest[0][1] - px) + abs(nearest[0][2] - py)) < max_dist:
+        canonical_task = normalize_task_name(nearest[0][0])
+        if canonical_task and canonical_task in CANONICAL_TASK_ACTIONS:
+            act_name, dtype = CANONICAL_TASK_ACTIONS[canonical_task]
+            return act_name, canonical_task, dtype
+    return None
+
+
+def _record_human_shadow_telemetry(canonical_action: str, target: str, decision_type: str, px: int, py: int) -> None:
+    try:
+        res = record_human_action_and_compare(
+            canonical_action,
+            target=target,
+            decision_type=decision_type,
+            params={"x": px, "y": py},
+        )
+        if res.get("match") is not None:
+            logger.info(
+                f"[SHADOW] Human '{canonical_action}' vs predicted '{res.get('predicted_action')}' -> match={res.get('match')}"
+            )
+    except Exception as exc:
+        logger.debug(f"[SHADOW] Failed to record human action: {exc}")
+
+
+def run_shadow_prediction_tick(
+    brain: dict | None = None,
+    now: float | None = None,
+    idle_seconds: float | None = None,
+    last_touch_ts: float | None = None,
+    min_interval_seconds: float = SHADOW_PREDICTION_INTERVAL_SECONDS,
+    db_path: str | None = None,
+) -> int | None:
+    """Records a shadow prediction every 5m while the user is active (without acting)."""
+    cur_now = float(now if now is not None else time.time())
+    idle = get_user_idle_seconds() if idle_seconds is None else idle_seconds
+    touch_ts = _LAST_TOUCH_ACTIVITY_TS if last_touch_ts is None else float(last_touch_ts)
+    recently_touched = touch_ts > 0 and (cur_now - touch_ts) < USER_ACTIVITY_PAUSE_SECONDS
+    user_active = recently_touched or (idle is not None and float(idle) < USER_ACTIVITY_PAUSE_SECONDS)
+    if not user_active:
+        return None
+    cur_brain = brain if isinstance(brain, dict) else load_brain()
+    pred_id = record_shadow_prediction(
+        cur_brain,
+        now=cur_now,
+        min_interval_seconds=min_interval_seconds,
+        db_path=db_path,
+    )
+    if pred_id is not None:
+        logger.info(f"[SHADOW PREDICT] Stored 5-minute planner prediction (id={pred_id}).")
+    return pred_id
 
 
 def _get_ocr():
@@ -141,8 +246,9 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
                 logger.info(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
             else:
                 logger.info(f"[LEARNED BUILDING] Distinct building '{building_name}' recorded.")
+            _record_human_shadow_telemetry(f"upgrade:{building_name}", building_name, "builders", px, py)
             kc_prefs = read_github_sync_prefs()
-            if kc_prefs.get("knowledge_capture", True):
+            if kc_prefs.get("knowledge_capture", False):
                 capture_learned_knowledge_async(
                     screen,
                     label=building_name,
@@ -169,8 +275,15 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
             )
             new_score = updated["task_scores"].get(canonical_task, 0.0)
             logger.info(f"[LEARNED TASK] '{canonical_task}' at ({px}, {py}) -> Score: {new_score}")
+            mapped = classify_human_tap_action(items, px, py, width, height)
+            if mapped:
+                act_name, tgt_name, dtype = mapped
+            else:
+                act_name, dtype = CANONICAL_TASK_ACTIONS.get(canonical_task, (canonical_task.lower().replace(" ", "_"), ""))
+                tgt_name = canonical_task
+            _record_human_shadow_telemetry(act_name, tgt_name, dtype, px, py)
             kc_prefs = read_github_sync_prefs()
-            if kc_prefs.get("knowledge_capture", True):
+            if kc_prefs.get("knowledge_capture", False):
                 capture_learned_knowledge_async(
                     screen,
                     label=canonical_task,
@@ -185,14 +298,33 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
 
 
 def _tap_worker() -> None:
+    global _LAST_TOUCH_ACTIVITY_TS
     while True:
         device, px, py, width, height = tap_queue.get()
+        _LAST_TOUCH_ACTIVITY_TS = time.time()
+        try:
+            from reliability import resolve_operation_mode
+
+            m_info = resolve_operation_mode(idle_seconds=0.0)
+            if m_info.get("switched"):
+                logger.info(f"[MODE] Human touch detected -> switched to '{m_info['mode']}'.")
+        except Exception:
+            pass
         try:
             analyze_human_tap(device, px, py, width, height)
         except Exception as e:
             logger.error(f"Tap analysis error: {e}")
         finally:
             tap_queue.task_done()
+
+
+def _shadow_prediction_worker() -> None:
+    while True:
+        try:
+            run_shadow_prediction_tick()
+        except Exception as e:
+            logger.debug(f"[SHADOW] Periodic prediction skipped: {e}")
+        time.sleep(30)
 
 
 if __name__ == "__main__":
@@ -204,6 +336,7 @@ if __name__ == "__main__":
         f"{len(brain.get('task_scores', {}))} tasks, {len(brain.get('learned_events', []))} learned events)."
     )
     threading.Thread(target=_tap_worker, daemon=True).start()
+    threading.Thread(target=_shadow_prediction_worker, daemon=True).start()
     logger.info("Background Auto-Learner started. Waiting for Infinity Kingdom...")
 
     while True:

@@ -4,7 +4,7 @@
 ; zero Python setup, automatic Desktop & Start Menu shortcuts, clean Uninstall).
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 #define AppName "Infinity Kingdom Agent"

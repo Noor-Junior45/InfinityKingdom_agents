@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
+import sys
 from PyInstaller.utils.hooks import (
     collect_all,
     collect_data_files,
@@ -12,7 +13,10 @@ datas = [
     ("teach_agent.py", "."),
     ("learn_from_video.py", "."),
     ("knowledge_capture.py", "."),
-    ("test_agent.py", "."),
+    ("game_state.py", "."),
+    ("planner.py", "."),
+    ("memory.py", "."),
+    ("reliability.py", "."),
     ("agent_brain.default.json", "."),
     ("templates", "templates"),
     ("assets", "assets"),
@@ -30,15 +34,23 @@ hiddenimports = [
     "shutil",
     "urllib.request",
     "urllib.error",
+    "zoneinfo",
     "http.client",
     "flatbuffers",
     "packaging",
     "packaging.version",
     "six",
+    "sqlite3",
+    "_sqlite3",
 ]
 
 datas += collect_data_files("rapidocr_onnxruntime")
 binaries += collect_dynamic_libs("onnxruntime")
+for _dll_dir in (os.path.dirname(sys.executable), os.path.join(os.path.dirname(sys.executable), "DLLs")):
+    for _dll_name in ("sqlite3.dll", "_sqlite3.pyd"):
+        _cand = os.path.join(_dll_dir, _dll_name)
+        if os.path.exists(_cand):
+            binaries.append((_cand, "."))
 
 for pkg in (
     "rapidocr_onnxruntime",

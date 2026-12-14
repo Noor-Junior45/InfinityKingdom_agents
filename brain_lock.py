@@ -45,7 +45,13 @@ BUNDLE_DIR = get_bundle_dir()
 DATA_DIR = get_data_dir()
 BRAIN_FILE = os.path.join(DATA_DIR, "agent_brain.json")
 DEFAULT_BRAIN_FILE = os.path.join(BUNDLE_DIR, "agent_brain.default.json")
+_DEFAULT_DATA_DIR = DATA_DIR
+_DEFAULT_BRAIN_FILE = BRAIN_FILE
 LOCK_FILE = os.path.join(DATA_DIR, "agent_brain.json.lock")
+_DEFAULT_VERSIONS_DIR = os.path.join(DATA_DIR, "brain_versions")
+BRAIN_VERSIONS_DIR = _DEFAULT_VERSIONS_DIR
+MAX_BRAIN_VERSIONS = 14
+EPSILON_EXPLORE = 0.1
 
 BUILDING_WHITELIST = [
     "Castle",
@@ -153,6 +159,13 @@ DEFAULT_BRAIN = {
     "active_timers": {},
     "learned_events": [],
     "vision_memory": {},
+    "autonomy_level": {
+        "builders": "shadow",
+        "troops": "shadow",
+        "research": "shadow",
+        "world": "shadow",
+    },
+    "autonomy_manual_overrides": {},
     "telemetry": {
         "vision_recalls": 0,
         "vision_failures": 0,
@@ -172,6 +185,11 @@ DEFAULT_BRAIN = {
 
 MAX_LEARNED_EVENTS = 25
 MAX_VISION_MEMORY = 30
+
+DECISION_TYPES = ("builders", "troops", "research", "world")
+AUTONOMY_LEVELS = ("shadow", "suggest", "auto")
+AUTO_PROMOTION_MIN_SAMPLES = 30
+AUTO_PROMOTION_MIN_AGREEMENT = 80.0
 
 
 def enforce_single_instance(pid_file: str) -> None:
@@ -481,6 +499,19 @@ def _sanitize_brain_dict(data: dict) -> dict:
         for _, key, item in sanitized_vision[:MAX_VISION_MEMORY]:
             clean["vision_memory"][key] = item
 
+    raw_aut = data.get("autonomy_level", {})
+    clean["autonomy_level"] = {}
+    for dtype in DECISION_TYPES:
+        lvl = str(raw_aut.get(dtype, "shadow") if isinstance(raw_aut, dict) else "shadow").strip().lower()
+        clean["autonomy_level"][dtype] = lvl if lvl in AUTONOMY_LEVELS else "shadow"
+
+    raw_overrides = data.get("autonomy_manual_overrides", {})
+    clean["autonomy_manual_overrides"] = {}
+    if isinstance(raw_overrides, dict):
+        for dtype in DECISION_TYPES:
+            if raw_overrides.get(dtype):
+                clean["autonomy_manual_overrides"][dtype] = True
+
     raw_tel = data.get("telemetry", {})
     if isinstance(raw_tel, dict):
         for k in DEFAULT_BRAIN["telemetry"]:
@@ -597,6 +628,8 @@ def save_brain(
     active_timers_update: dict[str, int | float] | None = None,
     learned_events_append: list[dict[str, object]] | None = None,
     vision_memory_update: dict[str, dict[str, object]] | None = None,
+    autonomy_level_update: dict[str, str] | None = None,
+    autonomy_manual_override_update: dict[str, bool] | None = None,
     telemetry_deltas: dict[str, int] | None = None,
     apply_decay: bool = False,
 ) -> dict:
@@ -710,6 +743,23 @@ def save_brain(
                 merged["last_used"] = now_ts
                 v_mem[key] = merged
 
+        if autonomy_level_update:
+            aut_map = current.setdefault("autonomy_level", copy.deepcopy(DEFAULT_BRAIN["autonomy_level"]))
+            for dtype, lvl in autonomy_level_update.items():
+                if dtype in DECISION_TYPES:
+                    norm_lvl = str(lvl or "").strip().lower()
+                    if norm_lvl in AUTONOMY_LEVELS:
+                        aut_map[dtype] = norm_lvl
+
+        if autonomy_manual_override_update is not None:
+            ovr_map = current.setdefault("autonomy_manual_overrides", {})
+            for dtype, flag in autonomy_manual_override_update.items():
+                if dtype in DECISION_TYPES:
+                    if flag:
+                        ovr_map[dtype] = True
+                    else:
+                        ovr_map.pop(dtype, None)
+
         if telemetry_deltas:
             tel = current.setdefault("telemetry", copy.deepcopy(DEFAULT_BRAIN["telemetry"]))
             for t_key, inc in telemetry_deltas.items():
@@ -727,3 +777,217 @@ def save_brain(
             tel["last_decay_cycle"] = int(current["stats"].get("cycles", 0))
 
         return _write_brain_unlocked(current)
+
+
+def can_promote_to_auto(total_samples: int, agreement_pct: float) -> bool:
+    """Returns True only when >=30 samples reach >=80% rolling agreement."""
+    return int(total_samples) >= AUTO_PROMOTION_MIN_SAMPLES and float(agreement_pct) >= AUTO_PROMOTION_MIN_AGREEMENT
+
+
+def compute_autonomy_level(
+    total_samples: int,
+    agreement_pct: float,
+    current_level: str = "shadow",
+    manual_override: bool = False,
+) -> str:
+    """Computes effective autonomy_level ('shadow' | 'suggest' | 'auto') honoring gating & UI overrides."""
+    cur = str(current_level or "shadow").strip().lower()
+    if cur not in AUTONOMY_LEVELS:
+        cur = "shadow"
+    if manual_override:
+        return cur
+    if can_promote_to_auto(total_samples, agreement_pct):
+        return "auto"
+    if cur == "auto":
+        return "suggest" if int(total_samples) >= 10 else "shadow"
+    return cur
+
+
+def set_manual_autonomy_level(decision_type: str, level: str) -> dict:
+    """Persists a manual UI override for a decision_type's autonomy_level atomically."""
+    if decision_type not in DECISION_TYPES:
+        raise ValueError(f"Unsupported decision_type: {decision_type}")
+    norm_lvl = str(level or "").strip().lower()
+    if norm_lvl not in AUTONOMY_LEVELS:
+        raise ValueError(f"Unsupported autonomy level: {level}")
+    return save_brain(
+        autonomy_level_update={decision_type: norm_lvl},
+        autonomy_manual_override_update={decision_type: True},
+    )
+
+
+def sync_autonomy_from_shadow_stats(stats_map: dict[str, dict]) -> dict:
+    """Updates brain autonomy_level for non-manually-overridden decision types from rolling stats."""
+    current = load_brain()
+    aut = current.get("autonomy_level", {})
+    overrides = current.get("autonomy_manual_overrides", {})
+    updates: dict[str, str] = {}
+    for dtype in DECISION_TYPES:
+        row = stats_map.get(dtype) or {}
+        total = int(row.get("total", 0))
+        pct = float(row.get("rolling_agreement_pct", 0.0))
+        target_lvl = compute_autonomy_level(
+            total_samples=total,
+            agreement_pct=pct,
+            current_level=str(aut.get(dtype, "shadow")),
+            manual_override=bool(overrides.get(dtype, False)),
+        )
+        if target_lvl != aut.get(dtype):
+            updates[dtype] = target_lvl
+    if updates:
+        return save_brain(autonomy_level_update=updates)
+    return current
+
+
+def _resolve_versions_dir(versions_dir: str | None = None) -> str:
+    if versions_dir:
+        return str(versions_dir)
+    if BRAIN_VERSIONS_DIR != _DEFAULT_VERSIONS_DIR:
+        return BRAIN_VERSIONS_DIR
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "brain_versions")
+    if BRAIN_FILE != _DEFAULT_BRAIN_FILE:
+        return os.path.join(os.path.dirname(os.path.abspath(BRAIN_FILE)), "brain_versions")
+    return os.path.join(get_data_dir(), "brain_versions")
+
+
+def list_brain_versions(versions_dir: str | None = None) -> list[str]:
+    """Lists available brain snapshots sorted newest-first."""
+    vdir = _resolve_versions_dir(versions_dir)
+    if not os.path.isdir(vdir):
+        return []
+    files = [
+        f for f in os.listdir(vdir)
+        if f.lower().endswith(".json") and os.path.isfile(os.path.join(vdir, f))
+    ]
+    files.sort(key=lambda fn: (os.path.getmtime(os.path.join(vdir, fn)), fn), reverse=True)
+    return files
+
+
+def snapshot_brain_version(
+    label: str = "nightly",
+    now: float | None = None,
+    versions_dir: str | None = None,
+    max_versions: int = MAX_BRAIN_VERSIONS,
+) -> str:
+    """Snapshots agent_brain.json into brain_versions/ keeping the newest 14 versions."""
+    vdir = _resolve_versions_dir(versions_dir)
+    os.makedirs(vdir, exist_ok=True)
+    cur_now = float(now if now is not None else time.time())
+    safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(label or "nightly")).strip("_")[:24] or "nightly"
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(cur_now))
+
+    with acquire_brain_lock():
+        current = _read_brain_unlocked()
+        seq = 1
+        while True:
+            fname = f"brain_{stamp}_{seq:03d}_{safe_label}.json"
+            target = os.path.join(vdir, fname)
+            if not os.path.exists(target):
+                break
+            seq += 1
+        tmp_path = f"{target}.{os.getpid()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(current, f, indent=2)
+        os.replace(tmp_path, target)
+        try:
+            os.utime(target, (cur_now, cur_now))
+        except OSError:
+            pass
+
+        # Prune oldest snapshots beyond max_versions
+        keep_limit = max(1, int(max_versions))
+        all_files = sorted(
+            (
+                os.path.join(vdir, fn)
+                for fn in os.listdir(vdir)
+                if fn.lower().endswith(".json") and os.path.isfile(os.path.join(vdir, fn))
+            ),
+            key=lambda p: (os.path.getmtime(p), os.path.basename(p)),
+        )
+        while len(all_files) > keep_limit:
+            victim = all_files.pop(0)
+            try:
+                os.remove(victim)
+            except OSError:
+                pass
+    return fname
+
+
+def rollback_brain(version: str, versions_dir: str | None = None) -> dict:
+    """Restores agent_brain.json from a named snapshot in brain_versions/ safely under lock."""
+    raw_ver = str(version or "").strip()
+    if not raw_ver:
+        raise ValueError("Version name must be non-empty.")
+    vdir = _resolve_versions_dir(versions_dir)
+    if os.path.isabs(raw_ver) and os.path.exists(raw_ver):
+        target = raw_ver
+    else:
+        safe_name = os.path.basename(raw_ver)
+        target = os.path.join(vdir, safe_name)
+    if not os.path.exists(target):
+        raise FileNotFoundError(f"Brain snapshot not found: {target}")
+    with open(target, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+    if not isinstance(loaded, dict):
+        raise ValueError("Invalid brain snapshot JSON.")
+    with acquire_brain_lock():
+        return _write_brain_unlocked(loaded)
+
+
+def compute_progress_reward(
+    outcome: str,
+    verified_timer_sec: int | float = 0,
+    idle_builder_seconds: float = 0.0,
+) -> float:
+    """
+    Computes continuous RL reward based on progress per hour:
+    - 'verified': positive (+0.6 to +2.5 scaled by progress hours minus idle penalty)
+    - 'blocked_popup' / 'blocked': small negative (-0.25, adjusted slightly by idle time)
+    - 'no_effect': small negative (-0.5 - idle_penalty)
+    - 'builder_idle' / 'idle': negative proportional to builder idle hours (down to -1.5)
+    """
+    out = str(outcome or "").strip().lower()
+    idle_hrs = max(0.0, float(idle_builder_seconds or 0.0)) / 3600.0
+    idle_penalty = min(0.5, idle_hrs * 0.25)
+
+    if out == "verified":
+        prog_hrs = max(0.25, float(verified_timer_sec or 0.0) / 3600.0)
+        # Progress per hour bonus bounded cleanly, penalized if builders sat idle before upgrade
+        gain = 0.8 + min(1.4, prog_hrs * 0.7) - idle_penalty
+        return round(max(0.2, min(2.5, gain)), 2)
+
+    if out in ("blocked", "blocked_popup"):
+        return round(max(-1.0, -0.25 - min(0.25, idle_penalty)), 2)
+
+    if out in ("idle", "builder_idle"):
+        return round(max(-1.5, min(-0.05, -0.15 - idle_hrs * 0.6)), 2)
+
+    # 'no_effect' or failed tap
+    return round(max(-1.5, -0.5 - idle_penalty), 2)
+
+
+def select_epsilon_greedy(
+    candidates: list[Any],
+    epsilon: float = EPSILON_EXPLORE,
+    rng_value: float | None = None,
+    choice_index: int | None = None,
+) -> tuple[Any, bool]:
+    """
+    Epsilon-greedy selector: explores random non-greedy candidate with probability epsilon (default 0.1),
+    otherwise exploits the top-scoring candidate[0]. Assumes candidates are sorted best-first.
+    """
+    import random as _rand
+
+    if not candidates:
+        raise ValueError("candidates must be non-empty")
+    if len(candidates) == 1:
+        return candidates[0], False
+    roll = _rand.random() if rng_value is None else float(rng_value)
+    if roll < float(epsilon):
+        if choice_index is not None:
+            idx = max(1, min(len(candidates) - 1, int(choice_index)))
+        else:
+            idx = _rand.randrange(1, len(candidates))
+        return candidates[idx], True
+    return candidates[0], False

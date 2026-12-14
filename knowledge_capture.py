@@ -423,6 +423,7 @@ def read_github_sync_prefs() -> dict[str, Any]:
     env_token = os.environ.get("IK_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     cfg_token = str(raw.get("github_token") or "").strip() if isinstance(raw, dict) else ""
     return {
+        "knowledge_capture": bool(raw.get("knowledge_capture", False)) if isinstance(raw, dict) else False,
         "enabled": bool(raw.get("github_sync_enabled", False)) if isinstance(raw, dict) else False,
         "repo": sanitize_github_repo(raw.get("github_repo") if isinstance(raw, dict) else None),
         "branch": sanitize_github_branch(raw.get("github_branch") if isinstance(raw, dict) else None),
@@ -440,7 +441,8 @@ def sync_knowledge_to_github(
     prefs = read_github_sync_prefs()
     target_repo = sanitize_github_repo(repo or prefs["repo"])
     target_branch = sanitize_github_branch(branch or prefs["branch"])
-    auth_token = (token or prefs["token"] or "").strip()
+    env_tok = (os.environ.get("IK_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    auth_token = (env_tok or token or prefs["token"] or "").strip()
 
     if not auth_token:
         return {

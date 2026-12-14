@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>IK-Agent Control Panel — Infinity Kingdom</title>
+  <title>IK-Agent Control Panel v1.1.0 — Infinity Kingdom</title>
   <meta name="description" content="Modern dark-mode desktop launcher UI and live interactive preview for IK-Agent (Infinity Kingdom autonomous farming & learning agent)." />
   <meta property="og:title" content="IK-Agent Control Panel — Infinity Kingdom" />
   <meta property="og:description" content="Modern dark-mode desktop launcher UI and live interactive preview for IK-Agent (Infinity Kingdom autonomous farming & learning agent)." />
@@ -1280,6 +1280,11 @@
           <div id="statsLine" class="stats-line mono">Cycles: 0  |  Upgrades: 0  |  Troops: 0  |  Research: 0  |  Heals: 0  |  Farmed: 0  |  Gnomes: 0</div>
           <div class="stats-right">
             <span id="statsSync" class="sync-label mono">Synced --:--:--</span>
+            <button id="btnPrivacyPanel" type="button" class="btn btn-slate btn-sm">Privacy</button>
+            <button id="btnReliabilityPanel" type="button" class="btn btn-slate btn-sm">Reliability</button>
+            <button id="btnMetricsPanel" type="button" class="btn btn-slate btn-sm">Metrics</button>
+            <button id="btnPlaybookPanel" type="button" class="btn btn-slate btn-sm">Playbook</button>
+            <button id="btnShadowPanel" type="button" class="btn btn-slate btn-sm">Shadow</button>
             <button id="btnRefreshBrain" type="button" class="btn btn-slate btn-sm">Refresh</button>
           </div>
         </section>
@@ -1355,6 +1360,81 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- First-Run Privacy & Data Controls Modal -->
+  <div id="privacyModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="privacyModalTitle">
+    <div class="modal-dialog modal-wide">
+      <h3 id="privacyModalTitle" class="modal-title">IK-Agent v1.1.0 — Privacy &amp; Screenshot Controls</h3>
+      <p class="setup-hint">Core automation, SQLite metrics, brain state, and optional Ollama AI run strictly locally on your PC. Both optional screenshot features default OFF below.</p>
+      <div class="checklist-box">
+        <label class="checklist-row" style="cursor:pointer"><span class="checklist-title">Enable Screenshot Knowledge Capture (Local Crops)</span><input id="privCaptureToggle" type="checkbox" /></label>
+        <label class="checklist-row" style="cursor:pointer"><span class="checklist-title">Enable GitHub Knowledge Sync (Uploads Screenshots — private repo only)</span><input id="privSyncToggle" type="checkbox" /></label>
+      </div>
+      <div class="modal-actions">
+        <button id="btnSavePrivacy" type="button" class="btn btn-green btn-sm">Save &amp; Continue</button>
+        <button id="btnClosePrivacy" type="button" class="btn btn-blue btn-sm">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Always-On Reliability & Alerts Modal -->
+  <div id="reliabilityModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reliabilityModalTitle">
+    <div class="modal-dialog modal-wide">
+      <h3 id="reliabilityModalTitle" class="modal-title">Always-On Reliability, Watchdogs &amp; Alerts</h3>
+      <p class="setup-hint">Auto-switches away &lt;-&gt; together on 10m activity/idle, enforces hourly caps, human delays, hard no-gems rule, daily reset schedule, circuit breaker, and Telegram/Discord alerts.</p>
+      <div class="checklist-box">
+        <div class="checklist-row"><div class="checklist-title">Operation Mode</div><select id="relModeSelect" class="port-input" style="width:140px"><option value="away">away (auto)</option><option value="together">together (suggest)</option><option value="watch">watch (learn)</option></select></div>
+        <div class="checklist-row"><div class="checklist-title">Server Reset TZ / Hour</div><div class="mono">UTC · 00:00</div></div>
+        <div class="checklist-row"><div class="checklist-title">Safety Cap &amp; Circuit Breaker</div><div class="mono">60 actions/hr · Stop after 5 failed recoveries · 0 gems</div></div>
+        <div class="checklist-row"><div class="checklist-title">Alerts (Env Var / Masked)</div><div class="mono">Telegram + Discord Webhook</div></div>
+      </div>
+      <div class="modal-actions">
+        <button id="btnSaveReliability" type="button" class="btn btn-green btn-sm">Save Mode</button>
+        <button id="btnCloseReliability" type="button" class="btn btn-blue btn-sm">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Metrics & Rollback Modal -->
+  <div id="metricsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="metricsModalTitle">
+    <div class="modal-dialog modal-wide">
+      <h3 id="metricsModalTitle" class="modal-title">7-Day Metrics &amp; Brain Rollback</h3>
+      <p id="metricsWarningPreview" class="setup-hint">No 3-day post-learning regressions detected.</p>
+      <div id="metricsChecklist" class="checklist-box"></div>
+      <div class="modal-actions-spread">
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="rollbackPreviewSelect" class="port-input" style="width:210px"><option value="brain_latest_nightly.json">brain_latest_nightly.json</option></select>
+          <button id="btnPreviewRollback" type="button" class="btn btn-red btn-sm">Rollback</button>
+          <button id="btnExportDiagnostics" type="button" class="btn btn-green btn-sm">Export Diagnostics</button>
+        </div>
+        <button id="btnCloseMetrics" type="button" class="btn btn-blue btn-sm">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Playbook Modal -->
+  <div id="playbookModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="playbookModalTitle">
+    <div class="modal-dialog modal-wide">
+      <h3 id="playbookModalTitle" class="modal-title">Playbook &amp; Memory Rules</h3>
+      <p class="setup-hint">Max 60 rules with x0.98/day confidence decay. User-pinned rules are never pruned.</p>
+      <div id="playbookChecklist" class="checklist-box"></div>
+      <div class="modal-actions">
+        <button id="btnClosePlaybook" type="button" class="btn btn-blue btn-sm">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shadow Mode Modal -->
+  <div id="shadowModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="shadowModalTitle">
+    <div class="modal-dialog modal-wide">
+      <h3 id="shadowModalTitle" class="modal-title">Shadow Mode Agreement &amp; Autonomy</h3>
+      <p class="setup-hint">Auto unlocks at &gt;=80% rolling 50-sample agreement over &gt;=30 samples (or override manually below).</p>
+      <div id="shadowChecklist" class="checklist-box"></div>
+      <div class="modal-actions">
+        <button id="btnCloseShadow" type="button" class="btn btn-blue btn-sm">Close</button>
+      </div>
     </div>
   </div>
 
@@ -1533,7 +1613,8 @@
       if (up.includes("[ERROR]") || up.includes("FAILED") || up.includes("EXCEPTION")) return "error";
       if (up.includes("[WARNING]") || up.includes("[WARN]") || up.includes("COOLDOWN")) return "warning";
       if (up.includes("[LEARNED") || up.includes("[UNLOCKED]") || up.includes("[ADAPTIVE]") || up.includes("[VISION") || up.includes("[KNOWLEDGE]") || up.includes("UPGRADE STARTED") || up.includes("CONNECTED TO") || up.includes("READY")) return "success";
-      if (up.includes("[UI]") || up.includes("[ADB]") || up.includes("[SETUP]") || up.includes("[DEBUG") || up.includes("[DIAG]")) return "system";
+      if (up.includes("[WARNING]") || up.includes("[WARN]") || up.includes("COOLDOWN") || up.includes("[SHADOW SKIP]")) return "warning";
+      if (up.includes("[UI]") || up.includes("[ADB]") || up.includes("[SETUP]") || up.includes("[DEBUG") || up.includes("[DIAG]") || up.includes("[SHADOW") || up.includes("[SUGGEST]")) return "system";
       return "info";
     }
 
@@ -2058,6 +2139,90 @@
     $("btnStartBot").addEventListener("click", startBot);
     $("btnStopBot").addEventListener("click", stopBot);
     $("btnToggleLearner").addEventListener("click", toggleLearner);
+    const shadowState = {
+      builders: { total: 0, matches: 0, pct: 0.0, level: "shadow" },
+      troops: { total: 0, matches: 0, pct: 0.0, level: "shadow" },
+      research: { total: 0, matches: 0, pct: 0.0, level: "shadow" },
+      world: { total: 0, matches: 0, pct: 0.0, level: "shadow" },
+    };
+    function renderShadowModal() {
+      const box = $("shadowChecklist");
+      if (!box) return;
+      const labels = { builders: "Builders", troops: "Troops", research: "Research", world: "World" };
+      box.innerHTML = Object.entries(labels).map(([k, title]) => {
+        const s = shadowState[k];
+        return `<div class="checklist-row"><div><div class="checklist-title">${title}</div><div class="checklist-desc">${s.pct.toFixed(1)}% agreement (${s.matches}/${s.total} samples · rolling 50)</div></div><select data-shadow-type="${k}" class="port-input" style="width:105px"><option value="shadow" ${s.level === "shadow" ? "selected" : ""}>shadow</option><option value="suggest" ${s.level === "suggest" ? "selected" : ""}>suggest</option><option value="auto" ${s.level === "auto" ? "selected" : ""}>auto</option></select></div>`;
+      }).join("");
+      box.querySelectorAll("select[data-shadow-type]").forEach((sel) => {
+        sel.addEventListener("change", (ev) => {
+          const dt = ev.target.getAttribute("data-shadow-type");
+          shadowState[dt].level = ev.target.value;
+          appendLog(`${nowStamp()} [SHADOW] Manual autonomy for '${dt}' set to '${ev.target.value}'.`, "bot");
+        });
+      });
+    }
+    const playbookSampleRules = [
+      { id: 1, decision_type: "builders", confidence: 0.92, evidence: 6, pinned: true, rule_text: "Prioritize Castle and prerequisites whenever builders are idle." },
+      { id: 2, decision_type: "world", confidence: 0.85, evidence: 4, pinned: false, rule_text: "Heal wounded troops before dispatching world marches." },
+    ];
+    function renderPlaybookModal() {
+      const box = $("playbookChecklist");
+      if (!box) return;
+      box.innerHTML = playbookSampleRules.map((r) => `<div class="checklist-row"><div><div class="checklist-title">[${r.decision_type}] ${r.pinned ? "PINNED · " : ""}conf=${r.confidence.toFixed(2)}</div><div class="checklist-desc">${r.rule_text}</div></div><div style="display:flex;gap:6px"><button type="button" data-pin="${r.id}" class="btn btn-blue btn-sm">${r.pinned ? "Unpin" : "Pin"}</button><button type="button" data-edit="${r.id}" class="btn btn-slate btn-sm">Edit</button><button type="button" data-del="${r.id}" class="btn btn-red btn-sm">Delete</button></div></div>`).join("");
+      box.querySelectorAll("button[data-pin]").forEach((b) => b.addEventListener("click", () => {
+        const it = playbookSampleRules.find((x) => x.id === Number(b.dataset.pin));
+        if (it) { it.pinned = !it.pinned; renderPlaybookModal(); }
+      }));
+      box.querySelectorAll("button[data-edit]").forEach((b) => b.addEventListener("click", () => {
+        const it = playbookSampleRules.find((x) => x.id === Number(b.dataset.edit));
+        if (it) { it.confidence = Math.min(1.0, +(it.confidence + 0.05).toFixed(2)); renderPlaybookModal(); }
+      }));
+      box.querySelectorAll("button[data-del]").forEach((b) => b.addEventListener("click", () => {
+        const idx = playbookSampleRules.findIndex((x) => x.id === Number(b.dataset.del));
+        if (idx >= 0) { playbookSampleRules.splice(idx, 1); renderPlaybookModal(); }
+      }));
+    }
+    $("btnPrivacyPanel").addEventListener("click", () => $("privacyModal").classList.add("open"));
+    $("btnClosePrivacy").addEventListener("click", () => $("privacyModal").classList.remove("open"));
+    $("btnSavePrivacy").addEventListener("click", () => {
+      const capOn = Boolean($("privCaptureToggle") && $("privCaptureToggle").checked);
+      const syncOn = Boolean($("privSyncToggle") && $("privSyncToggle").checked);
+      appendLog(`${nowStamp()} [PRIVACY] Saved preferences: knowledge_capture=${capOn ? "ON" : "OFF"}, github_sync=${syncOn ? "ON" : "OFF"}.`, "bot");
+      $("privacyModal").classList.remove("open");
+    });
+    $("btnExportDiagnostics").addEventListener("click", () => {
+      appendLog(`${nowStamp()} [DIAGNOSTICS] Exported sanitized bundle (tokens & screenshots excluded).`, "bot");
+    });
+    $("btnReliabilityPanel").addEventListener("click", () => $("reliabilityModal").classList.add("open"));
+    $("btnCloseReliability").addEventListener("click", () => $("reliabilityModal").classList.remove("open"));
+    $("btnSaveReliability").addEventListener("click", () => {
+      const m = $("relModeSelect") ? $("relModeSelect").value : "away";
+      appendLog(`${nowStamp()} [UI] Saved always-on reliability mode '${m}'.`, "bot");
+      $("reliabilityModal").classList.remove("open");
+    });
+    $("btnMetricsPanel").addEventListener("click", () => {
+      const box = $("metricsChecklist");
+      if (box) {
+        box.innerHTML = [
+          ["Builder Idle %", "0.0%"],
+          ["Upgrades / Day", "0"],
+          ["Resources Wasted @ Cap", "0"],
+          ["Blocked Rate %", "0.0%"],
+          ["Recoveries / Day", "0"],
+          ["Planner Fallback %", "0.0%"],
+        ].map(([k, v]) => `<div class="checklist-row"><div class="checklist-title">${k}</div><div class="mono">${v}</div></div>`).join("");
+      }
+      $("metricsModal").classList.add("open");
+    });
+    $("btnCloseMetrics").addEventListener("click", () => $("metricsModal").classList.remove("open"));
+    $("btnPreviewRollback").addEventListener("click", () => {
+      appendLog(`${nowStamp()} [UI] Rolled back agent_brain.json to snapshot '${$("rollbackPreviewSelect").value}'.`, "bot");
+      $("metricsModal").classList.remove("open");
+    });
+    $("btnPlaybookPanel").addEventListener("click", () => { renderPlaybookModal(); $("playbookModal").classList.add("open"); });
+    $("btnClosePlaybook").addEventListener("click", () => $("playbookModal").classList.remove("open"));
+    $("btnShadowPanel").addEventListener("click", () => { renderShadowModal(); $("shadowModal").classList.add("open"); });
+    $("btnCloseShadow").addEventListener("click", () => $("shadowModal").classList.remove("open"));
     $("btnRefreshBrain").addEventListener("click", () => {
       renderStats();
       renderPriorities();

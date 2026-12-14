@@ -131,7 +131,7 @@ def learn_from_video(video_path: str, model: str = "moondream", sample_seconds: 
             if b_norm or t_norm:
                 learned_count += 1
                 kc_prefs = read_github_sync_prefs()
-                if kc_prefs.get("knowledge_capture", True):
+                if kc_prefs.get("knowledge_capture", False):
                     capture_learned_knowledge_async(
                         frame,
                         label=b_norm or t_norm,

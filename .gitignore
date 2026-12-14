@@ -11,6 +11,7 @@ __pycache__/
 # Runtime brain state, UI prefs, logs, PID & lock files
 agent_brain.json
 launcher_config.json
+daily_schedule_state.json
 *.log
 *.pid
 *.lock
@@ -28,12 +29,15 @@ memory.json
 .DS_Store
 Thumbs.db
 
-# Never ignore project image files (.png, .jpg, .jpeg, .webp, .gif)
-!*.png
-!*.jpg
-!*.jpeg
-!*.webp
-!*.gif
+# Ignore ad-hoc screenshots (like screen_check.png); keep tracked PNGs under assets/, docs/, templates/
+*.png
+screen_check.png
+!assets/*.png
+!assets/**/*.png
+!docs/*.png
+!docs/**/*.png
+!templates/*.png
+!templates/**/*.png
 
 # Ignore AI Studio temporary chat attachment images & Playwright scratch snapshots
 public/assets/aistudio/
@@ -47,3 +51,9 @@ debug_captures/**
 # Local device knowledge captures
 knowledge_base/
 knowledge_base/**
+
+# Telemetry SQLite database
+*.db
+game_state.db*
+brain_versions/
+brain_versions/**

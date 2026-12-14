@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/ik_agent.png" alt="Infinity Kingdom Agent Logo" width="88" />
   <h1>Infinity Kingdom Agent (IK-Agent)</h1>
-  <p><strong>1-Click Autonomous Farming, Live Progress Tracker &amp; Self-Learning AI Bot for Infinity Kingdom on BlueStacks</strong></p>
+  <p><strong>v1.1.0 · 1-Click Autonomous Farming, Live Progress Tracker, Shadow Mode &amp; Self-Learning AI Bot for Infinity Kingdom on BlueStacks</strong></p>
 
   <p>
     <a href="https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup-x64.exe">
@@ -25,7 +25,7 @@
 3. [Easy Step-by-Step Setup Guide (Beginner Friendly)](#3-easy-step-by-step-setup-guide-beginner-friendly)
 4. [How IK-Agent Works (Step-by-Step)](#4-how-ik-agent-works-step-by-step)
 5. [Teaching the Bot Your Own Playstyle](#5-teaching-the-bot-your-own-playstyle)
-6. [Ollama Vision Models Guide (RAM & Size)](#6-ollama-vision-models-guide-ram--size)
+6. [Ollama Setup & Hardware Table (8 GB / 16 GB / GPU)](#6-ollama-setup--hardware-table-8-gb--16-gb--gpu)
 7. [Keyboard Shortcuts & Swipe Gestures](#7-keyboard-shortcuts--swipe-gestures)
 8. [Manual Terminal Commands (Power Users & Developers)](#8-manual-terminal-commands-power-users--developers)
 9. [Troubleshooting Common Issues](#9-troubleshooting-common-issues)
@@ -244,6 +244,23 @@ See [`docs/PROGRESS_LOG_SPEC.md`](docs/PROGRESS_LOG_SPEC.md) for the full techni
 
 ---
 
+### Operation Modes (`away`, `together`, `watch`) & Always-On Reliability (`v1.1.0`)
+
+Configure modes and guardrails in **Reliability** (`launcher_config.json`):
+
+| Mode | Behavior | Auto-Switch Rule |
+| :--- | :--- | :--- |
+| **`away`** | Full autonomous farming, planning, daily reset tasks, and recovery | Automatically switches to **`together`** if keyboard/mouse/touch input occurred in the last **10 minutes** |
+| **`together`** | Suggestions only (computes Shadow/Planner recommendations, **zero taps**) | Automatically returns to **`away`** after **10 idle minutes** (if auto-switched from `away`) |
+| **`watch`** | Learn-only (`teach_agent.py` + passive daily reflection, **zero taps**) | Stays in `watch` until changed manually |
+
+* **Watchdogs:** Checks if BlueStacks (`HD-Player.exe` via Windows Registry/known folders) is running with retry limit & exponential backoff, auto-reconnects ADB (`HD-Adb.exe connect`), and relaunches Infinity Kingdom (`com.gtarcade.ioe.global`) if not in foreground.
+* **Daily Reset Scheduler:** Configurable server timezone (e.g., `UTC`, `UTC+2`, `America/New_York`) and reset hour (`0–23`) so daily claims trigger cleanly after each server reset.
+* **Safety Guardrails & Circuit Breaker:** Enforces an hourly action cap, randomized human-like delays, a **hard rule that blocks any gem/premium currency spend**, and a **`Stop on repeated failure`** circuit breaker that halts the loop after `N` failed recoveries.
+* **Optional Alerts:** Sends deduplicated notifications via **Telegram Bot** or **Discord Webhook** (preferring `IK_TELEGRAM_BOT_TOKEN` / `IK_DISCORD_WEBHOOK_URL` env vars or masked fields) on: stuck `>30 min`, logged-out screen, low-confidence planner decision, `3` consecutive recoveries, or circuit breaker stop.
+* **Shadow Mode, Ollama Planner, Playbook & 7-Day Metrics:** Includes per-decision-type Shadow agreement gating (`>=80%` over `>=30` samples), optional structured-JSON Ollama Planner (`/api/chat`), Playbook & Skill Library (`memory.py`), 7-day SQLite trend tracking + 3-day regression warnings, and 14-snapshot brain rollback (`brain_versions/`).
+* **Privacy & Export Diagnostics:** Both Screenshot Knowledge Capture and GitHub Sync default **OFF** on first run (explained in the First-Run Privacy Panel). **`Export Diagnostics`** creates a clean `.zip` of scrubbed logs, 7-day metrics, and `agent_brain.json` with all tokens and screenshots excluded.
+
 ## 5. Teaching the Bot Your Own Playstyle
 
 You have **two ways** to train `IK-Agent` to play the way you like:
@@ -266,7 +283,23 @@ It automatically skips unchanged frames to save CPU/GPU time and writes valid le
 
 ---
 
-## 6. Ollama Vision Models Guide (RAM & Size)
+## 6. Ollama Setup & Hardware Table (8 GB / 16 GB / GPU)
+
+1. Install **[Ollama](https://ollama.com/)** on Windows/macOS/Linux (runs strictly locally on `http://127.0.0.1:11434`).
+2. Pull a Vision model from **Ollama Vision Eyes** inside the app (click **`⬇`**), plus optionally pull `nomic-embed-text` for Playbook semantic retrieval:
+   ```powershell
+   ollama pull moondream
+   ollama pull nomic-embed-text
+   ```
+3. *(Optional)* Enable **Ollama Strategic Planner** in **Setup & Diagnostics** to let local `/api/chat` rank validated legal actions with automatic deterministic fallback if Ollama is offline.
+
+### Hardware Recommendations (`8 GB` / `16 GB` / `GPU`)
+
+| PC Tier | Typical Specs | Recommended Vision / Planner Model | Notes |
+| :--- | :--- | :--- | :--- |
+| **8 GB RAM (CPU / Integrated Graphics)** | 8 GB System RAM + BlueStacks | `moondream` (1.7 GB) or `qwen2.5vl:3b` (3.2 GB) | Lightweight and fast alongside BlueStacks; keep heavy Chrome tabs closed |
+| **16 GB RAM (CPU / Mid-Range Laptop)** | 16 GB System RAM | `qwen2.5vl:3b` (3.2 GB), `llava:7b` (4.7 GB), or `minicpm-v` (5.5 GB) | Smooth multitasking with OpenCV + RapidOCR + Ollama + Background Learner |
+| **Dedicated GPU (6–12+ GB VRAM)** | 16–32 GB System RAM + NVIDIA/AMD GPU (6–12+ GB VRAM) | `qwen2.5vl:7b` (6.0 GB), `llama3.2-vision:11b` (7.9 GB), or `qwen2.5vl:32b` (24+ GB VRAM) | Sub-second local VLM inference & rapid structured planning |
 
 All 9 vision models below are built directly into the **Ollama Vision Eyes** dropdown inside the app (none come pre-downloaded):
 
@@ -341,14 +374,14 @@ npm start
 
 ### 6. Run the Automated Unit Test Suite
 ```bash
-python3 -m unittest test_app.py -v
+python3 -m unittest discover -p "test_*.py" -v
 ```
 
 ### 7. Build & Publish a New Windows Desktop Installer Release
 Push a version tag and GitHub Actions (`.github/workflows/release-windows.yml`) automatically runs tests, compiles **`IK-Agent-Setup-x64.exe`**, and updates the direct download link at the top of this README:
 ```powershell
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.1.0
+git push origin v1.1.0
 ```
 *(You can also build locally on Windows using `.\build_desktop_exe.bat`, or trigger manually from GitHub → **Actions → Build & Publish Windows Desktop Release → Run workflow**.)*
 
@@ -369,6 +402,9 @@ taskkill /F /IM python.exe /IM pythonw.exe
 | **Windows 11 Smart App Control blocks `.exe`** | Smart App Control blocks unsigned installers with no "Run anyway" button. | Either install from source using **Option B** (Python 3.11 + `Install_IK_Agent.bat`, which Smart App Control trusts), or wait for a signed release via SignPath Foundation. |
 | **`Unsupported Python 3.13+`** | Pinned `numpy` / `onnxruntime` wheels require Python `3.10`–`3.12`. | Either use the standalone **`IK-Agent-Setup-x64.exe`** (needs no Python at all) or install **Python 3.11 / 3.12** when running from source. |
 | **Ollama Vision says unavailable / not found** | Ollama isn't installed or the selected model isn't downloaded yet. | Install Ollama from [ollama.com](https://ollama.com/) and click the **`⬇`** button next to your chosen model in **Ollama Vision Eyes**—or simply run without Ollama (OpenCV + RapidOCR still work automatically). |
+| **Bot stopped with `[CIRCUIT BREAKER]`** | `N` consecutive recovery attempts failed on an unfamiliar modal. | Check BlueStacks screen / **`Live Logs`**, dismiss any blocking dialog manually, or export a sanitized bundle via **`Export Diagnostics`** before clicking **`▶ Start Bot`**. |
+| **Game closed or BlueStacks disconnected overnight** | BlueStacks crashed or ADB dropped. | Watchdogs automatically start `HD-Player.exe` (with retry limit + backoff), run `HD-Adb.exe connect`, and relaunch Infinity Kingdom. Ensure your ADB port matches BlueStacks Advanced settings. |
+| **Bot stays in `together` or `watch` mode** | User input occurred in the last 10m (`together`) or manual mode lock (`watch`). | Leave mouse/keyboard idle for 10 minutes to auto-return to **`away`**, or switch modes in **Reliability**. |
 | **Where are my logs and brain saved?** | Installed `.exe` stores writable files outside Program Files. | **Installed `.exe`:** `%APPDATA%\IK-Agent\` (`agent_brain.json`, `ik_agent.log`, `teach_agent.log`, `launcher_config.json`). **Source checkout:** directly in the project root folder. |
 
 ---
@@ -396,6 +432,12 @@ InfinityKingdom_agents/
 ├── app.py                          # 1-click Tkinter desktop Control Panel & frozen worker runner
 ├── bot.py                          # Main autonomous RL + OCR + OpenCV + Ollama Vision bot loop
 ├── brain_lock.py                   # Atomic PID lock, delta merger, timers & whitelist normalizer
+├── game_state.py                   # SQLite telemetry, Shadow Mode stats & 7-day daily metrics
+├── planner.py                      # Legal action enumerator, Ollama /api/chat planner & rule guardrails
+├── memory.py                       # Playbook memory (60 rules, decay/pinning), embeddings & Skills library
+├── reliability.py                  # Modes (away/together/watch), watchdogs, scheduler, safety & alerts
+├── knowledge_capture.py            # Opt-in (default OFF) local crop capture & GitHub sync
+├── test_agent.py                   # Non-destructive dry & live diagnostic probe
 ├── teach_agent.py                  # Silent background ADB touch-stream imitation learner
 ├── learn_from_video.py             # Offline gameplay video learner via Ollama Vision
 ├── preview.html                    # 1:1 interactive web preview of the Control Panel UI
@@ -417,6 +459,6 @@ InfinityKingdom_agents/
 ## 11. Code Signing Policy, Privacy & License
 
 * **Code Signing:** Free code signing for official Windows release installers is provided by [SignPath.io](https://signpath.io/), with certificates by [SignPath Foundation](https://signpath.org/). Release binaries are built exclusively from this public GitHub repository via GitHub Actions (`.github/workflows/release-windows.yml`) and approved by repository maintainers (`@Noor-Junior45`).
-* **Privacy:** IK-Agent runs 100% locally on your machine. It does **not** collect telemetry, analytics, credentials, or personal data, and never transmits screenshots or logs to any external server (optional Ollama Vision runs strictly on `127.0.0.1:11434`).
+* **Privacy (`v1.1.0`):** IK-Agent runs 100% locally on your machine (`OpenCV`, `RapidOCR`, SQLite telemetry, and optional Ollama on `127.0.0.1:11434`). Both **Screenshot Knowledge Capture** and **GitHub Sync** default **OFF** on first run with a plain-language consent panel, and **`Export Diagnostics`** automatically strips all API tokens, webhooks, and screenshots.
 * **License:** Released under the [MIT License](LICENSE).
 * **Disclaimer:** This project is created for educational purposes in computer vision, OCR, and reinforcement learning automation. Use responsibly and in accordance with the game's Terms of Service.

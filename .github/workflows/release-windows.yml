@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag / version (e.g. v1.0.0)"
+        description: "Release tag / version (e.g. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -37,7 +37,7 @@ jobs:
           }
           $cleanVer = $tag.TrimStart("v")
           if ($cleanVer -notmatch '^\d+\.\d+(\.\d+)?(\.\d+)?$') {
-            $cleanVer = "1.0.0"
+            $cleanVer = "1.1.0"
           }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$cleanVer" >> $env:GITHUB_OUTPUT
@@ -58,7 +58,7 @@ jobs:
       - name: Run unit tests before packaging
         shell: pwsh
         run: |
-          python -m unittest test_app.py -v
+          python -m unittest discover -p "test_*.py" -v
 
       - name: Build standalone IK-Agent.exe via PyInstaller
         id: pyinstaller
@@ -74,7 +74,7 @@ jobs:
         shell: pwsh
         run: |
           $outDir = "dist\IK-Agent"
-          Copy-Item -Path "bot.py", "brain_lock.py", "teach_agent.py", "learn_from_video.py", "knowledge_capture.py", "test_agent.py", "agent_brain.default.json", "README.md" -Destination $outDir -Force
+          Copy-Item -Path "bot.py", "brain_lock.py", "teach_agent.py", "learn_from_video.py", "knowledge_capture.py", "game_state.py", "planner.py", "memory.py", "reliability.py", "agent_brain.default.json", "README.md" -Destination $outDir -Force
           Copy-Item -Path "templates" -Destination "$outDir\templates" -Recurse -Force
           Copy-Item -Path "assets" -Destination "$outDir\assets" -Recurse -Force
 

@@ -14,6 +14,10 @@ from ppadb.client import Client as AdbClient
 from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import (
+    AUTONOMY_LEVELS,
+    DECISION_TYPES,
+    EPSILON_EXPLORE,
+    compute_progress_reward,
     enforce_single_instance,
     get_bundle_dir,
     get_data_dir,
@@ -21,13 +25,47 @@ from brain_lock import (
     normalize_building_name,
     reset_brain,
     save_brain,
+    select_epsilon_greedy,
 )
 from knowledge_capture import (
     capture_learned_knowledge_async,
     read_github_sync_prefs,
 )
+from planner import (
+    enumerate_legal_actions,
+    plan_next_action,
+    read_planner_config,
+)
+from memory import (
+    detect_and_store_skills_from_history,
+    get_skill_by_id,
+    reflect_daily,
+)
+from game_state import (
+    SHADOW_PREDICTION_INTERVAL_SECONDS,
+    build_game_state,
+    compute_shadow_predictions,
+    compute_wakeup_sleep,
+    get_decision_type_stats,
+    log_action,
+    log_outcome,
+    log_state,
+    record_shadow_prediction,
+    should_pause_for_user_activity,
+)
+from reliability import (
+    AlertManager,
+    CircuitBreaker,
+    DailyScheduler,
+    SafetyGuard,
+    WatchdogManager,
+    detect_logged_out_screen,
+    read_reliability_config,
+    resolve_operation_mode,
+)
 
 # --- Configuration & Base Resolution Constants (1920x1080) ---
+APP_VERSION = "1.1.0"
 GAME_PACKAGE = "com.gtarcade.ioe.global"
 BASE_WIDTH = 1920
 BASE_HEIGHT = 1080
@@ -44,6 +82,7 @@ OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 REGIONS = {
     "building_name_col": (0.0, 0.47, 0.0, 1.0),
     "popup_prereq_box": (0.15, 0.45, 0.27, 0.62),
+    "popup_modal": (0.15, 0.85, 0.18, 0.82),
     "confirm_dialog": (0.33, 0.67, 0.50, 0.80),
     "right_action_btns": (0.62, 0.97, 0.0, 1.0),
     "heal_tab_left": (0.02, 0.19, 0.0, 1.0),
@@ -83,6 +122,7 @@ class IKAutomationAgent:
         vision_model: str = "moondream",
         use_vision: bool = True,
         debug: bool = False,
+        use_ollama_planner: bool | None = None,
     ):
         self.debug = bool(debug or os.environ.get("IK_DEBUG") == "1")
         if self.debug:
@@ -96,9 +136,29 @@ class IKAutomationAgent:
         self.any_template_matched_this_cycle = False
         self.vision_model = vision_model
         self.use_vision = use_vision
+        self.current_state_id: int | None = None
+        self.last_game_state = None
+        self._cycle_matched_templates: dict[str, list[tuple[int, int]]] = {}
+        self._last_march_timers: list[int] = []
+        self.use_ollama_planner = use_ollama_planner
+        self.host = host
+        self.adb_server_port = int(port)
+        self._planner_world_override: str | None = None
+        self._last_bot_action_ts: float = time.time()
+        self._last_progress_ts: float = time.time()
+        self._builder_idle_since: float | None = None
+        self._last_ocr_items: list[tuple[str, str, int, int]] = []
+        self._due_daily_tasks: list[str] = []
+        self._stopped_by_circuit_breaker: bool = False
+        self._sync_reliability_settings()
 
         client = AdbClient(host=host, port=port)
         devices = client.devices()
+        if not devices:
+            wd = self._get_watchdog()
+            wd.ensure_bluestacks_running()
+            reconnected, _ = wd.reconnect_adb()
+            devices = [reconnected] if reconnected is not None else []
         if not devices:
             logger.error("No BlueStacks ADB device found! Enable ADB in BlueStacks and connect first.")
             sys.exit(1)
@@ -139,29 +199,266 @@ class IKAutomationAgent:
     def scale_point(self, norm_x: float, norm_y: float) -> tuple[int, int]:
         return int(norm_x * self.screen_w), int(norm_y * self.screen_h)
 
-    def ensure_game_foreground(self) -> bool:
-        focus_out = self.device.shell("dumpsys window | grep mCurrentFocus")
-        if GAME_PACKAGE in focus_out:
-            return True
+    def _sync_reliability_settings(self) -> dict:
+        cfg = read_reliability_config()
+        self._reliability_cfg = cfg
+        host = getattr(self, "host", "127.0.0.1")
+        srv_port = int(getattr(self, "adb_server_port", 5037))
+        if not hasattr(self, "watchdog") or self.watchdog is None:
+            self.watchdog = WatchdogManager(
+                host=host,
+                adb_server_port=srv_port,
+                adb_connect_port=str(cfg.get("adb_port", "5555")),
+                package_name=GAME_PACKAGE,
+                custom_bluestacks_path=cfg.get("bluestacks_path") or None,
+            )
+        else:
+            self.watchdog.adb_connect_port = str(cfg.get("adb_port", "5555"))
+            self.watchdog.custom_bluestacks_path = cfg.get("bluestacks_path") or None
 
-        logger.warning(f"Infinity Kingdom not in foreground ({focus_out.strip()}). Launching {GAME_PACKAGE}...")
-        self.device.shell(f"monkey -p {GAME_PACKAGE} -c android.intent.category.LAUNCHER 1")
-        time.sleep(12)
-        focus_after = self.device.shell("dumpsys window | grep mCurrentFocus")
-        if GAME_PACKAGE in focus_after:
-            logger.info("Infinity Kingdom launched and active.")
-            return True
+        if not hasattr(self, "daily_scheduler") or self.daily_scheduler is None:
+            self.daily_scheduler = DailyScheduler(
+                server_tz=cfg.get("server_timezone", "UTC"),
+                reset_hour=int(cfg.get("server_reset_hour", 0)),
+            )
+        else:
+            self.daily_scheduler.server_tz = cfg.get("server_timezone", "UTC")
+            self.daily_scheduler.reset_hour = int(cfg.get("server_reset_hour", 0))
 
-        logger.error("Failed to bring Infinity Kingdom to foreground.")
+        if not hasattr(self, "safety_guard") or self.safety_guard is None:
+            self.safety_guard = SafetyGuard(
+                hourly_action_cap=int(cfg.get("hourly_action_cap", 60)),
+                delay_enabled=bool(cfg.get("human_delay_enabled", True)),
+                delay_min=float(cfg.get("human_delay_min", 0.35)),
+                delay_max=float(cfg.get("human_delay_max", 1.15)),
+            )
+        else:
+            self.safety_guard.hourly_action_cap = max(1, int(cfg.get("hourly_action_cap", 60)))
+            self.safety_guard.delay_enabled = bool(cfg.get("human_delay_enabled", True))
+            self.safety_guard.delay_min = float(cfg.get("human_delay_min", 0.35))
+            self.safety_guard.delay_max = max(self.safety_guard.delay_min, float(cfg.get("human_delay_max", 1.15)))
+
+        if not hasattr(self, "alert_manager") or self.alert_manager is None:
+            self.alert_manager = AlertManager()
+
+        if not hasattr(self, "circuit_breaker") or self.circuit_breaker is None:
+            self.circuit_breaker = CircuitBreaker(
+                enabled=bool(cfg.get("stop_on_repeated_failure", True)),
+                max_failed_recoveries=int(cfg.get("max_failed_recoveries", 5)),
+            )
+        else:
+            self.circuit_breaker.enabled = bool(cfg.get("stop_on_repeated_failure", True))
+            self.circuit_breaker.max_failed_recoveries = max(1, int(cfg.get("max_failed_recoveries", 5)))
+        return cfg
+
+    def _get_watchdog(self) -> WatchdogManager:
+        if not hasattr(self, "watchdog") or self.watchdog is None:
+            self._sync_reliability_settings()
+        return self.watchdog
+
+    def _get_daily_scheduler(self) -> DailyScheduler:
+        if not hasattr(self, "daily_scheduler") or self.daily_scheduler is None:
+            self._sync_reliability_settings()
+        return self.daily_scheduler
+
+    def _get_safety_guard(self) -> SafetyGuard:
+        if not hasattr(self, "safety_guard") or self.safety_guard is None:
+            self._sync_reliability_settings()
+        return self.safety_guard
+
+    def _get_alert_manager(self) -> AlertManager:
+        if not hasattr(self, "alert_manager") or self.alert_manager is None:
+            self._sync_reliability_settings()
+        return self.alert_manager
+
+    def _get_circuit_breaker(self) -> CircuitBreaker:
+        if not hasattr(self, "circuit_breaker") or self.circuit_breaker is None:
+            self._sync_reliability_settings()
+        return self.circuit_breaker
+
+    def _telemetry_log_state(self, state) -> int | None:
+        try:
+            return log_state(state)
+        except Exception as exc:
+            logger.debug(f"[TELEMETRY] log_state skipped: {exc}")
+            return None
+
+    def _telemetry_log_action(self, action: str, target: str = "", params: dict | None = None) -> int | None:
+        self._last_bot_action_ts = time.time()
+        try:
+            return log_action(
+                action,
+                target=target,
+                params=params or {},
+                state_id=getattr(self, "current_state_id", None),
+            )
+        except Exception as exc:
+            logger.debug(f"[TELEMETRY] log_action skipped: {exc}")
+            return None
+
+    def get_decision_type_autonomy(self, decision_type: str) -> str:
+        aut_map = (self.brain or {}).get("autonomy_level") or {}
+        lvl = str(aut_map.get(decision_type, "shadow") if isinstance(aut_map, dict) else "shadow").strip().lower()
+        return lvl if lvl in AUTONOMY_LEVELS else "shadow"
+
+    def is_ollama_planner_enabled(self) -> bool:
+        override = getattr(self, "use_ollama_planner", None)
+        if override is not None:
+            return bool(override)
+        return bool(read_planner_config().get("use_ollama_planner", False))
+
+    def select_planner_stage_order(
+        self, game_state: Any, base_plan: list[str] | None = None
+    ) -> tuple[list[str], dict | None]:
+        """Orders stages via Ollama planner when enabled, filtering out 'shadow'-gated types."""
+        plan = list(base_plan if base_plan is not None else self.get_task_execution_plan())
+        if not self.is_ollama_planner_enabled():
+            return plan, None
+        legal = enumerate_legal_actions(game_state, self.brain)
+        permitted = [
+            act for act in legal
+            if self.get_decision_type_autonomy(str(act.get("type") or "")) != "shadow"
+        ]
+        if not permitted:
+            logger.info("[PLANNER] No non-shadow legal actions available; keeping score-based plan.")
+            return plan, None
+        decision = plan_next_action(
+            game_state,
+            self.brain,
+            legal_actions=permitted,
+            state_id=getattr(self, "current_state_id", None),
+        )
+        chosen_type = str(decision.get("chosen_type") or "")
+        chosen_id = str(decision.get("chosen") or "")
+        if chosen_type and self.get_decision_type_autonomy(chosen_type) == "suggest":
+            logger.info(f"[SUGGEST] Ollama planner recommends {chosen_id} ({decision.get('reason')}).")
+        cfg = getattr(self, "_reliability_cfg", None) or read_reliability_config()
+        low_thresh = float(cfg.get("planner_low_confidence_threshold", 0.65))
+        fb_reason = str(decision.get("fallback_reason") or "")
+        conf_val = float(decision.get("confidence") or 0.0)
+        if fb_reason.startswith("validation_failed:confidence_below_threshold") or (0.0 < conf_val < low_thresh):
+            self._get_alert_manager().send_alert(
+                "planner_low_confidence",
+                "Planner Low-Confidence Decision",
+                f"chosen={chosen_id}, confidence={conf_val:.2f} (< {low_thresh:.2f}), reason={decision.get('reason')}",
+            )
+        stage_map = {
+            "builders": "buildings",
+            "troops": "military",
+            "research": "research",
+            "world": "world",
+        }
+        promoted_stages: list[str] = []
+        if chosen_id.startswith("skill:"):
+            sk = get_skill_by_id(chosen_id)
+            if sk and isinstance(sk.get("steps"), list):
+                for step in sk["steps"]:
+                    st_type = "builders" if str(step).startswith("upgrade:") else (
+                        "troops" if step in ("train", "heal", "collect") else (
+                            "research" if step == "research" else ("world" if step in ("gather", "gnome_hunt") else "")
+                        )
+                    )
+                    stg = stage_map.get(st_type)
+                    if stg and stg in plan and stg not in promoted_stages:
+                        promoted_stages.append(stg)
+        elif chosen_type in stage_map and stage_map[chosen_type] in plan:
+            promoted_stages.append(stage_map[chosen_type])
+
+        if promoted_stages:
+            reordered = [s for s in plan if s not in promoted_stages]
+            insert_at = 1 if ("city_claims" in reordered and reordered[0] == "city_claims") else 0
+            for idx_p, stg in enumerate(promoted_stages):
+                reordered.insert(insert_at + idx_p, stg)
+            plan = reordered
+        if chosen_id == "gnome_hunt":
+            self._planner_world_override = "gnome"
+        elif chosen_id == "gather":
+            self._planner_world_override = "resource"
+        else:
+            self._planner_world_override = None
+        return plan, decision
+
+    def should_skip_decision_type(self, decision_type: str) -> bool:
+        if decision_type not in DECISION_TYPES:
+            return False
+        lvl = self.get_decision_type_autonomy(decision_type)
+        if lvl == "shadow":
+            try:
+                st = get_decision_type_stats(decision_type)
+                total = int(st.get("total", 0))
+                pct = float(st.get("rolling_agreement_pct", 0.0))
+            except Exception:
+                total, pct = 0, 0.0
+            logger.info(
+                f"[SHADOW SKIP] Skipping '{decision_type}' stage (autonomy_level='shadow': "
+                f"{pct:.1f}% rolling agreement over {total} samples; requires >=80% over >=30 samples or manual UI override)."
+            )
+            return True
+        if lvl == "suggest":
+            try:
+                pred = compute_shadow_predictions(self.brain, state=getattr(self, "last_game_state", None))
+                rec_act = (pred.get("per_type") or {}).get(decision_type, pred.get("action"))
+                logger.info(f"[SUGGEST] '{decision_type}' recommended next action: {rec_act}")
+            except Exception:
+                pass
         return False
 
+    def _telemetry_log_outcome(
+        self, action_id: int | None, verified: bool, seconds_to_result: float, notes: str = ""
+    ) -> None:
+        if action_id is None:
+            return
+        try:
+            log_outcome(
+                action_id,
+                verified=bool(verified),
+                seconds_to_result=round(max(0.0, float(seconds_to_result)), 3),
+                notes=notes,
+            )
+        except Exception as exc:
+            logger.debug(f"[TELEMETRY] log_outcome skipped: {exc}")
+
+    def ensure_game_foreground(self) -> bool:
+        wd = self._get_watchdog()
+        dev = getattr(self, "device", None)
+        if not wd._probe_device(dev):
+            bs_ok, bs_reason = wd.ensure_bluestacks_running()
+            if not bs_ok and bs_reason == "bluestacks_retry_limit_reached":
+                logger.error("[WATCHDOG] BlueStacks retry limit reached; cannot start emulator.")
+                return False
+            new_dev, adb_status = wd.reconnect_adb(current_device=dev)
+            if new_dev is None:
+                logger.warning(f"[WATCHDOG] ADB disconnected and reconnect failed ({adb_status}).")
+                return False
+            self.device = new_dev
+        ok_fg, _ = wd.ensure_game_foreground(self.device)
+        return ok_fg
+
     def capture_state(self) -> tuple[np.ndarray, list[tuple[str, str, int, int]]]:
-        raw_png = self.device.screencap()
+        try:
+            raw_png = self.device.screencap()
+        except Exception as exc:
+            logger.warning(f"[WATCHDOG] screencap failed ({exc}); attempting ADB reconnect...")
+            new_dev, _ = self._get_watchdog().reconnect_adb(current_device=None)
+            if new_dev is not None:
+                self.device = new_dev
+                raw_png = self.device.screencap()
+            else:
+                return None, []
         img_array = np.frombuffer(raw_png, np.uint8)
         screen = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
         if screen is None:
             return None, []
         ocr_items = self.run_ocr(screen)
+        self._last_ocr_items = ocr_items
+        logged_out, out_detail = detect_logged_out_screen(ocr_items)
+        if logged_out:
+            logger.warning(f"[ALERT] Logged-out/disconnected game state detected: {out_detail}")
+            self._get_alert_manager().send_alert(
+                "logged_out",
+                "Infinity Kingdom Logged Out",
+                f"Detected on screen: {out_detail}",
+            )
         return screen, ocr_items
 
     def run_ocr(self, screen: np.ndarray) -> list[tuple[str, str, int, int]]:
@@ -210,9 +507,29 @@ class IKAutomationAgent:
         return self.template_cache[template_path]
 
     def tap_point(self, x: int, y: int) -> None:
+        guard = self._get_safety_guard()
+        safe, block_reason = guard.check_tap_safe(
+            getattr(self, "_last_ocr_items", None),
+            x=x,
+            y=y,
+            screen_w=getattr(self, "screen_w", BASE_WIDTH),
+            screen_h=getattr(self, "screen_h", BASE_HEIGHT),
+        )
+        if not safe:
+            logger.warning(f"[SAFETY BLOCKED] Refused tap at ({x}, {y}) — hard no-gems rule ({block_reason}).")
+            return
+        cap_ok, used_cnt, cap_limit = guard.can_perform_action()
+        if not cap_ok:
+            logger.warning(f"[SAFETY] Hourly action cap reached ({used_cnt}/{cap_limit}) — skipping tap at ({x}, {y}).")
+            return
+        guard.human_delay(
+            min_s=min(guard.delay_min, 0.25),
+            max_s=min(guard.delay_max, 0.55),
+        )
         rx = max(0, min(self.screen_w - 1, x + random.randint(-5, 5)))
         ry = max(0, min(self.screen_h - 1, y + random.randint(-5, 5)))
         self.device.shell(f"input tap {rx} {ry}")
+        guard.record_action()
 
     def swipe_down_list(self) -> None:
         x, y1 = self.scale_point(0.50, 0.74)
@@ -270,6 +587,9 @@ class IKAutomationAgent:
 
         if points:
             self.any_template_matched_this_cycle = True
+            matched_map = getattr(self, "_cycle_matched_templates", None)
+            if isinstance(matched_map, dict):
+                matched_map[template_path] = list(points)
         points.sort(key=lambda p: p[1])
         return points
 
@@ -279,6 +599,12 @@ class IKAutomationAgent:
         target_words: list[str],
         region_key: str | None = None,
     ) -> bool:
+        guard = self._get_safety_guard()
+        safe_words, word_reason = guard.check_tap_safe(ocr_items, target_words=target_words)
+        if not safe_words:
+            logger.warning(f"[SAFETY BLOCKED] Refused OCR tap for {target_words} ({word_reason}).")
+            return False
+        self._last_ocr_items = ocr_items
         bounds = self.scale_region(region_key) if region_key else None
         patterns = [re.compile(rf"\b{re.escape(w)}\b", re.IGNORECASE) for w in target_words]
 
@@ -820,22 +1146,16 @@ class IKAutomationAgent:
         after_screen, after_ocr = self.capture_state()
         after_btns = self.find_all_matches(after_screen, "templates/upgrade_btn.png")
 
-        has_close_btn = len(self.find_all_matches(after_screen, "templates/close_btn.png")) > 0
         has_condition_text = any(
             re.search(r"\b(condition|prerequisite|requires)\b", clean, re.IGNORECASE)
             for clean, _, _, _ in after_ocr
         )
-        has_busy_or_res_text = any(
-            re.search(r"\b(speed\s*up|insufficient|builder|gems|replenish)\b", clean, re.IGNORECASE)
-            for clean, _, _, _ in after_ocr
-        )
-
         if has_condition_text:
+            logger.info("[EVAL] Outcome='blocked_popup' (signal=condition_text)")
             return "blocked_popup", after_screen, after_ocr
 
-        if has_close_btn or has_busy_or_res_text:
-            return "busy_or_resources", after_screen, after_ocr
-
+        # Check verified upgrade signals (new HH:MM:SS active timer or disappeared Upgrade button)
+        # BEFORE treating a close button as a busy/resource popup.
         before_active_timers = self.extract_active_screen_timers(
             before_screen, before_ocr, idle_button_points=before_btns
         )
@@ -849,8 +1169,29 @@ class IKAutomationAgent:
         btn_disappeared = (len(after_btns) < len(before_btns)) and not row_btn_still_there
 
         if new_timer_appeared or btn_disappeared:
+            signal = "new_active_timer" if new_timer_appeared else "upgrade_btn_disappeared"
+            logger.info(
+                f"[EVAL] Outcome='verified' (signal={signal}; new_timer={new_timer_appeared}, btn_gone={btn_disappeared})"
+            )
             return "verified", after_screen, after_ocr
 
+        has_close_btn = len(self.find_all_matches(after_screen, "templates/close_btn.png")) > 0
+        px1, px2, py1, py2 = self.scale_region("popup_modal")
+        has_busy_or_res_text = any(
+            px1 <= cx <= px2
+            and py1 <= cy <= py2
+            and re.search(r"\b(speed\s*up|insufficient|builder|gems|replenish)\b", clean, re.IGNORECASE)
+            for clean, _, cx, cy in after_ocr
+        )
+
+        if has_close_btn or has_busy_or_res_text:
+            signal = "close_btn" if has_close_btn else "popup_busy_or_resources_text"
+            logger.info(
+                f"[EVAL] Outcome='busy_or_resources' (signal={signal}; close_btn={has_close_btn}, popup_busy_text={has_busy_or_res_text})"
+            )
+            return "busy_or_resources", after_screen, after_ocr
+
+        logger.info("[EVAL] Outcome='no_effect' (signal=none)")
         return "no_effect", after_screen, after_ocr
 
     @staticmethod
@@ -924,9 +1265,11 @@ class IKAutomationAgent:
             self.brain = save_brain(vision_memory_update={sig: entry})
             logger.info(f"[VISION LEARNED] Stored recovery for '{sig}' in agent_brain.json.")
 
-    def recover_to_city(self) -> None:
+    def recover_to_city(self) -> bool:
         logger.warning("Running 'return to city' recovery (with Brain Memory + Ollama Vision fallback)...")
+        self._telemetry_log_action("recover", target="city")
         self.brain = load_brain()
+        recovered = False
         for attempt in range(4):
             screen, ocr_items = self.capture_state()
             if self.find_and_tap(screen, "templates/close_btn.png"):
@@ -938,6 +1281,7 @@ class IKAutomationAgent:
             if self.find_and_tap(screen, "templates/city_btn.png") or self.tap_text_ocr(
                 ocr_items, ["City", "Territory"], "world_city_toggle"
             ):
+                recovered = True
                 time.sleep(2.0)
                 break
             if self.tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog"):
@@ -983,7 +1327,7 @@ class IKAutomationAgent:
                 btn_txt = vision.get("button_text")
                 if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
                     self._remember_vision_recovery(ocr_items, vision)
-                    if read_github_sync_prefs().get("knowledge_capture", True):
+                    if read_github_sync_prefs().get("knowledge_capture", False):
                         capture_learned_knowledge_async(
                             screen,
                             label=str(vision.get("screen_state") or btn_txt),
@@ -1003,7 +1347,7 @@ class IKAutomationAgent:
                     if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
                         self.tap_point(sx, sy)
                         self._remember_vision_recovery(ocr_items, vision)
-                        if read_github_sync_prefs().get("knowledge_capture", True):
+                        if read_github_sync_prefs().get("knowledge_capture", False):
                             capture_learned_knowledge_async(
                                 screen,
                                 label=str(vision.get("screen_state") or "Popup"),
@@ -1017,9 +1361,20 @@ class IKAutomationAgent:
                                 auto_sync=read_github_sync_prefs().get("enabled", False),
                             )
                         logger.info(f"[VISION TAP] Tapped ({sx}, {sy}) suggested by {self.vision_model}.")
+                        recovered = True
                         time.sleep(1.2)
                         continue
             time.sleep(0.8)
+        if not recovered:
+            try:
+                chk_screen, _ = self.capture_state()
+                for tpl_chk in ("templates/builder_menu.png", "templates/world_btn.png", "templates/alliance_help.png"):
+                    if self.find_all_matches(chk_screen, tpl_chk):
+                        recovered = True
+                        break
+            except Exception:
+                pass
+        return recovered
 
     def clear_popups(self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]) -> None:
         self.find_and_tap(screen, "templates/close_btn.png")
@@ -1039,6 +1394,11 @@ class IKAutomationAgent:
             helped = True
         if helped:
             self.brain = save_brain(task_deltas={"Alliance Help": 0.5})
+        due_daily = list(getattr(self, "_due_daily_tasks", []) or [])
+        if due_daily:
+            self._get_daily_scheduler().mark_all_completed()
+            logger.info(f"[SCHEDULER] Completed daily reset tasks: {', '.join(due_daily)}")
+            self._due_daily_tasks = []
         time.sleep(0.6)
 
     @staticmethod
@@ -1131,16 +1491,26 @@ class IKAutomationAgent:
                     break
 
                 scored_targets.sort(key=lambda item: item[0], reverse=True)
-                score, b_name, ux, uy = scored_targets[0]
+                chosen_target, explored = select_epsilon_greedy(scored_targets, epsilon=EPSILON_EXPLORE)
+                score, b_name, ux, uy = chosen_target
+                if explored:
+                    logger.info(f"[RL EXPLORE] Trying exploratory building '{b_name}' (epsilon={EPSILON_EXPLORE}).")
                 attempted_on_page.add(b_name)
 
                 logger.info(f"[ACTION] Trying '{b_name}' (priority: {score}) at ({ux}, {uy})...")
+                t_upgrade_start = time.monotonic()
+                upgrade_action_id = self._telemetry_log_action(
+                    "upgrade",
+                    target=b_name,
+                    params={"priority": score, "x": ux, "y": uy, "page": page},
+                )
                 self.tap_point(ux, uy)
                 time.sleep(1.5)
 
                 outcome, after_screen, after_ocr = self._evaluate_upgrade_tap(
                     screen, ocr_items, upgrade_buttons, uy
                 )
+                upgrade_elapsed = time.monotonic() - t_upgrade_start
 
                 if outcome == "verified":
                     after_btns = self.find_all_matches(after_screen, "templates/upgrade_btn.png")
@@ -1163,6 +1533,12 @@ class IKAutomationAgent:
                                 ):
                                     verified_timer = parsed_t
                                     break
+                    self._telemetry_log_outcome(
+                        upgrade_action_id,
+                        True,
+                        upgrade_elapsed,
+                        f"verified timer={verified_timer or 0}s",
+                    )
                     timer_update = {b_name: verified_timer} if verified_timer else None
                     if verified_timer:
                         detected_timers[b_name] = verified_timer
@@ -1174,13 +1550,22 @@ class IKAutomationAgent:
                         for dep, reqs in (self.brain.get("prerequisites", {}) or {}).items()
                         if isinstance(reqs, list) and b_name in reqs and dep in (self.brain.get("cooldowns", {}) or {})
                     }
+                    idle_since = getattr(self, "_builder_idle_since", None)
+                    idle_secs = max(0.0, time.time() - idle_since) if idle_since else 0.0
+                    verified_reward = compute_progress_reward(
+                        "verified",
+                        verified_timer_sec=verified_timer or 600,
+                        idle_builder_seconds=idle_secs,
+                    )
+                    self._builder_idle_since = None
+                    reward_note = f"Upgrade verified ({verified_reward:+.2f})"
                     self.brain = save_brain(
-                        building_deltas={b_name: 1.5},
+                        building_deltas={b_name: verified_reward},
                         stat_deltas={"upgrades_started": 1},
                         cooldowns_update=unlocked_deps or None,
                         active_timers_update=timer_update,
                         learned_events_append=[
-                            {"name": b_name, "kind": "building", "note": "Upgrade verified (+1.5)"}
+                            {"name": b_name, "kind": "building", "note": reward_note}
                         ],
                     )
                     if unlocked_deps:
@@ -1188,14 +1573,14 @@ class IKAutomationAgent:
                             f"[UNLOCKED] '{b_name}' upgraded -> cleared cooldowns for dependents: {sorted(unlocked_deps)}"
                         )
                     new_score = self.brain["building_scores"].get(b_name, score)
-                    logger.info(f"[REWARD] Verified upgrade for '{b_name}'! New score: {new_score}")
+                    logger.info(f"[REWARD] Verified upgrade for '{b_name}' ({verified_reward:+.2f})! New score: {new_score}")
                     kc_prefs = read_github_sync_prefs()
-                    if kc_prefs.get("knowledge_capture", True):
+                    if kc_prefs.get("knowledge_capture", False):
                         capture_learned_knowledge_async(
                             after_screen,
                             label=b_name,
                             kind="building",
-                            note="Upgrade verified (+1.5)",
+                            note=reward_note,
                             source="bot",
                             tap_point=(ux, uy),
                             ocr_items=after_ocr,
@@ -1220,6 +1605,7 @@ class IKAutomationAgent:
                     prereq_deltas, prereq_list = self.extract_prereq_deltas(
                         after_ocr, b_name, boosted_this_cycle
                     )
+                    self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, f"blocked_popup prereqs={prereq_list}")
                     learned_prereqs = [
                         {"name": p_name, "kind": "building", "note": f"Needed by {b_name} (+2.5)"}
                         for p_name in prereq_deltas
@@ -1235,7 +1621,7 @@ class IKAutomationAgent:
                     )
                     if learned_prereqs:
                         kc_prefs = read_github_sync_prefs()
-                        if kc_prefs.get("knowledge_capture", True):
+                        if kc_prefs.get("knowledge_capture", False):
                             capture_learned_knowledge_async(
                                 after_screen,
                                 label=learned_prereqs[0]["name"],
@@ -1251,6 +1637,7 @@ class IKAutomationAgent:
                     time.sleep(1.0)
 
                 elif outcome == "busy_or_resources":
+                    self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, "busy_or_resources")
                     logger.info(
                         f"[INFO] '{b_name}' opened busy-builder or resource modal; closing without penalty."
                     )
@@ -1261,6 +1648,7 @@ class IKAutomationAgent:
                         break
 
                 else:
+                    self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, "no_effect")
                     if getattr(self, "debug", False):
                         self.save_debug_snapshot(
                             after_screen,
@@ -1269,9 +1657,12 @@ class IKAutomationAgent:
                             tap_point=(ux, uy),
                             extra={"building": b_name, "priority": score},
                         )
-                    self.brain = save_brain(building_deltas={b_name: -1.5})
+                    idle_since = getattr(self, "_builder_idle_since", None)
+                    idle_secs = max(0.0, time.time() - idle_since) if idle_since else 0.0
+                    penalty_delta = compute_progress_reward("no_effect", idle_builder_seconds=idle_secs)
+                    self.brain = save_brain(building_deltas={b_name: penalty_delta})
                     new_score = self.brain["building_scores"].get(b_name, score)
-                    logger.info(f"[PENALTY] Tap had no effect on '{b_name}'. Score -> {new_score}")
+                    logger.info(f"[PENALTY] Tap had no effect on '{b_name}' ({penalty_delta:+.2f}). Score -> {new_score}")
                     time.sleep(0.8)
 
             if upgrades_this_cycle >= 2 or queues_full:
@@ -1289,6 +1680,11 @@ class IKAutomationAgent:
                 timer_updates[idle_b] = 0
                 cleared_buildings.append(idle_b)
 
+        if detected_timers:
+            self._builder_idle_since = None
+        elif upgrades_this_cycle == 0 and getattr(self, "_builder_idle_since", None) is None:
+            self._builder_idle_since = time.time()
+
         if timer_updates:
             if detected_timers:
                 logger.info(f"[TIMERS] Active green-bar upgrades: {detected_timers}")
@@ -1304,10 +1700,10 @@ class IKAutomationAgent:
         time.sleep(1.0)
         return shortest_timer
 
-    def check_military_and_hospital(self, city_screen: np.ndarray) -> None:
+    def check_military_and_hospital(self, city_screen: np.ndarray) -> int | None:
         logger.info("--- 3. Checking Troop Training & Hospital Healing ---")
         if not self.find_and_tap(city_screen, "templates/military_menu.png"):
-            return
+            return None
 
         time.sleep(1.5)
         screen, _ = self.capture_state()
@@ -1328,6 +1724,7 @@ class IKAutomationAgent:
             else:
                 break
 
+        pending_train_action: tuple[int | None, float] | None = None
         for _ in range(5):
             screen, ocr_items = self.capture_state()
             train_btns = self.find_all_matches(screen, "templates/train_btn.png")
@@ -1336,9 +1733,17 @@ class IKAutomationAgent:
             )
             if train_timers:
                 military_timers["Train Troops"] = min(train_timers)
+            if pending_train_action is not None:
+                p_id, p_t0 = pending_train_action
+                self._telemetry_log_outcome(p_id, True, time.monotonic() - p_t0, f"train_timers={train_timers}")
+                pending_train_action = None
+
+            t_train_start = time.monotonic()
             if self.find_and_tap(screen, "templates/train_btn.png") or self.tap_text_ocr(
                 ocr_items, ["Train"], "right_action_btns"
             ):
+                t_act_id = self._telemetry_log_action("train", target="Train Troops", params={"before_timers": train_timers})
+                pending_train_action = (t_act_id, t_train_start)
                 self.brain = save_brain(
                     task_deltas={"Train Troops": 0.5},
                     stat_deltas={"troops_trained": 1},
@@ -1355,6 +1760,10 @@ class IKAutomationAgent:
         train_timers = self.extract_active_screen_timers(
             screen, ocr_items, idle_button_points=train_btns, idle_keywords=("train",)
         )
+        if pending_train_action is not None:
+            p_id, p_t0 = pending_train_action
+            self._telemetry_log_outcome(p_id, True, time.monotonic() - p_t0, f"train_timers={train_timers}")
+            pending_train_action = None
         if train_timers:
             military_timers["Train Troops"] = min(train_timers)
         elif saw_idle_train and "Train Troops" not in military_timers:
@@ -1370,7 +1779,9 @@ class IKAutomationAgent:
             )
             if heal_timers:
                 military_timers["Heal Wounded"] = min(heal_timers)
+            t_heal_start = time.monotonic()
             if self.tap_text_ocr(heal_ocr, ["Heal", "Collect", "Complete"], "right_action_btns"):
+                heal_act_id = self._telemetry_log_action("heal", target="Heal Wounded", params={"before_timers": heal_timers})
                 self.brain = save_brain(
                     task_deltas={"Heal Wounded": 0.5},
                     stat_deltas={"healing_cycles": 1},
@@ -1383,6 +1794,7 @@ class IKAutomationAgent:
                 )
                 if post_heal_timers:
                     military_timers["Heal Wounded"] = min(post_heal_timers)
+                self._telemetry_log_outcome(heal_act_id, True, time.monotonic() - t_heal_start, f"post_timers={post_heal_timers}")
                 self.find_and_tap(help_screen, "templates/alliance_help.png")
 
         if military_timers:
@@ -1391,11 +1803,13 @@ class IKAutomationAgent:
         back_screen, _ = self.capture_state()
         self.find_and_tap(back_screen, "templates/back_arrow.png")
         time.sleep(1.0)
+        pos = [v for v in military_timers.values() if v and v > 0]
+        return min(pos) if pos else None
 
-    def check_academy_research(self, city_screen: np.ndarray) -> None:
+    def check_academy_research(self, city_screen: np.ndarray) -> int | None:
         logger.info("--- 4. Checking Academy Research ---")
         if not self.find_and_tap(city_screen, "templates/research_menu.png"):
-            return
+            return None
 
         time.sleep(1.5)
         screen, ocr_items = self.capture_state()
@@ -1411,9 +1825,11 @@ class IKAutomationAgent:
         if existing_timers:
             research_timer = min(existing_timers)
 
+        t_res_start = time.monotonic()
         if self.find_and_tap(screen, "templates/research_btn.png") or self.tap_text_ocr(
             ocr_items, ["Research"], "right_action_btns"
         ):
+            res_act_id = self._telemetry_log_action("research", target="Academy Research", params={"before_timer": research_timer})
             self.brain = save_brain(
                 task_deltas={"Academy Research": 0.5},
                 stat_deltas={"research_started": 1},
@@ -1427,6 +1843,7 @@ class IKAutomationAgent:
             )
             if post_timers:
                 research_timer = min(post_timers)
+            self._telemetry_log_outcome(res_act_id, True, time.monotonic() - t_res_start, f"post_timers={post_timers}")
             self.find_and_tap(help_screen, "templates/alliance_help.png")
 
         if research_timer:
@@ -1440,6 +1857,7 @@ class IKAutomationAgent:
             exit_screen, _ = self.capture_state()
         self.find_and_tap(exit_screen, "templates/back_arrow.png")
         time.sleep(1.0)
+        return research_timer if (research_timer and research_timer > 0) else None
 
     def _locate_and_tap_world_target(
         self, target_keywords: list[str], action_word: str
@@ -1469,13 +1887,20 @@ class IKAutomationAgent:
 
     def choose_world_activity(self, rng_value: float | None = None) -> str:
         """Selects 'gnome' or 'resource' weighted by learned brain task_scores."""
+        override = getattr(self, "_planner_world_override", None)
+        if override in ("gnome", "resource"):
+            self._planner_world_override = None
+            return override
         task_scores = (self.brain or {}).get("task_scores", {})
         gnome_score = float(task_scores.get("Gnome Hunting", 7.0))
         res_score = float(task_scores.get("Resource Gathering", 7.5))
         # Shift base 0.35 probability smoothly with score differential, clamped to [0.15, 0.85]
-        gnome_prob = max(0.15, min(0.85, 0.35 + (gnome_score - res_score) * 0.08))
-        roll = random.random() if rng_value is None else rng_value
-        return "gnome" if roll < gnome_prob else "resource"
+        if rng_value is not None:
+            gnome_prob = max(0.15, min(0.85, 0.35 + (gnome_score - res_score) * 0.08))
+            return "gnome" if rng_value < gnome_prob else "resource"
+        pairs = sorted([(gnome_score, "gnome"), (res_score, "resource")], key=lambda it: -it[0])
+        chosen_pair, _ = select_epsilon_greedy(pairs, epsilon=EPSILON_EXPLORE)
+        return chosen_pair[1]
 
     def get_task_execution_plan(self, rng_value: float | None = None) -> list[str]:
         """Orders cycle stages from learned brain task_scores and skips heavily penalized tasks."""
@@ -1514,23 +1939,47 @@ class IKAutomationAgent:
                 logger.info(f"[SKIP TASK] Skipping '{stage}' stage (learned score: {score:.2f})")
                 continue
             plan.append(stage)
+        if rng_value is None and len(plan) > 2:
+            # Epsilon-greedy stage ordering exploration (keep 'city_claims' first if present)
+            head = ["city_claims"] if plan[0] == "city_claims" else []
+            rest = plan[1:] if head else list(plan)
+            picked, explored_stage = select_epsilon_greedy(rest, epsilon=EPSILON_EXPLORE)
+            if explored_stage:
+                rest = [picked] + [s for s in rest if s != picked]
+                plan = head + rest
         return plan
+
+    def _extract_march_return_timers(
+        self, ocr_items: list[tuple[str, str, int, int]]
+    ) -> list[int]:
+        x_max = int(0.30 * self.screen_w)
+        y_min = int(0.12 * self.screen_h)
+        y_max = int(0.65 * self.screen_h)
+        timers: list[int] = []
+        for _, raw, cx, cy in ocr_items:
+            if cx <= x_max and y_min <= cy <= y_max:
+                secs = self._parse_timer_seconds(raw, allow_mmss=True)
+                if secs and secs > 0:
+                    timers.append(secs)
+        return sorted(timers)
 
     def farm_world_and_gnomes(
         self, city_screen: np.ndarray, city_ocr: list[tuple[str, str, int, int]]
-    ) -> None:
+    ) -> int | None:
         logger.info("--- 5. Checking World Map (Resource Farming & Gnome Hunting) ---")
         entered_world = self.find_and_tap(city_screen, "templates/world_btn.png") or self.tap_text_ocr(
             city_ocr, ["World"], "world_city_toggle"
         )
         if not entered_world:
-            return
+            return None
 
         time.sleep(2.5)
-        world_screen, _ = self.capture_state()
+        world_screen, world_ocr = self.capture_state()
+        march_timers = self._extract_march_return_timers(world_ocr)
         if self.find_and_tap(world_screen, "templates/free_claim_btn.png"):
             time.sleep(0.6)
-            world_screen, _ = self.capture_state()
+            world_screen, world_ocr = self.capture_state()
+            march_timers = self._extract_march_return_timers(world_ocr) or march_timers
 
         if self.find_and_tap(world_screen, "templates/search_btn.png"):
             time.sleep(1.2)
@@ -1543,7 +1992,16 @@ class IKAutomationAgent:
                 _, btn_ocr = self.capture_state()
                 if self.tap_text_ocr(btn_ocr, ["Search"], "world_search_panel"):
                     time.sleep(2.0)
-                    if self._locate_and_tap_world_target(["Gnome", "Lv"], "Attack"):
+                    t_march_start = time.monotonic()
+                    march_act_id = self._telemetry_log_action("march", target="Gnome Hunting", params={"activity": "gnome"})
+                    march_sent = self._locate_and_tap_world_target(["Gnome", "Lv"], "Attack")
+                    self._telemetry_log_outcome(
+                        march_act_id,
+                        bool(march_sent),
+                        time.monotonic() - t_march_start,
+                        "dispatched" if march_sent else "target_or_march_not_found",
+                    )
+                    if march_sent:
                         self.brain = save_brain(
                             task_deltas={"Gnome Hunting": 0.5},
                             stat_deltas={"gnomes_hunted": 1},
@@ -1559,7 +2017,20 @@ class IKAutomationAgent:
                     if self.tap_text_ocr(btn_ocr, ["Search"], "world_search_panel"):
                         time.sleep(2.0)
                         node_keywords = [resource_choice, "Farm", "Sawmill", "Quarry", "Mine", "Lv"]
-                        if self._locate_and_tap_world_target(node_keywords, "Gather"):
+                        t_march_start = time.monotonic()
+                        march_act_id = self._telemetry_log_action(
+                            "march",
+                            target=resource_choice,
+                            params={"activity": "resource", "resource": resource_choice},
+                        )
+                        march_sent = self._locate_and_tap_world_target(node_keywords, "Gather")
+                        self._telemetry_log_outcome(
+                            march_act_id,
+                            bool(march_sent),
+                            time.monotonic() - t_march_start,
+                            f"gather_{resource_choice.lower()}" if march_sent else "target_or_march_not_found",
+                        )
+                        if march_sent:
                             self.brain = save_brain(
                                 task_deltas={"Resource Gathering": 0.5},
                                 stat_deltas={"resources_farmed": 1},
@@ -1569,21 +2040,91 @@ class IKAutomationAgent:
 
         time.sleep(1.0)
         return_screen, return_ocr = self.capture_state()
+        post_marches = self._extract_march_return_timers(return_ocr)
+        if post_marches:
+            march_timers = post_marches
+        self._last_march_timers = march_timers
         if self.find_and_tap(return_screen, "templates/close_btn.png"):
             time.sleep(0.6)
             return_screen, return_ocr = self.capture_state()
         if not self.find_and_tap(return_screen, "templates/city_btn.png"):
             self.tap_text_ocr(return_ocr, ["City", "Territory"], "world_city_toggle")
         time.sleep(2.5)
+        return min(march_timers) if march_timers else None
 
     def run(self) -> None:
         while True:
             try:
+                cfg = self._sync_reliability_settings()
+                self.brain = load_brain()
+                paused, idle_sec = should_pause_for_user_activity()
+                mode_info = resolve_operation_mode(
+                    idle_seconds=idle_sec,
+                    paused_for_activity=paused,
+                )
+                if mode_info.get("switched"):
+                    logger.info(
+                        f"[MODE] Auto-switched '{mode_info['previous_mode']}' -> '{mode_info['mode']}' "
+                        f"({mode_info['reason']})."
+                    )
+                op_mode = mode_info["mode"]
+
+                if op_mode == "watch":
+                    logger.info("[MODE: WATCH] Learn-only mode active — observing without automated taps.")
+                    try:
+                        reflect_daily(last_active_ts=getattr(self, "_last_bot_action_ts", None))
+                    except Exception as exc:
+                        logger.debug(f"[REFLECT] Watch reflection skipped: {exc}")
+                    time.sleep(30)
+                    continue
+
+                if paused or op_mode == "together":
+                    if paused:
+                        logger.info(
+                            f"paused: user active (last input {int(idle_sec or 0)}s ago < 600s threshold)"
+                        )
+                    if op_mode == "together":
+                        logger.info("[MODE: TOGETHER] Suggestions only (no taps).")
+                    try:
+                        pred_id = record_shadow_prediction(
+                            self.brain,
+                            state=getattr(self, "last_game_state", None),
+                            min_interval_seconds=SHADOW_PREDICTION_INTERVAL_SECONDS,
+                        )
+                        if pred_id is not None:
+                            logger.info(f"[SHADOW PREDICT] Recorded 5-minute shadow prediction (id={pred_id}).")
+                    except Exception as exc:
+                        logger.debug(f"[SHADOW] Prediction skipped during pause: {exc}")
+                    try:
+                        reflect_daily(last_active_ts=getattr(self, "_last_bot_action_ts", None))
+                    except Exception as exc:
+                        logger.debug(f"[REFLECT] Pause reflection skipped: {exc}")
+                    time.sleep(30)
+                    continue
+
+                guard = self._get_safety_guard()
+                cap_ok, used_cnt, cap_limit = guard.can_perform_action()
+                if not cap_ok:
+                    logger.warning(
+                        f"[SAFETY] Hourly action cap reached ({used_cnt}/{cap_limit} in last 60m) — waiting 60s."
+                    )
+                    time.sleep(60)
+                    continue
+
                 if not self.ensure_game_foreground():
                     time.sleep(15)
                     continue
 
+                sched_state = self._get_daily_scheduler().refresh_schedule()
+                self._due_daily_tasks = list(sched_state.get("due_tasks") or [])
+                if sched_state.get("reset_occurred") or self._due_daily_tasks:
+                    logger.info(
+                        f"[SCHEDULER] Server day {sched_state['reset_key']} — due daily tasks: "
+                        f"{self._due_daily_tasks}"
+                    )
+
                 self.any_template_matched_this_cycle = False
+                self._cycle_matched_templates = {}
                 cur_cycles = int((self.brain or {}).get("stats", {}).get("cycles", 0)) + 1
                 last_decay = int((self.brain or {}).get("telemetry", {}).get("last_decay_cycle", 0))
                 do_decay = (cur_cycles - last_decay) >= DECAY_INTERVAL_CYCLES
@@ -1594,8 +2135,36 @@ class IKAutomationAgent:
                 city_screen, city_ocr = self.capture_state()
                 self.clear_popups(city_screen, city_ocr)
 
+                game_state = build_game_state(
+                    ocr_items=city_ocr,
+                    matched_templates=self._cycle_matched_templates,
+                    screen=city_screen,
+                    brain=self.brain,
+                    march_timers=getattr(self, "_last_march_timers", None),
+                    screen_w=self.screen_w,
+                    screen_h=self.screen_h,
+                )
+                self.last_game_state = game_state
+                self.current_state_id = self._telemetry_log_state(game_state)
+
                 next_builder_timer: int | None = None
-                for stage in self.get_task_execution_plan():
+                queue_candidates: list[int] = []
+                next_march_return: int | None = None
+                any_skipped_shadow = False
+                stage_to_decision = {
+                    "buildings": "builders",
+                    "military": "troops",
+                    "research": "research",
+                    "world": "world",
+                }
+                stage_plan, _ = self.select_planner_stage_order(game_state)
+                if getattr(self, "_due_daily_tasks", None) and "city_claims" in stage_plan:
+                    stage_plan = ["city_claims"] + [s for s in stage_plan if s != "city_claims"]
+                for stage in stage_plan:
+                    dtype = stage_to_decision.get(stage)
+                    if dtype and self.should_skip_decision_type(dtype):
+                        any_skipped_shadow = True
+                        continue
                     if stage == "city_claims":
                         city_screen, city_ocr = self.capture_state()
                         self.check_city_claims(city_screen, city_ocr)
@@ -1604,16 +2173,36 @@ class IKAutomationAgent:
                         next_builder_timer = self.check_buildings(city_screen)
                     elif stage == "military":
                         city_screen, _ = self.capture_state()
-                        self.check_military_and_hospital(city_screen)
+                        mil_timer = self.check_military_and_hospital(city_screen)
+                        if mil_timer and mil_timer > 0:
+                            queue_candidates.append(mil_timer)
                     elif stage == "research":
                         city_screen, _ = self.capture_state()
-                        self.check_academy_research(city_screen)
+                        res_timer = self.check_academy_research(city_screen)
+                        if res_timer and res_timer > 0:
+                            queue_candidates.append(res_timer)
                     elif stage == "world":
                         city_screen, city_ocr = self.capture_state()
-                        self.farm_world_and_gnomes(city_screen, city_ocr)
+                        march_ret = self.farm_world_and_gnomes(city_screen, city_ocr)
+                        if march_ret and march_ret > 0:
+                            next_march_return = march_ret
 
-                if self.any_template_matched_this_cycle:
+                cb = self._get_circuit_breaker()
+                alerts = self._get_alert_manager()
+                stuck_thresh = float(cfg.get("stuck_alert_minutes", 30)) * 60.0
+                last_prog = float(getattr(self, "_last_progress_ts", time.time()) or time.time())
+                if (time.time() - last_prog) > stuck_thresh:
+                    alerts.send_alert(
+                        "stuck_over_30m",
+                        "Bot Stuck >30 Minutes",
+                        f"No verified progress for {int((time.time() - last_prog) // 60)} minutes.",
+                    )
+
+                if self.any_template_matched_this_cycle or any_skipped_shadow:
                     self.consecutive_idle_cycles = 0
+                    cb.record_healthy_cycle()
+                    if self.any_template_matched_this_cycle:
+                        self._last_progress_ts = time.time()
                 else:
                     self.consecutive_idle_cycles += 1
                     self.brain = save_brain(telemetry_deltas={"template_miss_cycles": 1})
@@ -1621,19 +2210,57 @@ class IKAutomationAgent:
                         f"No known templates matched this cycle ({self.consecutive_idle_cycles}/1) — invoking Vision recovery immediately..."
                     )
                     if self.consecutive_idle_cycles >= 1:
-                        self.recover_to_city()
+                        recovered = bool(self.recover_to_city())
+                        cb_state = cb.record_recovery(recovered)
+                        if cb_state["consecutive_3_alert"]:
+                            alerts.send_alert(
+                                "consecutive_recoveries_3",
+                                "3 Consecutive Recoveries Triggered",
+                                f"consecutive_recoveries={cb_state['consecutive_recoveries']}, "
+                                f"failed_recoveries={cb_state['failed_recoveries']}",
+                            )
+                        if cb_state["tripped"]:
+                            logger.error(
+                                f"[CIRCUIT BREAKER] Stop on repeated failure: {cb_state['failed_recoveries']}/"
+                                f"{cb.max_failed_recoveries} failed recoveries. Stopping bot."
+                            )
+                            alerts.send_alert(
+                                "circuit_breaker_stopped",
+                                "Circuit Breaker Stopped Bot",
+                                f"Stopped after {cb_state['failed_recoveries']}/{cb.max_failed_recoveries} failed recoveries.",
+                                force=True,
+                            )
+                            self._stopped_by_circuit_breaker = True
+                            break
                         self.consecutive_idle_cycles = 0
                         continue  # Immediately start a fresh cycle after recovering!
 
-                if next_builder_timer:
-                    sleep_seconds = max(120, min(next_builder_timer + 10, 480))
+                try:
+                    detect_and_store_skills_from_history()
+                except Exception as exc:
+                    logger.debug(f"[SKILLS] Detection skipped: {exc}")
+
+                try:
+                    reflect_daily(last_active_ts=getattr(self, "_last_bot_action_ts", None))
+                except Exception as exc:
+                    logger.debug(f"[REFLECT] Cycle reflection skipped: {exc}")
+
+                next_queue_timer = min(queue_candidates) if queue_candidates else None
+                sleep_seconds, soonest_secs, wake_source = compute_wakeup_sleep(
+                    next_builder_timer=next_builder_timer,
+                    next_queue_timer=next_queue_timer,
+                    next_march_return=next_march_return,
+                    brain=self.brain,
+                )
+                if soonest_secs is not None:
                     logger.info(
-                        f"[SMART SLEEP] Shortest builder timer: {next_builder_timer}s. "
-                        f"Sleeping {int(sleep_seconds)}s...\n"
+                        f"[WAKEUP] Next {wake_source} timer: {soonest_secs}s -> "
+                        f"sleeping {int(sleep_seconds)}s (max 600s).\n"
                     )
                 else:
-                    sleep_seconds = random.uniform(180, 360)
-                    logger.info(f"Sleeping for {int(sleep_seconds)} seconds...\n")
+                    logger.info(
+                        f"[WAKEUP] No active timers; sleeping {int(sleep_seconds)}s (max 600s).\n"
+                    )
 
                 time.sleep(sleep_seconds)
 
