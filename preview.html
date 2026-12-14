@@ -79,7 +79,7 @@
 
     .window-shell {
       width: 100%;
-      max-width: 900px;
+      max-width: 780px;
       height: min(610px, calc(100vh - 36px));
       min-height: 500px;
       background: var(--bg-canvas);
@@ -95,18 +95,18 @@
     header.topbar {
       background: var(--bg-header);
       border-bottom: 1px solid var(--border);
-      padding: 11px 18px;
+      padding: 10px 16px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
+      gap: 12px;
       flex-shrink: 0;
     }
 
     .brand-group {
       display: flex;
       align-items: center;
-      gap: 11px;
+      gap: 9px;
       min-width: 0;
     }
 
@@ -120,7 +120,7 @@
 
     .brand-title {
       font-family: "Baloo 2", "Baloo", "Plus Jakarta Sans", sans-serif;
-      font-size: 21px;
+      font-size: 20px;
       font-weight: 800;
       letter-spacing: 0.01em;
       line-height: 1.15;
@@ -128,6 +128,41 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .header-info-btn {
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      margin-left: 1px;
+      border-radius: 999px;
+      border: 1px solid rgba(100, 116, 139, 0.55);
+      background: #182235;
+      color: #CBD5E1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+    }
+
+    .header-info-btn svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+    }
+
+    .header-info-btn:hover,
+    .header-info-btn:focus-visible {
+      background: #1E3A5F;
+      border-color: #60A5FA;
+      color: #E0F2FE;
+      outline: none;
+    }
+
+    .header-info-btn:active {
+      transform: scale(0.94);
     }
 
     .header-right {
@@ -154,21 +189,21 @@
     /* Main Workspace Body */
     main.body {
       flex: 1;
-      padding: 12px 18px 14px;
+      padding: 11px 16px 13px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 9px;
       min-height: 0;
     }
 
     /* Row 2: Compact Inline Settings Bar */
     .settings-row {
-      --left-cluster-w: 492px;
-      --right-cluster-w: 194px;
+      --left-cluster-w: 484px;
+      --right-cluster-w: 182px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
+      gap: 10px;
       flex-wrap: nowrap;
     }
 
@@ -177,7 +212,7 @@
       flex: 0 0 var(--left-cluster-w);
       display: flex;
       align-items: center;
-      gap: 9px;
+      gap: 7px;
       flex-wrap: nowrap;
       min-width: 0;
     }
@@ -311,8 +346,8 @@
     .vision-prefix {
       display: inline-flex;
       align-items: center;
-      padding: 0 10px;
-      font-size: 12px;
+      padding: 0 8px;
+      font-size: 11.5px;
       font-weight: 500;
       color: var(--text-secondary);
       white-space: nowrap;
@@ -328,11 +363,11 @@
       display: inline-flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 5px;
       background: transparent;
       border: none;
       color: var(--text-primary);
-      padding: 0 8px 0 9px;
+      padding: 0 6px 0 8px;
       cursor: pointer;
       font-family: inherit;
       font-size: 11px;
@@ -714,12 +749,12 @@
 
     /* Row 3: Action Buttons Row */
     .actions-row {
-      --left-cluster-w: 492px;
-      --right-cluster-w: 194px;
+      --left-cluster-w: 484px;
+      --right-cluster-w: 182px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
+      gap: 10px;
       flex-wrap: nowrap;
     }
 
@@ -728,51 +763,65 @@
       flex: 0 0 var(--left-cluster-w);
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 9px;
+      gap: 7px;
     }
 
     .actions-row .spacer { flex: 1; }
 
-    /* Row 4: Compact Live Stats Strip */
+    /* Row 4: Compact 2-Line Live Stats & Metrics Strip */
     .stats-bar {
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 6px 12px;
+      padding: 6px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .stats-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
       flex-wrap: nowrap;
+      min-width: 0;
+    }
+
+    .stats-divider {
+      height: 1px;
+      width: 100%;
+      background: var(--border);
+      opacity: 0.75;
     }
 
     .stats-line {
-      font-size: 11.5px;
+      font-size: 10.5px;
       color: var(--text-secondary);
-      letter-spacing: 0.01em;
+      letter-spacing: 0;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      min-width: 0;
     }
 
-    .stats-right {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-shrink: 0;
-    }
-
-    .sync-label {
-      font-size: 11px;
+    .stats-line-metrics {
       color: var(--text-muted);
     }
 
-    /* Row 5: Single-Row Sliding Switcher + Contextual Tools */
+    .sync-label {
+      font-size: 10px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Row 5: Single-Row Sliding Switcher + Separate Tools Button + Contextual Tools */
     .switcher-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       flex-wrap: nowrap;
       min-height: 36px;
     }
@@ -780,6 +829,38 @@
     .switcher-left {
       display: flex;
       align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .btn-tools-separate {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+
+    .btn-tools-separate:hover {
+      background: var(--bg-hover);
+      border-color: var(--blue-border);
+      color: #ffffff;
+    }
+
+    .btn-tools-separate svg {
+      width: 13px;
+      height: 13px;
+      color: var(--text-secondary);
       flex-shrink: 0;
     }
 
@@ -928,6 +1009,12 @@
     }
 
     .log-line { word-break: break-word; }
+    .log-line.log-inline-progress {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      word-break: normal;
+    }
     .log-ts { color: var(--text-muted); margin-right: 6px; }
     .log-info { color: #E2E8F0; }
     .log-system { color: #60A5FA; }
@@ -1077,16 +1164,21 @@
       margin-left: auto;
     }
 
-    .btn-footer-clear {
+    .footer-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn-footer-clear,
+    .btn-footer-refresh {
       display: inline-flex;
       align-items: center;
       gap: 5px;
       height: 20px;
       padding: 0 8px;
       border-radius: 4px;
-      border: 1px solid rgba(239, 68, 68, 0.28);
-      background: rgba(239, 68, 68, 0.08);
-      color: #F87171;
       font-family: inherit;
       font-size: 10.5px;
       font-weight: 600;
@@ -1095,6 +1187,12 @@
       cursor: pointer;
       flex-shrink: 0;
       transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, transform 90ms ease;
+    }
+
+    .btn-footer-clear {
+      border: 1px solid rgba(239, 68, 68, 0.28);
+      background: rgba(239, 68, 68, 0.08);
+      color: #F87171;
     }
 
     .btn-footer-clear:hover {
@@ -1108,7 +1206,25 @@
       background: rgba(220, 38, 38, 0.26);
     }
 
-    .btn-footer-clear svg {
+    .btn-footer-refresh {
+      border: 1px solid rgba(96, 165, 250, 0.28);
+      background: rgba(59, 130, 246, 0.09);
+      color: #93C5FD;
+    }
+
+    .btn-footer-refresh:hover {
+      background: rgba(59, 130, 246, 0.2);
+      border-color: rgba(147, 197, 253, 0.55);
+      color: #DBEAFE;
+    }
+
+    .btn-footer-refresh:active {
+      transform: translateY(0.5px);
+      background: rgba(37, 99, 235, 0.28);
+    }
+
+    .btn-footer-clear svg,
+    .btn-footer-refresh svg {
       width: 11px;
       height: 11px;
       flex-shrink: 0;
@@ -1197,6 +1313,75 @@
       justify-content: space-between;
       gap: 8px;
     }
+    .tools-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+      background: var(--bg-recessed);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 4px;
+      margin-bottom: 10px;
+    }
+
+    .tools-tab-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 6px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+
+    .tools-tab-btn:hover {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .tools-tab-btn.active {
+      background: var(--bg-selected);
+      border-color: var(--blue-border);
+      color: var(--text-primary);
+    }
+
+    .tools-pane { display: none; }
+    .tools-pane.active { display: block; }
+
+    .modal-dialog select.port-input {
+      background: var(--bg-recessed);
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 11.5px;
+      color-scheme: dark;
+      outline: none;
+    }
+
+    .modal-dialog select.port-input:focus {
+      border-color: var(--blue-border);
+    }
+
+    #agentToolsModal .checklist-row {
+      gap: 12px;
+    }
+
+    #agentToolsModal .checklist-title {
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    #agentToolsModal .checklist-row .mono {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
   </style>
 </head>
 <body>
@@ -1207,6 +1392,12 @@
         <div class="brand-group">
           <img src="/assets/ik_agent.png?v=2" alt="Infinity Kingdom Agent logo" class="brand-icon" />
           <span class="brand-title">Infinity Kingdom Agent</span>
+          <button id="btnPrivacyPanel" type="button" class="header-info-btn" title="Privacy &amp; Data Controls" aria-label="Privacy &amp; Data Controls">
+            <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <circle cx="9" cy="5.4" r="1.15" fill="currentColor"></circle>
+              <path d="M9 8.1v4.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+            </svg>
+          </button>
         </div>
         <div class="header-right">
           <span id="statusBadge" class="status-badge status-ready">READY</span>
@@ -1275,21 +1466,19 @@
           <button id="btnConnectAdb" type="button" class="btn btn-blue">Connect BlueStacks ADB</button>
         </section>
 
-        <!-- Row 4: Compact Live Stats Strip -->
-        <section class="stats-bar" aria-label="Live brain statistics">
-          <div id="statsLine" class="stats-line mono">Cycles: 0  |  Upgrades: 0  |  Troops: 0  |  Research: 0  |  Heals: 0  |  Farmed: 0  |  Gnomes: 0</div>
-          <div class="stats-right">
+        <!-- Row 4: Compact 2-Line Live Stats & Metrics Strip -->
+        <section class="stats-bar" aria-label="Live brain statistics and metrics">
+          <div class="stats-row">
+            <div id="statsLine" class="stats-line mono">Cycles: 0 | Upgrades: 0 | Troops: 0 | Research: 0 | Heals: 0 | Farmed: 0 | Gnomes: 0</div>
             <span id="statsSync" class="sync-label mono">Synced --:--:--</span>
-            <button id="btnPrivacyPanel" type="button" class="btn btn-slate btn-sm">Privacy</button>
-            <button id="btnReliabilityPanel" type="button" class="btn btn-slate btn-sm">Reliability</button>
-            <button id="btnMetricsPanel" type="button" class="btn btn-slate btn-sm">Metrics</button>
-            <button id="btnPlaybookPanel" type="button" class="btn btn-slate btn-sm">Playbook</button>
-            <button id="btnShadowPanel" type="button" class="btn btn-slate btn-sm">Shadow</button>
-            <button id="btnRefreshBrain" type="button" class="btn btn-slate btn-sm">Refresh</button>
+          </div>
+          <div class="stats-divider" aria-hidden="true"></div>
+          <div class="stats-row">
+            <div id="metricsLine" class="stats-line stats-line-metrics mono">Idle: 0% | Upgrades/d: 0 | Blocked: 0% | Recoveries: 0 | Mode: Auto | Limit: 60/hr | Gems: Off</div>
           </div>
         </section>
 
-        <!-- Row 5: Single-Row Sliding Toggle + Contextual Controls -->
+        <!-- Row 5: Single-Row Sliding Toggle + Separate Tools Button + Contextual Controls -->
         <section class="switcher-row" aria-label="View switcher and active panel tools">
           <div class="switcher-left">
             <div id="slideSwitch" class="slide-switch" data-view="logs" role="tablist" aria-label="Switch between Live Logs and Progress Log">
@@ -1297,6 +1486,13 @@
               <button id="optLogs" type="button" role="tab" aria-selected="true" class="slide-opt active">Live Logs</button>
               <button id="optPriority" type="button" role="tab" aria-selected="false" class="slide-opt">Progress Log</button>
             </div>
+            <button id="btnAgentTools" type="button" class="btn-tools-separate" title="Safety, Backup, Learned Rules &amp; Task Control">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="2.2"></circle>
+                <path d="M13.3 8a5.4 5.4 0 0 0-.1-1l1.4-1.1-1.2-2.1-1.7.6a5.3 5.3 0 0 0-1.7-1L9.7 1.6H7.3L7 3.4a5.3 5.3 0 0 0-1.7 1l-1.7-.6-1.2 2.1L3.8 7a5.4 5.4 0 0 0 0 2l-1.4 1.1 1.2 2.1 1.7-.6a5.3 5.3 0 0 0 1.7 1l.3 1.8h2.4l.3-1.8a5.3 5.3 0 0 0 1.7-1l1.7.6 1.2-2.1L13.2 9c.1-.3.1-.7.1-1z"></path>
+              </svg>
+              <span>Tools</span>
+            </button>
           </div>
 
           <!-- Log Controls (same row, no duplicate log-source switchers) -->
@@ -1324,14 +1520,23 @@
             <div class="slide-page" aria-label="Live Logs Panel">
               <div id="logBox" class="log-console mono" role="log" aria-live="polite"></div>
               <div class="page-footer">
-                <button id="btnClearLogs" type="button" class="btn-footer-clear" title="Clear console logs">
-                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M2.5 4.25h11"></path>
-                    <path d="M6 4.25V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.25"></path>
-                    <path d="M4.25 4.25l.65 8.3a1 1 0 0 0 1 .95h4.2a1 1 0 0 0 1-.95l.65-8.3"></path>
-                  </svg>
-                  <span>Clear Logs</span>
-                </button>
+                <div class="footer-actions">
+                  <button id="btnClearLogs" type="button" class="btn-footer-clear" title="Clear console logs">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M2.5 4.25h11"></path>
+                      <path d="M6 4.25V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.25"></path>
+                      <path d="M4.25 4.25l.65 8.3a1 1 0 0 0 1 .95h4.2a1 1 0 0 0 1-.95l.65-8.3"></path>
+                    </svg>
+                    <span>Clear Logs</span>
+                  </button>
+                  <button id="btnRefreshBrain" type="button" class="btn-footer-refresh" title="Refresh live stats and timers">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"></path>
+                      <polyline points="13.5 2.5 13.5 5.5 10.5 5.5"></polyline>
+                    </svg>
+                    <span>Refresh</span>
+                  </button>
+                </div>
                 <span>Tip: Swipe left or click Progress Log to check live timers</span>
               </div>
             </div>
@@ -1379,61 +1584,69 @@
     </div>
   </div>
 
-  <!-- Always-On Reliability & Alerts Modal -->
-  <div id="reliabilityModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reliabilityModalTitle">
+  <!-- Simplified Agent Tools Modal (Safety & Backup · Learned Rules · Task Control) -->
+  <div id="agentToolsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="agentToolsModalTitle">
     <div class="modal-dialog modal-wide">
-      <h3 id="reliabilityModalTitle" class="modal-title">Always-On Reliability, Watchdogs &amp; Alerts</h3>
-      <p class="setup-hint">Auto-switches away &lt;-&gt; together on 10m activity/idle, enforces hourly caps, human delays, hard no-gems rule, daily reset schedule, circuit breaker, and Telegram/Discord alerts.</p>
-      <div class="checklist-box">
-        <div class="checklist-row"><div class="checklist-title">Operation Mode</div><select id="relModeSelect" class="port-input" style="width:140px"><option value="away">away (auto)</option><option value="together">together (suggest)</option><option value="watch">watch (learn)</option></select></div>
-        <div class="checklist-row"><div class="checklist-title">Server Reset TZ / Hour</div><div class="mono">UTC · 00:00</div></div>
-        <div class="checklist-row"><div class="checklist-title">Safety Cap &amp; Circuit Breaker</div><div class="mono">60 actions/hr · Stop after 5 failed recoveries · 0 gems</div></div>
-        <div class="checklist-row"><div class="checklist-title">Alerts (Env Var / Masked)</div><div class="mono">Telegram + Discord Webhook</div></div>
+      <h3 id="agentToolsModalTitle" class="modal-title">Agent Tools</h3>
+      <div class="tools-tabs" role="tablist" aria-label="Agent Tools sections">
+        <button type="button" role="tab" class="tools-tab-btn active" data-tools-tab="safety" aria-selected="true">Safety &amp; Backup</button>
+        <button type="button" role="tab" class="tools-tab-btn" data-tools-tab="rules" aria-selected="false">Learned Rules</button>
+        <button type="button" role="tab" class="tools-tab-btn" data-tools-tab="control" aria-selected="false">Task Control</button>
       </div>
-      <div class="modal-actions">
-        <button id="btnSaveReliability" type="button" class="btn btn-green btn-sm">Save Mode</button>
-        <button id="btnCloseReliability" type="button" class="btn btn-blue btn-sm">Close</button>
-      </div>
-    </div>
-  </div>
 
-  <!-- Metrics & Rollback Modal -->
-  <div id="metricsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="metricsModalTitle">
-    <div class="modal-dialog modal-wide">
-      <h3 id="metricsModalTitle" class="modal-title">7-Day Metrics &amp; Brain Rollback</h3>
-      <p id="metricsWarningPreview" class="setup-hint">No 3-day post-learning regressions detected.</p>
-      <div id="metricsChecklist" class="checklist-box"></div>
-      <div class="modal-actions-spread">
-        <div style="display:flex;gap:8px;align-items:center">
-          <select id="rollbackPreviewSelect" class="port-input" style="width:210px"><option value="brain_latest_nightly.json">brain_latest_nightly.json</option></select>
-          <button id="btnPreviewRollback" type="button" class="btn btn-red btn-sm">Rollback</button>
-          <button id="btnExportDiagnostics" type="button" class="btn btn-green btn-sm">Export Diagnostics</button>
+      <!-- Tab 1: Safety & Backup -->
+      <div id="toolsPane-safety" class="tools-pane active" role="tabpanel">
+        <p class="setup-hint">Choose how the bot runs, protect your account, and restore backups if needed.</p>
+        <div class="checklist-box">
+          <div class="checklist-row">
+            <div>
+              <div class="checklist-title">Bot Mode</div>
+              <div class="checklist-desc">Auto plays while away · Suggest asks first · Watch only learns</div>
+            </div>
+            <select id="relModeSelect" class="port-input" style="width:155px">
+              <option value="away">Auto (Away)</option>
+              <option value="together">Suggest (Together)</option>
+              <option value="watch">Watch Only</option>
+            </select>
+          </div>
+          <div class="checklist-row">
+            <div>
+              <div class="checklist-title">Brain Backup &amp; Restore</div>
+              <div class="checklist-desc">Restore a saved brain snapshot or export a support report</div>
+            </div>
+            <select id="rollbackPreviewSelect" class="port-input" style="width:175px">
+              <option value="brain_latest_nightly.json">brain_latest_nightly.json</option>
+            </select>
+          </div>
         </div>
-        <button id="btnCloseMetrics" type="button" class="btn btn-blue btn-sm">Close</button>
+        <div class="modal-actions-spread">
+          <div style="display:flex;gap:8px;align-items:center">
+            <button id="btnPreviewRollback" type="button" class="btn btn-red btn-sm">Restore Backup</button>
+            <button id="btnExportDiagnostics" type="button" class="btn btn-slate btn-sm">Export Report</button>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button id="btnSaveReliability" type="button" class="btn btn-green btn-sm">Save Mode</button>
+            <button type="button" class="btn btn-blue btn-sm" data-close-tools>Close</button>
+          </div>
+        </div>
       </div>
-    </div>
-  </div>
 
-  <!-- Playbook Modal -->
-  <div id="playbookModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="playbookModalTitle">
-    <div class="modal-dialog modal-wide">
-      <h3 id="playbookModalTitle" class="modal-title">Playbook &amp; Memory Rules</h3>
-      <p class="setup-hint">Max 60 rules with x0.98/day confidence decay. User-pinned rules are never pruned.</p>
-      <div id="playbookChecklist" class="checklist-box"></div>
-      <div class="modal-actions">
-        <button id="btnClosePlaybook" type="button" class="btn btn-blue btn-sm">Close</button>
+      <!-- Tab 2: Learned Rules -->
+      <div id="toolsPane-rules" class="tools-pane" role="tabpanel">
+        <p class="setup-hint">Smart tips learned from how you play. Pin important rules so the bot always follows them.</p>
+        <div id="playbookChecklist" class="checklist-box"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-blue btn-sm" data-close-tools>Close</button>
+        </div>
       </div>
-    </div>
-  </div>
 
-  <!-- Shadow Mode Modal -->
-  <div id="shadowModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="shadowModalTitle">
-    <div class="modal-dialog modal-wide">
-      <h3 id="shadowModalTitle" class="modal-title">Shadow Mode Agreement &amp; Autonomy</h3>
-      <p class="setup-hint">Auto unlocks at &gt;=80% rolling 50-sample agreement over &gt;=30 samples (or override manually below).</p>
-      <div id="shadowChecklist" class="checklist-box"></div>
-      <div class="modal-actions">
-        <button id="btnCloseShadow" type="button" class="btn btn-blue btn-sm">Close</button>
+      <!-- Tab 3: Task Control -->
+      <div id="toolsPane-control" class="tools-pane" role="tabpanel">
+        <p class="setup-hint">Pick whether the bot runs each game area automatically, asks first, or only watches and learns.</p>
+        <div id="shadowChecklist" class="checklist-box"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-blue btn-sm" data-close-tools>Close</button>
+        </div>
       </div>
     </div>
   </div>
@@ -1551,6 +1764,7 @@
       downloadedVisionModels: new Set(),
       downloadingVisionModels: new Map(),
       failedVisionModels: new Set(),
+      privacy: { capture: false, sync: false },
     };
 
     const $ = (id) => document.getElementById(id);
@@ -1622,10 +1836,43 @@
       const formatted = source === "learner" && !line.includes("[LEARNER]")
         ? line.replace(/(\[INFO\]|\[WARNING\]|\[ERROR\])/, "[LEARNER]")
         : line;
-      const entry = { text: formatted, level: classifyLog(formatted) };
+      const entry = { text: formatted, level: classifyLog(formatted), key: null, inlineProgress: false };
       state.logs.push(entry);
       if (state.logs.length > 2000) state.logs.shift();
       renderLogs();
+    }
+
+    function upsertLog(key, line, source = "bot", inlineProgress = false) {
+      const singleLine = String(line || "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+      if (!singleLine) return;
+      const formatted = source === "learner" && !singleLine.includes("[LEARNER]")
+        ? singleLine.replace(/(\[INFO\]|\[WARNING\]|\[ERROR\])/, "[LEARNER]")
+        : singleLine;
+      const level = classifyLog(formatted);
+      for (let i = state.logs.length - 1; i >= 0; i -= 1) {
+        if (state.logs[i].key === key) {
+          state.logs[i].text = formatted;
+          state.logs[i].level = level;
+          state.logs[i].inlineProgress = Boolean(inlineProgress);
+          renderLogs();
+          return;
+        }
+      }
+      state.logs.push({ text: formatted, level, key, inlineProgress: Boolean(inlineProgress) });
+      if (state.logs.length > 2000) state.logs.shift();
+      renderLogs();
+    }
+
+    function formatOllamaPullLine(model, pct, complete = false) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      const width = 14;
+      const filled = Math.round((clamped / 100) * width);
+      const bar = "█".repeat(filled) + "░".repeat(width - filled);
+      if (complete) {
+        return `${nowStamp()} [OLLAMA] Ready: ${model.name} (${model.id}) [${bar}] 100% · Ready`;
+      }
+      const pctText = String(clamped).padStart(3, " ");
+      return `${nowStamp()} [OLLAMA] Pulling ${model.name} [${bar}] ${pctText}% · ${model.size}`;
     }
 
     function filterLogs(entries) {
@@ -1641,7 +1888,8 @@
       box.innerHTML = "";
       for (const entry of visible) {
         const div = document.createElement("div");
-        div.className = "log-line";
+        div.className = entry.inlineProgress ? "log-line log-inline-progress" : "log-line";
+        if (entry.key) div.dataset.logKey = entry.key;
         const m = entry.text.match(/^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(.*)$/);
         if (m) {
           const ts = document.createElement("span");
@@ -1665,8 +1913,9 @@
     function renderStats() {
       const stats = (state.brain && state.brain.stats) || {};
       const parts = STAT_DEFS.map(([k, label]) => `${label}: ${Number(stats[k] || 0).toLocaleString()}`);
-      $("statsLine").textContent = parts.join("  |  ");
+      $("statsLine").textContent = parts.join(" | ");
       $("statsSync").textContent = `Synced ${timeOnly()}`;
+      if (typeof renderMetricsLine === "function") renderMetricsLine();
     }
 
     function formatTimerRemaining(timerEntry) {
@@ -2148,85 +2397,126 @@
     function renderShadowModal() {
       const box = $("shadowChecklist");
       if (!box) return;
-      const labels = { builders: "Builders", troops: "Troops", research: "Research", world: "World" };
+      const labels = { builders: "Buildings", troops: "Troops", research: "Research", world: "World Map" };
       box.innerHTML = Object.entries(labels).map(([k, title]) => {
         const s = shadowState[k];
-        return `<div class="checklist-row"><div><div class="checklist-title">${title}</div><div class="checklist-desc">${s.pct.toFixed(1)}% agreement (${s.matches}/${s.total} samples · rolling 50)</div></div><select data-shadow-type="${k}" class="port-input" style="width:105px"><option value="shadow" ${s.level === "shadow" ? "selected" : ""}>shadow</option><option value="suggest" ${s.level === "suggest" ? "selected" : ""}>suggest</option><option value="auto" ${s.level === "auto" ? "selected" : ""}>auto</option></select></div>`;
+        return `<div class="checklist-row"><div><div class="checklist-title">${title}</div><div class="checklist-desc">${s.pct.toFixed(0)}% match with your choices (${s.matches}/${s.total})</div></div><select data-shadow-type="${k}" class="port-input" style="width:120px"><option value="auto" ${s.level === "auto" ? "selected" : ""}>Auto</option><option value="suggest" ${s.level === "suggest" ? "selected" : ""}>Suggest</option><option value="shadow" ${s.level === "shadow" ? "selected" : ""}>Watch Only</option></select></div>`;
       }).join("");
       box.querySelectorAll("select[data-shadow-type]").forEach((sel) => {
         sel.addEventListener("change", (ev) => {
           const dt = ev.target.getAttribute("data-shadow-type");
           shadowState[dt].level = ev.target.value;
-          appendLog(`${nowStamp()} [SHADOW] Manual autonomy for '${dt}' set to '${ev.target.value}'.`, "bot");
+          appendLog(`${nowStamp()} [TOOLS] ${labels[dt]} mode set to '${ev.target.value}'.`, "bot");
         });
       });
     }
     const playbookSampleRules = [
-      { id: 1, decision_type: "builders", confidence: 0.92, evidence: 6, pinned: true, rule_text: "Prioritize Castle and prerequisites whenever builders are idle." },
-      { id: 2, decision_type: "world", confidence: 0.85, evidence: 4, pinned: false, rule_text: "Heal wounded troops before dispatching world marches." },
+      { id: 1, decision_type: "Buildings", pinned: true, rule_text: "Upgrade Castle and its requirements whenever builders are free." },
+      { id: 2, decision_type: "World Map", pinned: false, rule_text: "Heal wounded troops before sending marches out to farm." },
     ];
     function renderPlaybookModal() {
       const box = $("playbookChecklist");
       if (!box) return;
-      box.innerHTML = playbookSampleRules.map((r) => `<div class="checklist-row"><div><div class="checklist-title">[${r.decision_type}] ${r.pinned ? "PINNED · " : ""}conf=${r.confidence.toFixed(2)}</div><div class="checklist-desc">${r.rule_text}</div></div><div style="display:flex;gap:6px"><button type="button" data-pin="${r.id}" class="btn btn-blue btn-sm">${r.pinned ? "Unpin" : "Pin"}</button><button type="button" data-edit="${r.id}" class="btn btn-slate btn-sm">Edit</button><button type="button" data-del="${r.id}" class="btn btn-red btn-sm">Delete</button></div></div>`).join("");
+      if (!playbookSampleRules.length) {
+        box.innerHTML = `<div class="checklist-row"><div class="checklist-desc">No learned rules yet. Play with Start Learner enabled to teach the bot your style.</div></div>`;
+        return;
+      }
+      box.innerHTML = playbookSampleRules.map((r) => `<div class="checklist-row"><div><div class="checklist-title">${r.decision_type}${r.pinned ? " · Pinned" : ""}</div><div class="checklist-desc">${r.rule_text}</div></div><div style="display:flex;gap:6px;flex-shrink:0"><button type="button" data-pin="${r.id}" class="btn btn-blue btn-sm">${r.pinned ? "Unpin" : "Pin"}</button><button type="button" data-del="${r.id}" class="btn btn-red btn-sm">Remove</button></div></div>`).join("");
       box.querySelectorAll("button[data-pin]").forEach((b) => b.addEventListener("click", () => {
         const it = playbookSampleRules.find((x) => x.id === Number(b.dataset.pin));
         if (it) { it.pinned = !it.pinned; renderPlaybookModal(); }
-      }));
-      box.querySelectorAll("button[data-edit]").forEach((b) => b.addEventListener("click", () => {
-        const it = playbookSampleRules.find((x) => x.id === Number(b.dataset.edit));
-        if (it) { it.confidence = Math.min(1.0, +(it.confidence + 0.05).toFixed(2)); renderPlaybookModal(); }
       }));
       box.querySelectorAll("button[data-del]").forEach((b) => b.addEventListener("click", () => {
         const idx = playbookSampleRules.findIndex((x) => x.id === Number(b.dataset.del));
         if (idx >= 0) { playbookSampleRules.splice(idx, 1); renderPlaybookModal(); }
       }));
     }
-    $("btnPrivacyPanel").addEventListener("click", () => $("privacyModal").classList.add("open"));
-    $("btnClosePrivacy").addEventListener("click", () => $("privacyModal").classList.remove("open"));
+    function openPrivacyModal() {
+      if ($("privCaptureToggle")) $("privCaptureToggle").checked = Boolean(state.privacy.capture);
+      if ($("privSyncToggle")) $("privSyncToggle").checked = Boolean(state.privacy.sync);
+      $("privacyModal").classList.add("open");
+    }
+    function closePrivacyModal() {
+      $("privacyModal").classList.remove("open");
+    }
+    $("btnPrivacyPanel").addEventListener("click", openPrivacyModal);
+    $("btnClosePrivacy").addEventListener("click", closePrivacyModal);
+    $("privacyModal").addEventListener("click", (e) => {
+      if (e.target === $("privacyModal")) closePrivacyModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("privacyModal").classList.contains("open")) {
+        closePrivacyModal();
+      }
+    });
     $("btnSavePrivacy").addEventListener("click", () => {
       const capOn = Boolean($("privCaptureToggle") && $("privCaptureToggle").checked);
       const syncOn = Boolean($("privSyncToggle") && $("privSyncToggle").checked);
+      state.privacy.capture = capOn;
+      state.privacy.sync = syncOn;
       appendLog(`${nowStamp()} [PRIVACY] Saved preferences: knowledge_capture=${capOn ? "ON" : "OFF"}, github_sync=${syncOn ? "ON" : "OFF"}.`, "bot");
-      $("privacyModal").classList.remove("open");
+      closePrivacyModal();
+    });
+    function renderMetricsLine() {
+      const el = $("metricsLine");
+      if (!el) return;
+      const modeVal = $("relModeSelect") ? $("relModeSelect").value : "away";
+      const modeLabel = modeVal === "together" ? "Suggest" : modeVal === "watch" ? "Watch" : "Auto";
+      const upgrades = Number(((state.brain && state.brain.stats) || {}).upgrades_started || 0);
+      el.textContent = `Idle: 0% | Upgrades/d: ${upgrades} | Blocked: 0% | Recoveries: 0 | Mode: ${modeLabel} | Limit: 60/hr | Gems: Off`;
+    }
+    function setAgentToolsTab(tabKey) {
+      document.querySelectorAll(".tools-tab-btn").forEach((btn) => {
+        const active = btn.dataset.toolsTab === tabKey;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      document.querySelectorAll(".tools-pane").forEach((pane) => {
+        pane.classList.toggle("active", pane.id === `toolsPane-${tabKey}`);
+      });
+      if (tabKey === "rules") renderPlaybookModal();
+      if (tabKey === "control") renderShadowModal();
+    }
+    function openAgentToolsModal(initialTab = "safety") {
+      setAgentToolsTab(initialTab);
+      $("agentToolsModal").classList.add("open");
+    }
+    function closeAgentToolsModal() {
+      $("agentToolsModal").classList.remove("open");
+    }
+    $("btnAgentTools").addEventListener("click", () => openAgentToolsModal("safety"));
+    document.querySelectorAll(".tools-tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setAgentToolsTab(btn.dataset.toolsTab));
+    });
+    document.querySelectorAll("[data-close-tools]").forEach((btn) => {
+      btn.addEventListener("click", closeAgentToolsModal);
+    });
+    $("agentToolsModal").addEventListener("click", (e) => {
+      if (e.target === $("agentToolsModal")) closeAgentToolsModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("agentToolsModal").classList.contains("open")) {
+        closeAgentToolsModal();
+      }
     });
     $("btnExportDiagnostics").addEventListener("click", () => {
-      appendLog(`${nowStamp()} [DIAGNOSTICS] Exported sanitized bundle (tokens & screenshots excluded).`, "bot");
+      appendLog(`${nowStamp()} [TOOLS] Exported diagnostics report (tokens & screenshots excluded).`, "bot");
     });
-    $("btnReliabilityPanel").addEventListener("click", () => $("reliabilityModal").classList.add("open"));
-    $("btnCloseReliability").addEventListener("click", () => $("reliabilityModal").classList.remove("open"));
     $("btnSaveReliability").addEventListener("click", () => {
       const m = $("relModeSelect") ? $("relModeSelect").value : "away";
-      appendLog(`${nowStamp()} [UI] Saved always-on reliability mode '${m}'.`, "bot");
-      $("reliabilityModal").classList.remove("open");
+      renderMetricsLine();
+      appendLog(`${nowStamp()} [TOOLS] Saved bot mode '${m}'.`, "bot");
+      closeAgentToolsModal();
     });
-    $("btnMetricsPanel").addEventListener("click", () => {
-      const box = $("metricsChecklist");
-      if (box) {
-        box.innerHTML = [
-          ["Builder Idle %", "0.0%"],
-          ["Upgrades / Day", "0"],
-          ["Resources Wasted @ Cap", "0"],
-          ["Blocked Rate %", "0.0%"],
-          ["Recoveries / Day", "0"],
-          ["Planner Fallback %", "0.0%"],
-        ].map(([k, v]) => `<div class="checklist-row"><div class="checklist-title">${k}</div><div class="mono">${v}</div></div>`).join("");
-      }
-      $("metricsModal").classList.add("open");
-    });
-    $("btnCloseMetrics").addEventListener("click", () => $("metricsModal").classList.remove("open"));
     $("btnPreviewRollback").addEventListener("click", () => {
-      appendLog(`${nowStamp()} [UI] Rolled back agent_brain.json to snapshot '${$("rollbackPreviewSelect").value}'.`, "bot");
-      $("metricsModal").classList.remove("open");
+      appendLog(`${nowStamp()} [TOOLS] Restored brain backup '${$("rollbackPreviewSelect").value}'.`, "bot");
+      closeAgentToolsModal();
     });
-    $("btnPlaybookPanel").addEventListener("click", () => { renderPlaybookModal(); $("playbookModal").classList.add("open"); });
-    $("btnClosePlaybook").addEventListener("click", () => $("playbookModal").classList.remove("open"));
-    $("btnShadowPanel").addEventListener("click", () => { renderShadowModal(); $("shadowModal").classList.add("open"); });
-    $("btnCloseShadow").addEventListener("click", () => $("shadowModal").classList.remove("open"));
     $("btnRefreshBrain").addEventListener("click", () => {
       renderStats();
+      renderMetricsLine();
       renderPriorities();
-      appendLog(`${nowStamp()} [UI] Refreshed agent_brain.json snapshot via brain_lock.load_brain().`, "bot");
+      appendLog(`${nowStamp()} [UI] Refreshed live stats, metrics, and timers.`, "bot");
     });
 
     function setAdbButtonConnected(connected) {
@@ -2404,7 +2694,8 @@
       state.failedVisionModels.delete(m.id);
       state.downloadingVisionModels.set(m.id, 5);
       renderVisionPicker();
-      appendLog(`${nowStamp()} [OLLAMA] Pulling ${m.name} (${m.id} · ${m.size}) — requires ${m.ram}...`, "bot");
+      const progressKey = `ollama_pull:${m.id}`;
+      upsertLog(progressKey, formatOllamaPullLine(m, 5, false), "bot", true);
 
       let progress = 5;
       const timer = setInterval(() => {
@@ -2415,10 +2706,11 @@
           state.ollamaOnline = true;
           state.downloadedVisionModels.add(m.id);
           renderVisionPicker();
-          appendLog(`${nowStamp()} [OLLAMA] Ready: ${m.name} (${m.id}) downloaded and running on this device.`, "bot");
+          upsertLog(progressKey, formatOllamaPullLine(m, 100, true), "bot", true);
         } else {
           state.downloadingVisionModels.set(m.id, progress);
           renderVisionPicker();
+          upsertLog(progressKey, formatOllamaPullLine(m, progress, false), "bot", true);
         }
       }, 450);
     }

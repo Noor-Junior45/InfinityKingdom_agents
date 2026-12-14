@@ -102,6 +102,10 @@ class _FakeCanvas(_FakeWidget):
         self.drawn.append(("line", args, kwargs))
         return len(self.drawn)
 
+    def create_oval(self, *args, **kwargs):
+        self.drawn.append(("oval", args, kwargs))
+        return len(self.drawn)
+
 
 class _FakeText(_FakeWidget):
     def __init__(self, parent=None, **kwargs):
@@ -3559,6 +3563,623 @@ class TestDashboardJourneys(unittest.TestCase):
         self.assertEqual(m_popen.call_args.kwargs.get("encoding"), "utf-8")
         self.assertEqual(m_popen.call_args.kwargs.get("errors"), "replace")
 
+    def test_format_ollama_pull_progress_line_horizontal_and_clean(self):
+        pct_line = app.format_ollama_pull_progress_line(
+            "Moondream",
+            "moondream",
+            "\x1b[?25lpulling 62fbfd9ed093 \u280f 50% 850 MB/1.7 GB 14 MB/s\r\n",
+            bar_width=16,
+        )
+        self.assertIsNotNone(pct_line)
+        assert pct_line is not None
+        self.assertNotIn("\n", pct_line)
+        self.assertNotIn("\r", pct_line)
+        self.assertIn("[████████░░░░░░░░]", pct_line)
+        self.assertIn("50%", pct_line)
+        self.assertIn("850 MB/1.7 GB", pct_line)
+        self.assertIn("14 MB/s", pct_line)
+
+        manifest_line = app.format_ollama_pull_progress_line("Moondream", "moondream", "pulling manifest")
+        self.assertIsNotNone(manifest_line)
+        self.assertIn("pulling manifest", manifest_line)
+
+        err_line = app.format_ollama_pull_progress_line("Moondream", "moondream", "Error: pull model manifest: file does not exist")
+        self.assertTrue(err_line.startswith("[ERROR]"))
+        self.assertIsNone(app.format_ollama_pull_progress_line("Moondream", "moondream", "   \x1b[0m  "))
+
+    def test_ollama_download_updates_single_horizontal_line_in_place(self):
+        import io
+        root = _FakeRoot()
+        dash = app.IKAgentDashboard(root)
+        time.sleep(0.1)
+        dash.clear_logs()
+
+        raw_bytes = (
+            b"pulling manifest\r"
+            b"pulling abc123 \xe2\xa0\x8b 15% 250 MB/1.7 GB\r"
+            b"pulling abc123 \xe2\xa0\x99 50% 850 MB/1.7 GB\r"
+            b"pulling abc123 \xe2\xa0\xb9 85% 1.4 GB/1.7 GB\r"
+            b"verifying sha256 digest\r"
+            b"success\r\n"
+        )
+
+        class _FakePopen:
+            def __init__(self, *args, **kwargs):
+                self.stdout = io.TextIOWrapper(
+                    io.BytesIO(raw_bytes),
+                    encoding=kwargs.get("encoding", "utf-8"),
+                    errors=kwargs.get("errors", "replace"),
+                )
+
+            def wait(self):
+                return 0
+
+        with mock.patch("subprocess.Popen", side_effect=_FakePopen):
+            dash.download_vision_model("moondream")
+            deadline = time.time() + 2.0
+            while "moondream" in dash._downloading_vision_models and time.time() < deadline:
+                time.sleep(0.02)
+
+        ollama_lines = [txt for txt, _ in dash._log_buffers["bot"] if "[OLLAMA]" in txt]
+        self.assertEqual(len(ollama_lines), 1, f"Expected 1 single horizontal line, got: {ollama_lines}")
+        self.assertIn("Ready: Moondream (moondream)", ollama_lines[0])
+        self.assertIn("100%", ollama_lines[0])
+        self.assertNotIn("\n", ollama_lines[0])
+
+    def test_header_privacy_info_button_and_narrower_horizontal_geometry(self):
+        root = _FakeRoot()
+        dash = app.IKAgentDashboard(root)
+        time.sleep(0.1)
+
+        # Header 'i' privacy button exists and opens the Privacy modal
+        self.assertTrue(hasattr(dash, "btn_privacy"))
+        dash.privacy_acknowledged_var.set(True)
+        dash.knowledge_capture_var.set(False)
+        dash.github_sync_var.set(False)
+
+        dash.btn_privacy.invoke()
+        self.assertIsNotNone(dash._privacy_win)
+        # Dismissing via Escape/Close does not alter saved preferences
+        dash._privacy_win.bindings["<Escape>"]()
+        self.assertIsNone(dash._privacy_win)
+        self.assertFalse(dash.knowledge_capture_var.get())
+        self.assertFalse(dash.github_sync_var.get())
+
+        # Slightly narrower default horizontal opening width (<= 760px at 100% DPI)
+        root.winfo_reqwidth = lambda: 680
+        dash._apply_medium_window_geometry()
+        geom = root.config.get("geometry", "")
+        width_str = geom.split("x")[0]
+        self.assertTrue(width_str.isdigit(), f"Unexpected geometry: {geom}")
+        self.assertLessEqual(int(width_str), 760)
+        self.assertGreaterEqual(int(width_str), 680)
+
+    def test_merged_tools_hub_replaces_four_toolbar_buttons(self):
+        root = _FakeRoot()
+        dash = app.IKAgentDashboard(root)
+        time.sleep(0.1)
+
+        # Merged Tools button exists beside the view switcher; the 4 old toolbar buttons are gone
+        self.assertTrue(hasattr(dash, "btn_agent_tools"))
+        self.assertIn("Tools", dash.btn_agent_tools.cget("text"))
+        for removed in (
+            "btn_reliability_panel",
+            "btn_metrics_panel",
+            "btn_playbook_panel",
+            "btn_shadow_panel",
+        ):
+            self.assertFalse(hasattr(dash, removed), f"Old button {removed} should be merged into Tools")
+
+        # Second row of stats box shows inline metrics summary
+        self.assertTrue(hasattr(dash, "metrics_line_var"))
+        metrics_text = dash.metrics_line_var.get()
+        self.assertIn("Idle:", metrics_text)
+        self.assertIn("Mode:", metrics_text)
+        self.assertIn("Gems: Off", metrics_text)
+
+        # Refresh button sits in the Live Logs footer matching Clear Logs sizing
+        self.assertTrue(hasattr(dash, "btn_refresh_brain"))
+        self.assertTrue(hasattr(dash, "btn_clear_logs"))
+        self.assertEqual(dash.btn_refresh_brain.cget("pady"), dash.btn_clear_logs.cget("pady"))
+        self.assertEqual(dash.btn_refresh_brain.cget("padx"), dash.btn_clear_logs.cget("padx"))
+        self.assertEqual(dash.btn_refresh_brain.cget("font"), dash.btn_clear_logs.cget("font"))
+
+        # Clicking Tools opens the unified Agent Tools Hub and Escape dismisses it cleanly
+        dash.btn_agent_tools.cget("command")()
+        self.assertIsNotNone(dash._tools_win)
+        dash._tools_win.bindings["<Escape>"]()
+        self.assertIsNone(dash._tools_win)
+
+    def test_format_metrics_summary_line_modes_and_values(self):
+        default_line = app.format_metrics_summary_line()
+        self.assertIn("Idle: 0%", default_line)
+        self.assertIn("Upgrades/d: 0", default_line)
+        self.assertIn("Blocked: 0%", default_line)
+        self.assertIn("Recoveries: 0", default_line)
+        self.assertIn("Mode: Auto", default_line)
+        self.assertIn("Limit: 60/hr", default_line)
+        self.assertIn("Gems: Off", default_line)
+
+        custom_report = {
+            "summary": {
+                "builder_idle_pct": 12.4,
+                "upgrades_per_day": 7.6,
+                "blocked_rate": 3.2,
+                "recoveries_per_day": 2,
+            }
+        }
+        suggest_line = app.format_metrics_summary_line(
+            metrics_report=custom_report,
+            mode="together",
+            hourly_limit=45,
+        )
+        self.assertIn("Idle: 12%", suggest_line)
+        self.assertIn("Upgrades/d: 8", suggest_line)
+        self.assertIn("Blocked: 3%", suggest_line)
+        self.assertIn("Recoveries: 2", suggest_line)
+        self.assertIn("Mode: Suggest", suggest_line)
+        self.assertIn("Limit: 45/hr", suggest_line)
+
+        watch_line = app.format_metrics_summary_line(
+            metrics_report={},
+            mode="watch",
+            hourly_limit=30,
+            upgrades_fallback=5,
+        )
+        self.assertIn("Upgrades/d: 5", watch_line)
+        self.assertIn("Mode: Watch", watch_line)
+        self.assertIn("Limit: 30/hr", watch_line)
+
+
+
+class TestNewFeaturesAndTemplates(unittest.TestCase):
+    def _runtime_stubs(self):
+        return TestPureHelpers()._missing_runtime_module_stubs()
+
+    def test_all_29_cropped_templates_exist_and_are_valid_pngs(self):
+        expected = [
+            "hall_of_immortals_free_bubble.png",
+            "hall_of_immortals_free_btn.png",
+            "back_arrow.png",
+            "dragon_cave_bubble.png",
+            "dragon_upgrade_btn.png",
+            "dragon_domesticate_btn.png",
+            "alliance_gifts_icon.png",
+            "alliance_help.png",
+            "missions_icon.png",
+            "close_btn.png",
+            "tab_activity_gifts.png",
+            "tab_golden_gifts.png",
+            "claim_btn.png",
+            "free_claim_btn.png",
+            "claim_all_btn.png",
+            "tab_growth_mission.png",
+            "tab_daily_mission.png",
+            "tab_alliance_missions.png",
+            "alliance_big_chest.png",
+            "alliance_chest_green.png",
+            "alliance_chest_blue.png",
+            "alliance_chest_purple.png",
+            "resource_farm.png",
+            "resource_logging_camp.png",
+            "resource_stone_deposit.png",
+            "resource_iron.png",
+            "search_ungathered_only.png",
+            "world_search_confirm_btn.png",
+            "gather_btn.png",
+        ]
+        tpl_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
+        for fname in expected:
+            fpath = os.path.join(tpl_dir, fname)
+            self.assertTrue(os.path.isfile(fpath), f"Missing template: {fname}")
+            with open(fpath, "rb") as fh:
+                hdr = fh.read(24)
+            self.assertEqual(hdr[:8], b"\x89PNG\r\n\x1a\n", f"Invalid PNG header: {fname}")
+            w = int.from_bytes(hdr[16:20], "big")
+            h = int.from_bytes(hdr[20:24], "big")
+            self.assertGreater(w, 10, f"Template too narrow: {fname}")
+            self.assertGreater(h, 10, f"Template too short: {fname}")
+
+    def test_anti_occupied_resource_and_pvp_warning_guards(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            # Open Farm node WITH harmless regional buff ("Occupy Hesperus +20K/h")
+            open_farm_ocr = [
+                ("Farm", "Lv.4 Farm", 960, 360),
+                ("Reserves", "Reserves", 880, 440),
+                ("200000", "200,000", 1040, 440),
+                ("Speed Up resource gathering", "Speed Up resource gathering", 960, 520),
+                ("Occupy Hesperus", "Occupy Hesperus +20K/h", 960, 560),
+                ("Gather", "Gather", 960, 720),
+            ]
+            occupied, reason = bot.is_resource_node_occupied(open_farm_ocr)
+            self.assertFalse(occupied, f"Open tile falsely blocked: {reason}")
+
+            # Player-occupied tiles must ALWAYS be rejected
+            for label, ocr in [
+                ("empty", []),
+                ("attack_btn", [("Farm", "Farm", 960, 360), ("Attack", "Attack", 900, 720), ("Gather", "Gather", 1020, 720)]),
+                ("scout_btn", [("Iron", "Iron", 960, 360), ("Scout", "Scout", 900, 720), ("Gather", "Gather", 1020, 720)]),
+                ("occupied_by", [("Occupied by LordX", "Occupied by LordX", 960, 480), ("Gather", "Gather", 960, 720)]),
+                ("peace_shield", [("Break your Peace Shield", "Break your Peace Shield", 960, 500), ("Gather", "Gather", 960, 720)]),
+                ("no_gather", [("Logging Camp", "Logging Camp", 960, 360), ("Troops Inside", "Troops Inside", 960, 500)]),
+            ]:
+                is_occ, _ = bot.is_resource_node_occupied(ocr)
+                self.assertTrue(is_occ, f"Expected occupied=True for case {label}")
+
+            # Post-Gather PvP / already-occupied warning dialog
+            self.assertTrue(
+                bot.is_pvp_or_occupied_warning(
+                    [("Warning", "This tile is already occupied by another Lord.", 960, 500), ("Cancel", "Cancel", 800, 680)]
+                )
+            )
+            self.assertTrue(
+                bot.is_pvp_or_occupied_warning(
+                    [("Shield", "Attacking will break your Peace Shield", 960, 500)]
+                )
+            )
+            self.assertFalse(
+                bot.is_pvp_or_occupied_warning(
+                    [("Deploy Troops", "Deploy Troops", 960, 120), ("March", "March", 1600, 960)]
+                )
+            )
+
+    def test_daily_resource_rotation_and_ungathered_filter_and_occupied_abort(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent._daily_resource_idx = 0
+
+            # Cycles cleanly across all 4 daily resource types
+            cycle = [agent.choose_next_daily_resource()["name"] for _ in range(5)]
+            self.assertEqual(cycle, ["Farm", "Logging Camp", "Stone Deposit", "Iron", "Farm"])
+
+            # _ensure_ungathered_only_checked taps the circular toggle to the left of the matched label
+            taps = []
+            agent.tap = lambda x, y: taps.append((x, y))
+            agent.find_all_matches = lambda _s, tpl, threshold=0.78: [(600, 820)] if "search_ungathered_only" in tpl else []
+            with mock.patch.object(bot.time, "sleep"):
+                self.assertTrue(agent._ensure_ungathered_only_checked(None, []))
+            self.assertEqual(taps, [(480, 820)])
+
+            # Occupied node aborts before Gather and NEVER taps March
+            called_actions = []
+            states = iter([
+                (None, [("Farm", "Farm", 960, 540)]),
+                (None, [("Farm", "Farm", 960, 360), ("Occupied by Rival", "Occupied by Rival", 960, 480), ("Attack", "Attack", 900, 720)]),
+            ])
+            agent.capture_state = lambda: next(states)
+            agent.tap_text_ocr = lambda _ocr, targets, *_a: (called_actions.append(list(targets)) or True)
+            agent.find_and_tap = lambda _s, tpl, *_a: (called_actions.append(tpl) or True)
+            with mock.patch.object(bot.time, "sleep"):
+                self.assertFalse(agent._locate_and_tap_world_target(["Farm"], "Gather"))
+            self.assertIn("templates/close_btn.png", called_actions)
+            self.assertNotIn(["March", "Deploy", "Send"], called_actions)
+
+            # Post-Gather PvP warning dialog aborts with Cancel and NEVER taps March
+            called_pvp = []
+            states_pvp = iter([
+                (None, [("Iron", "Iron", 960, 540)]),
+                (None, [("Iron", "Iron", 960, 360), ("Gather", "Gather", 960, 720)]),
+                (None, [("Alert", "This tile is already occupied by another Lord", 960, 500), ("Cancel", "Cancel", 800, 680)]),
+            ])
+            agent.capture_state = lambda: next(states_pvp)
+            agent.tap_text_ocr = lambda _ocr, targets, *_a: (called_pvp.append(list(targets)) or True)
+            agent.find_and_tap = lambda _s, tpl, *_a: (called_pvp.append(tpl) or True)
+            with mock.patch.object(bot.time, "sleep"):
+                self.assertFalse(agent._locate_and_tap_world_target(["Iron"], "Gather"))
+            self.assertIn(["Cancel"], called_pvp)
+            self.assertNotIn(["March", "Deploy", "Send"], called_pvp)
+
+    def test_free_summon_dragon_upgrade_alliance_gifts_and_missions_chests(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+
+            with mock.patch.object(bot.time, "sleep"):
+                # 1. Free Summon: claims 1 free attempt, stops when only paid/timer buttons remain
+                taps = []
+                exited = []
+                summon_screens = iter([
+                    (None, [("Free", "Free", 220, 900), ("10", "10", 480, 900)]),
+                    (None, [("Skip", "Skip", 1650, 980)]),
+                    (None, [("Confirm", "Confirm", 960, 900)]),
+                    # Second loop: no Free button, only Next Free Attempt & paid 1 / 9
+                    (None, [("Next Free Attempt: 21:04:53", "Next Free Attempt: 21:04:53", 1400, 950), ("1", "1", 1420, 900), ("9", "9", 1680, 900)]),
+                    (None, []),  # Exit screen
+                ])
+                agent.capture_state = lambda: next(summon_screens)
+                agent.tap = lambda x, y: taps.append((x, y))
+                agent.tap_text_ocr = lambda ocr, targets, *_a: any(
+                    t.lower() in (n or "").lower() for n, _, _, _ in ocr for t in targets
+                )
+
+                def _fake_find_tap_summon(_s, tpl, *_a):
+                    if tpl == "templates/hall_of_immortals_free_bubble.png":
+                        return True
+                    if tpl == "templates/back_arrow.png":
+                        exited.append(tpl)
+                        return True
+                    return False
+
+                agent.find_and_tap = _fake_find_tap_summon
+                self.assertEqual(agent.claim_free_summon(None, []), 1)
+                self.assertIn((220, 900), taps)
+                self.assertNotIn((1420, 900), taps)
+                self.assertEqual(exited, ["templates/back_arrow.png"])
+
+                # 2. Dragon Upgrade: upgrades once, stops cleanly on Insufficient popup
+                dragon_screens = iter([
+                    (None, [("Upgrade", "Upgrade", 1740, 1000)]),
+                    (None, [("Insufficient Gold", "Insufficient Gold", 960, 500)]),
+                    (None, []),  # Exit screen
+                ])
+                dragon_taps = []
+                agent.capture_state = lambda: next(dragon_screens)
+                agent.find_and_tap = lambda _s, tpl, *_a: (dragon_taps.append(tpl) or tpl in (
+                    "templates/dragon_cave_bubble.png",
+                    "templates/dragon_upgrade_btn.png",
+                    "templates/close_btn.png",
+                    "templates/back_arrow.png",
+                ))
+                self.assertEqual(agent.check_dragon_upgrade(None, []), 1)
+                self.assertIn("templates/close_btn.png", dragon_taps)
+                self.assertIn("templates/back_arrow.png", dragon_taps)
+
+                # 3. Alliance Gifts: Activity (Claim All) + Golden (1 Claim row)
+                gift_seq = [
+                    "templates/alliance_gifts_icon.png",
+                    "templates/tab_activity_gifts.png",
+                    "templates/claim_all_btn.png",
+                    "templates/tab_golden_gifts.png",
+                    "templates/claim_btn.png",
+                    "templates/close_btn.png",
+                ]
+                seen_gifts = []
+                agent.capture_state = lambda: (None, [])
+                agent.tap_text_ocr = lambda *_a, **_kw: False
+
+                def _fake_find_tap_gifts(_s, tpl, *_a):
+                    if gift_seq and gift_seq[0] == tpl:
+                        seen_gifts.append(gift_seq.pop(0))
+                        return True
+                    return False
+
+                agent.find_and_tap = _fake_find_tap_gifts
+                self.assertEqual(agent.claim_alliance_gifts(None, []), 2)
+                self.assertEqual(len(gift_seq), 0)
+
+                # 4. Missions & Chests: Growth Claim All + Daily Claim All + Alliance Big & Green Chests
+                mission_hits = {
+                    "templates/missions_icon.png": 1,
+                    "templates/tab_growth_mission.png": 1,
+                    "templates/tab_daily_mission.png": 1,
+                    "templates/claim_all_btn.png": 2,
+                    "templates/tab_alliance_missions.png": 1,
+                    "templates/back_arrow.png": 1,
+                }
+                agent.capture_state = lambda: (None, [])
+                agent.tap_text_ocr = lambda *_a, **_kw: False
+
+                def _fake_find_tap_missions(_s, tpl, *_a):
+                    if mission_hits.get(tpl, 0) > 0:
+                        mission_hits[tpl] -= 1
+                        return True
+                    return False
+
+                agent.find_and_tap = _fake_find_tap_missions
+                agent.find_all_matches = lambda _s, tpl, threshold=0.80: (
+                    [(420, 480)] if tpl in ("templates/alliance_big_chest.png", "templates/alliance_chest_green.png") else []
+                )
+                self.assertEqual(agent.claim_missions_and_chests(None, []), 4)
+
+    def test_all_11_research_and_gather_templates_valid_and_within_1080p(self):
+        expected = [
+            "academy_research_bubble.png",
+            "research_menu.png",
+            "research_banner_production.png",
+            "research_banner_troops.png",
+            "research_tab_production.png",
+            "research_tab_troops.png",
+            "research_tab_troops_active.png",
+            "research_open_arrow.png",
+            "research_help_bubble.png",
+            "research_btn_label.png",
+            "gather_confirm_btn.png",
+            "gather_refill_btn.png",
+        ]
+        tpl_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
+        for fname in expected:
+            fpath = os.path.join(tpl_dir, fname)
+            self.assertTrue(os.path.isfile(fpath), f"Missing template: {fname}")
+            with open(fpath, "rb") as fh:
+                hdr = fh.read(24)
+            self.assertEqual(hdr[:8], b"\x89PNG\r\n\x1a\n", f"Invalid PNG header: {fname}")
+            w = int.from_bytes(hdr[16:20], "big")
+            h = int.from_bytes(hdr[20:24], "big")
+            self.assertGreater(w, 10, f"Template too narrow: {fname}")
+            self.assertGreater(h, 10, f"Template too short: {fname}")
+            self.assertLess(w, 1920, f"Template wider than 1080p screen: {fname} ({w}x{h})")
+            self.assertLess(h, 1080, f"Template taller than 1080p screen: {fname} ({w}x{h})")
+
+    def test_research_open_vs_grey_locked_detection_and_priority_ordering(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            # Build synthetic 400x225 BGR frame with 1 colorful open icon and 1 greyscale locked icon
+            w, h = 400, 225
+            bg = (50, 52, 56)
+            grey_icon = (128, 128, 128)
+            green_open_icon = (60, 210, 80)  # High chroma (green)
+            frame = [[bg for _ in range(w)] for _ in range(h)]
+
+            def paint(x1, y1, x2, y2, color):
+                for yy in range(max(0, y1), min(h, y2)):
+                    for xx in range(max(0, x1), min(w, x2)):
+                        frame[yy][xx] = color
+
+            # Open colorful box around cx=150, cy=100 (icon at x=105..145)
+            paint(105, 85, 145, 115, green_open_icon)
+            # Grey locked box around cx=300, cy=100 (icon at x=255..295)
+            paint(255, 85, 295, 115, grey_icon)
+
+            self.assertFalse(bot.is_research_node_grey_locked(frame, 150, 100, w, h))
+            self.assertTrue(bot.is_research_node_grey_locked(frame, 300, 100, w, h))
+
+            # Production tree: brand-new open box (Easy Quarrying 0/10) must rank first; 10/10 maxed & active timer excluded
+            prod_ocr = [
+                ("Speedy Construction", "Speedy Construction", 320, 500),
+                ("4/10", "4/10", 300, 540),
+                ("Bumper Harvest", "Bumper Harvest", 1120, 120),
+                ("10/10", "10/10", 1100, 160),  # Maxed -> must skip!
+                ("Easy Quarrying", "Easy Quarrying", 1120, 560),
+                ("0/10", "0/10", 1100, 600),  # Brand-new open box -> must rank #1!
+                ("Farm Extension", "Farm Extension", 1620, 120),
+                ("1/10", "1/10", 1600, 160),
+                ("04:08:18", "04:08:18", 1620, 210),  # Actively researching -> must skip!
+            ]
+            cands = bot.select_open_research_candidates(prod_ocr, arrow_points=[(1040, 560), (240, 500)])
+            names = [c["name"] for c in cands]
+            self.assertEqual(names[0], "Easy Quarrying")
+            self.assertNotIn("Bumper Harvest", names)
+            self.assertNotIn("Farm Extension", names)
+
+            # Troops tree: 4 grey locked boxes have no x/10 & no arrow -> ONLY open prerequisite Superhuman Speed chosen!
+            troops_ocr = [
+                ("Superhuman Speed", "Superhuman Speed", 340, 520),
+                ("1/10", "1/10", 320, 565),
+                ("Split the Earth", "Split the Earth", 1150, 160),
+                ("Forest of Blades", "Forest of Blades", 1150, 400),
+                ("Strength of a Thousand", "Strength of a Thousand", 1150, 640),
+                ("Arrow Storm", "Arrow Storm", 1150, 880),
+            ]
+            troop_cands = bot.select_open_research_candidates(troops_ocr, arrow_points=[(260, 500)])
+            self.assertEqual([c["name"] for c in troop_cands], ["Superhuman Speed"])
+
+            # Research tree timer extractor: reads active tree timer, ignores static modal cost with 'Research' button
+            self.assertEqual(bot.extract_research_tree_timer(prod_ocr), 4 * 3600 + 8 * 60 + 18)
+            self.assertIsNone(
+                bot.extract_research_tree_timer([("Research", "Research", 960, 820), ("02:05:00", "02:05:00", 960, 860)])
+            )
+
+    def test_academy_research_scrolls_starts_research_taps_help_and_records_timer(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(bot.time, "sleep"):
+                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent.screen_w = 1920
+                    agent.screen_h = 1080
+                    agent.brain = brain_lock.load_brain()
+                    agent._research_cat_idx = 0
+
+                    tapped_pts = []
+                    scrolled = []
+                    help_tapped = []
+                    exited = []
+                    agent.tap = lambda x, y: tapped_pts.append((x, y))
+                    agent.swipe_research_tree_right = lambda: scrolled.append("right")
+                    agent._telemetry_log_action = lambda *_a, **_kw: 1
+                    agent._telemetry_log_outcome = lambda *_a, **_kw: None
+                    agent.tap_text_ocr = lambda *_a, **_kw: False
+                    agent.extract_active_screen_timers = lambda *_a, **_kw: []
+
+                    # Sequence of capture_state screens:
+                    # 1. Academy Hall (bookcases)
+                    # 2. Academy Hall before entering Production
+                    # 3. Tech Tree Page 0 -> only maxed 10/10 box -> forces horizontal scroll!
+                    # 4. Tech Tree Page 1 -> newly open Farm Extension 0/10!
+                    # 5. Research Detail Modal -> Research button visible!
+                    # 6. Post-Research screen -> Research Help handshake bubble visible!
+                    # 7. Post-Help screen -> live 04:08:18 timer visible!
+                    # 8-9. Exit screens
+                    screens = iter([
+                        ("hall", [("Production", "Production", 360, 420)]),
+                        ("hall", [("Production", "Production", 360, 420)]),
+                        ("page0", [("Speedy Construction", "Speedy Construction", 320, 500), ("10/10", "10/10", 300, 540)]),
+                        ("page1", [("Farm Extension", "Farm Extension", 920, 320), ("0/10", "0/10", 900, 365)]),
+                        ("modal", [("Farm Extension", "Farm Extension", 960, 200), ("Research", "Research", 1200, 820)]),
+                        ("after_start", [("Farm Extension", "Farm Extension", 920, 320), ("0/10", "0/10", 900, 365)]),
+                        ("after_help", [("Farm Extension", "Farm Extension", 920, 320), ("04:08:18", "04:08:18", 920, 420)]),
+                        ("exit1", []),
+                        ("exit2", []),
+                    ])
+                    agent.capture_state = lambda: next(screens, ("done", []))
+
+                    def _fake_find_tap(scr, tpl, *_a, **_kw):
+                        if scr == "city" and tpl == "templates/academy_research_bubble.png":
+                            return True
+                        if scr == "hall" and tpl == "templates/research_banner_production.png":
+                            return True
+                        if scr == "modal" and tpl == "templates/research_btn_label.png":
+                            return True
+                        if scr == "after_start" and tpl == "templates/research_help_bubble.png":
+                            help_tapped.append(tpl)
+                            return True
+                        if scr in ("exit1", "exit2") and tpl == "templates/back_arrow.png":
+                            exited.append(scr)
+                            return True
+                        return False
+
+                    def _fake_find_all(scr, tpl, *_a, **_kw):
+                        if scr == "page1" and tpl == "templates/research_open_arrow.png":
+                            return [(840, 320)]
+                        if scr == "modal" and tpl == "templates/research_btn_label.png":
+                            return [(1200, 820)]
+                        return []
+
+                    agent.find_and_tap = _fake_find_tap
+                    agent.find_all_matches = _fake_find_all
+
+                    live_sec = agent.check_academy_research("city")
+                    self.assertEqual(scrolled, ["right"])
+                    self.assertEqual(help_tapped, ["templates/research_help_bubble.png"])
+                    self.assertEqual(live_sec, 4 * 3600 + 8 * 60 + 18)
+                    self.assertEqual(len(exited), 2)
+                    self.assertEqual(agent.brain["stats"]["research_started"], 1)
+                    self.assertIn("Academy Research", agent.brain["active_timers"])
+
+    def test_gather_resources_confirm_button_template(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            confirmed = []
+            states = iter([
+                ("map", [("Farm", "Farm", 960, 540)]),
+                ("node", [("Farm", "Farm", 960, 360), ("Gather", "Gather", 960, 720)]),
+                ("deploy", [("Gather Resources", "Gather Resources", 960, 120), ("Refill", "Refill", 640, 625), ("Gather", "Gather", 920, 625)]),
+            ])
+            agent.capture_state = lambda: next(states)
+            agent.tap_text_ocr = lambda _ocr, targets, *_a: True
+            agent.find_and_tap = lambda scr, tpl, *_a, **_kw: (
+                (confirmed.append(tpl) or True)
+                if (scr == "node" and tpl == "templates/gather_btn.png")
+                or (scr == "deploy" and tpl == "templates/gather_confirm_btn.png")
+                else False
+            )
+            with mock.patch.object(bot.time, "sleep"):
+                self.assertTrue(agent._locate_and_tap_world_target(["Farm"], "Gather"))
+            self.assertIn("templates/gather_confirm_btn.png", confirmed)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

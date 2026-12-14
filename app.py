@@ -202,6 +202,66 @@ def format_vision_model_label(spec: dict[str, str]) -> str:
     return f"{spec['name']} - {spec['ram']}"
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_BRAILLE_SPINNER_RE = re.compile(r"[\u2800-\u28ff]+")
+_OLLAMA_PCT_RE = re.compile(r"(\d{1,3})\s*%")
+_OLLAMA_BYTES_RE = re.compile(
+    r"(\d+(?:\.\d+)?\s*[KMGTP]?B\s*/\s*\d+(?:\.\d+)?\s*[KMGTP]?B)",
+    re.IGNORECASE,
+)
+_OLLAMA_SPEED_RE = re.compile(r"(\d+(?:\.\d+)?\s*[KMGTP]?B/s)", re.IGNORECASE)
+
+
+def format_ollama_pull_progress_line(
+    model_name: str,
+    target: str,
+    raw_segment: str,
+    bar_width: int = 16,
+) -> str | None:
+    """Normalizes an Ollama pull stdout chunk into ONE compact single-line horizontal progress string."""
+    if not raw_segment:
+        return None
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(raw_segment))
+    cleaned = _BRAILLE_SPINNER_RE.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split()).strip()
+    if not cleaned:
+        return None
+
+    low = cleaned.lower()
+    width = max(8, min(24, int(bar_width)))
+    label = (model_name or target or "model").strip()
+
+    if "error" in low:
+        return f"[ERROR] Ollama pull ({target}): {cleaned}"
+
+    pct_match = _OLLAMA_PCT_RE.search(cleaned)
+    if pct_match:
+        pct = max(0, min(100, int(pct_match.group(1))))
+        filled = int(round((pct / 100.0) * width))
+        bar = ("█" * filled) + ("░" * (width - filled))
+        extras: list[str] = []
+        bytes_match = _OLLAMA_BYTES_RE.search(cleaned)
+        if bytes_match:
+            extras.append(" ".join(bytes_match.group(1).split()))
+        speed_match = _OLLAMA_SPEED_RE.search(cleaned)
+        if speed_match:
+            extras.append(" ".join(speed_match.group(1).split()))
+        suffix = f" · {' · '.join(extras)}" if extras else ""
+        return f"[OLLAMA] Pulling {label} [{bar}] {pct:3d}%{suffix}"
+
+    if "success" in low:
+        return f"[OLLAMA] Pulling {label} [{'█' * width}] 100% · complete"
+
+    if any(
+        kw in low
+        for kw in ("pulling", "verifying", "writing manifest", "removing any unused")
+    ):
+        short_status = cleaned[:36].rstrip()
+        return f"[OLLAMA] Pulling {label} [{'░' * width}] {short_status}"
+
+    return None
+
+
 TIMESTAMP_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(.*)$")
 
 
@@ -697,7 +757,33 @@ def extract_stats(brain: dict[str, Any] | None) -> dict[str, int]:
 def format_stats_line(stats: dict[str, int]) -> str:
     """Formats the compact single-row stats bar matching the desktop layout."""
     parts = [f"{label}: {stats.get(key, 0):,}" for key, label in STAT_DEFINITIONS]
-    return "  |  ".join(parts)
+    return " | ".join(parts)
+
+
+def format_metrics_summary_line(
+    metrics_report: dict[str, Any] | None = None,
+    mode: str = "away",
+    hourly_limit: int = 60,
+    upgrades_fallback: int = 0,
+) -> str:
+    """Formats the second horizontal line in the stats box with live health metrics & safety status."""
+    summary = (
+        metrics_report.get("summary")
+        if isinstance(metrics_report, dict) and isinstance(metrics_report.get("summary"), dict)
+        else (metrics_report if isinstance(metrics_report, dict) else {})
+    )
+    idle_pct = float(summary.get("builder_idle_pct", 0.0) or 0.0)
+    upd_day = summary.get("upgrades_per_day")
+    upd_val = int(round(float(upd_day))) if upd_day is not None else int(max(0, upgrades_fallback))
+    blocked_pct = float(summary.get("blocked_rate", 0.0) or 0.0)
+    recov = int(round(float(summary.get("recoveries_per_day", 0.0) or 0.0)))
+    mode_key = str(mode or "away").strip().lower()
+    mode_label = "Suggest" if mode_key == "together" else ("Watch" if mode_key == "watch" else "Auto")
+    limit_val = max(1, int(hourly_limit or 60))
+    return (
+        f"Idle: {idle_pct:.0f}% | Upgrades/d: {upd_val} | Blocked: {blocked_pct:.0f}% | "
+        f"Recoveries: {recov} | Mode: {mode_label} | Limit: {limit_val}/hr | Gems: Off"
+    )
 
 
 def format_cooldown(expiry_ts: float | int | None, now: float | None = None) -> tuple[bool, str]:
@@ -2215,6 +2301,7 @@ class IKAgentDashboard:
             "bot": collections.deque(maxlen=MAX_LOG_LINES),
             "learner": collections.deque(maxlen=MAX_LOG_LINES),
         }
+        self._inline_log_texts: dict[str, str] = {}
         self._active_log_source = "all"
         self._active_log_level = "all"
 
@@ -2269,6 +2356,13 @@ class IKAgentDashboard:
         )
         self.adb_status_var = tk.StringVar(value="Waiting for environment check...")
         self.stats_var = tk.StringVar(value=format_stats_line(extract_stats(None)))
+        self.metrics_line_var = tk.StringVar(
+            value=format_metrics_summary_line(
+                None,
+                mode=str(prefs.get("operation_mode") or "away"),
+                hourly_limit=int(prefs.get("max_actions_per_hour", 60) or 60),
+            )
+        )
         self.stats_sync_var = tk.StringVar(value="Waiting for sync...")
         self.priority_detail_var = tk.StringVar(value="Loading progress from agent_brain.json...")
         self.autoscroll_var = tk.BooleanVar(value=prefs["autoscroll"])
@@ -2301,26 +2395,26 @@ class IKAgentDashboard:
         return max(1, int(round(px * self._dpi_scale)))
 
     def _apply_medium_window_geometry(self) -> None:
-        """Sizes the window to a crisp, balanced medium desktop size centered on screen."""
+        """Sizes the window to a sleek, slightly narrower desktop width centered on screen."""
         try:
             self.root.update_idletasks()
             req_w = int(self.root.winfo_reqwidth())
             screen_w = int(self.root.winfo_screenwidth())
             screen_h = int(self.root.winfo_screenheight())
         except Exception:
-            req_w, screen_w, screen_h = 840, 1920, 1080
+            req_w, screen_w, screen_h = 720, 1920, 1080
 
         if screen_w < 300 or screen_h < 300:
             screen_w, screen_h = 1920, 1080
 
-        base_w = self._s(820)
+        base_w = self._s(740)
         base_h = self._s(545)
-        max_w = int(screen_w * 0.80)
+        max_w = int(screen_w * 0.78)
         max_h = int(screen_h * 0.78)
 
-        target_w = min(max(base_w, req_w + self._s(20)), max_w)
+        target_w = min(max(base_w, req_w + self._s(14)), max_w)
         target_h = min(max(base_h, self._s(500)), max_h)
-        min_w = min(max(self._s(740), req_w + self._s(10)), target_w)
+        min_w = min(max(self._s(680), req_w + self._s(8)), target_w)
         min_h = min(self._s(450), target_h)
 
         pos_x = max(0, (screen_w - target_w) // 2)
@@ -2579,6 +2673,12 @@ class IKAgentDashboard:
             bg=THEME["bg_header"],
         ).pack(side=tk.LEFT)
 
+        self.btn_privacy = self._build_header_info_button(
+            brand,
+            command=lambda: self.open_privacy_panel(first_run=False),
+        )
+        self.btn_privacy.pack(side=tk.LEFT, padx=(self._s(7), 0), pady=(self._s(1), 0))
+
         right = tk.Frame(header, bg=THEME["bg_header"])
         right.pack(side=tk.RIGHT)
 
@@ -2593,16 +2693,61 @@ class IKAgentDashboard:
         )
         self.status_badge.pack(side=tk.RIGHT)
 
+    def _build_header_info_button(self, parent: Any, command: Any) -> Any:
+        """Creates a crisp circular 'i' Privacy & Data Controls button next to the app name."""
+        size = self._s(22)
+        canvas = tk.Canvas(
+            parent,
+            width=size,
+            height=size,
+            bg=THEME["bg_header"],
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        state = {"hovered": False}
+
+        def _draw() -> None:
+            canvas.delete("all")
+            pad = max(1, self._s(2))
+            fill_bg = "#1E3A5F" if state["hovered"] else "#182235"
+            ring = "#60A5FA" if state["hovered"] else "#64748B"
+            fg = "#E0F2FE" if state["hovered"] else "#CBD5E1"
+            canvas.create_oval(pad, pad, size - pad, size - pad, fill=fill_bg, outline=ring, width=1.4)
+            cx = size / 2.0
+            dot_r = max(1.1, size * 0.068)
+            dot_y = size * 0.30
+            canvas.create_oval(cx - dot_r, dot_y - dot_r, cx + dot_r, dot_y + dot_r, fill=fg, outline=fg)
+            canvas.create_line(cx, size * 0.44, cx, size * 0.72, fill=fg, width=max(1.5, size * 0.085))
+
+        def _on_enter(_e: Any = None) -> None:
+            state["hovered"] = True
+            _draw()
+
+        def _on_leave(_e: Any = None) -> None:
+            state["hovered"] = False
+            _draw()
+
+        def _on_click(_e: Any = None) -> None:
+            command()
+
+        _draw()
+        canvas.bind("<Enter>", _on_enter)
+        canvas.bind("<Leave>", _on_leave)
+        canvas.bind("<Button-1>", _on_click)
+        canvas.invoke = _on_click  # type: ignore[attr-defined]
+        return canvas
+
     def _compute_left_cluster_metrics(self) -> tuple[int, int, int]:
         btn_font = (self.ui_font, 9, "bold")
-        btn_pad_x = self._s(15)
-        gap = self._s(8)
+        btn_pad_x = self._s(11)
+        gap = self._s(6)
         start_w = _measure_text(btn_font, "▶  Start Bot", self._dpi_scale)[0]
         stop_w = _measure_text(btn_font, "■  Stop Bot", self._dpi_scale)[0]
         learner_start_w = _measure_text(btn_font, "👁  Start Learner", self._dpi_scale)[0]
         learner_stop_w = _measure_text(btn_font, "■  Stop Learner", self._dpi_scale)[0]
         tri_w = max(
-            self._s(150),
+            self._s(128),
             max(start_w, stop_w, learner_start_w, learner_stop_w) + btn_pad_x * 2,
         )
         cluster_w = tri_w * 3 + gap * 2
@@ -2610,10 +2755,10 @@ class IKAgentDashboard:
 
     def _compute_right_cluster_width(self) -> int:
         btn_font = (self.ui_font, 9, "bold")
-        btn_pad_x = self._s(15)
+        btn_pad_x = self._s(11)
         adb_connect_w = _measure_text(btn_font, "Connect BlueStacks ADB", self._dpi_scale)[0]
         adb_connected_w = _measure_text(btn_font, "✓  ADB Connected", self._dpi_scale)[0]
-        return max(self._s(194), max(adb_connect_w, adb_connected_w) + btn_pad_x * 2)
+        return max(self._s(176), max(adb_connect_w, adb_connected_w) + btn_pad_x * 2)
 
     def _build_settings_row(self, parent: Any) -> None:
         row = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(3))
@@ -2759,7 +2904,7 @@ class IKAgentDashboard:
         controls.pack(fill=tk.X)
 
         btn_font = (self.ui_font, 9, "bold")
-        btn_pad_x = self._s(15)
+        btn_pad_x = self._s(11)
         btn_pad_y = self._s(7)
         btn_min_h = self._s(34)
 
@@ -2853,13 +2998,16 @@ class IKAgentDashboard:
             bg=THEME["bg_surface"],
             highlightbackground=THEME["border"],
             highlightthickness=1,
-            padx=self._s(12),
+            padx=self._s(10),
             pady=self._s(5),
         )
         bar.pack(fill=tk.X, pady=(self._s(2), self._s(8)))
 
+        # Row 1: Live activity counters + sync timestamp
+        row1 = tk.Frame(bar, bg=THEME["bg_surface"])
+        row1.pack(fill=tk.X)
         tk.Label(
-            bar,
+            row1,
             textvariable=self.stats_var,
             font=(self.mono_font, 8),
             fg=THEME["text_secondary"],
@@ -2867,73 +3015,28 @@ class IKAgentDashboard:
             anchor="w",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        self.btn_refresh_brain = self._make_mini_button(
-            bar,
-            text="Refresh",
-            command=self.refresh_brain_clicked,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            fg=THEME["text_secondary"],
-            padx=self._s(8),
-            pady=self._s(2),
-        )
-        self.btn_refresh_brain.pack(side=tk.RIGHT, padx=(self._s(6), 0))
-
-        self.btn_shadow_panel = self._make_mini_button(
-            bar,
-            text="Shadow",
-            command=self.open_shadow_panel,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            fg=THEME["text_secondary"],
-            padx=self._s(8),
-            pady=self._s(2),
-        )
-        self.btn_shadow_panel.pack(side=tk.RIGHT, padx=(self._s(6), 0))
-
-        self.btn_playbook_panel = self._make_mini_button(
-            bar,
-            text="Playbook",
-            command=self.open_playbook_panel,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            fg=THEME["text_secondary"],
-            padx=self._s(8),
-            pady=self._s(2),
-        )
-        self.btn_playbook_panel.pack(side=tk.RIGHT, padx=(self._s(6), 0))
-
-        self.btn_metrics_panel = self._make_mini_button(
-            bar,
-            text="Metrics",
-            command=self.open_metrics_panel,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            fg=THEME["text_secondary"],
-            padx=self._s(8),
-            pady=self._s(2),
-        )
-        self.btn_metrics_panel.pack(side=tk.RIGHT, padx=(self._s(8), 0))
-
-        self.btn_reliability_panel = self._make_mini_button(
-            bar,
-            text="Reliability",
-            command=self.open_reliability_panel,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            fg=THEME["text_secondary"],
-            padx=self._s(8),
-            pady=self._s(2),
-        )
-        self.btn_reliability_panel.pack(side=tk.RIGHT, padx=(self._s(6), 0))
-
         tk.Label(
-            bar,
+            row1,
             textvariable=self.stats_sync_var,
             font=(self.mono_font, 8),
             fg=THEME["text_muted"],
             bg=THEME["bg_surface"],
-        ).pack(side=tk.RIGHT)
+        ).pack(side=tk.RIGHT, padx=(self._s(8), 0))
+
+        # Horizontal divider between stats and metrics lines
+        tk.Frame(bar, bg=THEME["border"], height=1).pack(fill=tk.X, pady=self._s(4))
+
+        # Row 2: Live health & safety metrics moved out from Tools
+        row2 = tk.Frame(bar, bg=THEME["bg_surface"])
+        row2.pack(fill=tk.X)
+        tk.Label(
+            row2,
+            textvariable=self.metrics_line_var,
+            font=(self.mono_font, 8),
+            fg=THEME["text_muted"],
+            bg=THEME["bg_surface"],
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def _build_sliding_switcher_row(self, parent: Any) -> None:
         row = tk.Frame(parent, bg=THEME["bg_canvas"], pady=self._s(2))
@@ -2951,6 +3054,22 @@ class IKAgentDashboard:
             parent_bg=THEME["bg_canvas"],
         )
         self.view_toggle.pack(side=tk.LEFT)
+
+        # Separate Tools button placed directly beside the Live Logs / Progress Log switcher
+        tools_wrap = tk.Frame(row, bg=THEME["border_strong"], padx=1, pady=1)
+        tools_wrap.pack(side=tk.LEFT, padx=(self._s(8), 0))
+        self.btn_agent_tools = self._make_mini_button(
+            tools_wrap,
+            text="⚙ Tools",
+            command=self.open_agent_tools_panel,
+            bg=THEME["bg_surface"],
+            hover_bg=THEME["bg_hover"],
+            fg=THEME["text_primary"],
+            font=(self.ui_font, 8, "bold"),
+            padx=self._s(10),
+            pady=self._s(4),
+        )
+        self.btn_agent_tools.pack(side=tk.LEFT)
 
         # Contextual toolbar container on the exact same row (no duplicate switchers)
         self._context_toolbar_host = tk.Frame(row, bg=THEME["bg_canvas"])
@@ -3022,7 +3141,7 @@ class IKAgentDashboard:
             target.bind("<ButtonRelease-3>", self._on_swipe_end)
 
     def _build_log_page_contents(self, parent: Any) -> None:
-        # Compact footer matching Progress Log footer height with inline Clear Logs button
+        # Compact footer matching Progress Log footer height with Clear Logs + Refresh buttons
         footer = tk.Frame(parent, bg=THEME["bg_surface"], padx=self._s(10), pady=self._s(4))
         footer.pack(side=tk.BOTTOM, fill=tk.X)
         tk.Frame(parent, bg=THEME["border"], height=1).pack(side=tk.BOTTOM, fill=tk.X)
@@ -3041,6 +3160,21 @@ class IKAgentDashboard:
             pady=0,
         )
         self.btn_clear_logs.pack(side=tk.LEFT)
+
+        refresh_wrap = tk.Frame(footer, bg="#263B59", padx=1, pady=1)
+        refresh_wrap.pack(side=tk.LEFT, padx=(self._s(6), 0))
+        self.btn_refresh_brain = self._make_mini_button(
+            refresh_wrap,
+            text="↻ Refresh",
+            command=self.refresh_brain_clicked,
+            bg="#172336",
+            hover_bg="#213552",
+            fg="#93C5FD",
+            font=(self.ui_font, 8, "bold"),
+            padx=self._s(7),
+            pady=0,
+        )
+        self.btn_refresh_brain.pack(side=tk.LEFT)
 
         tk.Label(
             footer,
@@ -3423,13 +3557,15 @@ class IKAgentDashboard:
         self._downloading_vision_models.add(target)
         self._close_vision_dropdown()
         self._update_vision_summary()
-        self.append_log(
-            f"[OLLAMA] Downloading {spec['name']} ({target} · {spec['size']}) — requires {spec['ram']}..."
+        progress_key = f"ollama_pull:{target}"
+        init_line = (
+            f"[OLLAMA] Pulling {spec['name']} [{'░' * 14}]   0% · {spec['size']}"
         )
+        self.upsert_log_line(progress_key, init_line)
 
         def worker() -> None:
+            last_emitted = init_line
             try:
-                ansi_pat = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
                 proc = subprocess.Popen(
                     ["ollama", "pull", target],
                     stdout=subprocess.PIPE,
@@ -3442,18 +3578,32 @@ class IKAgentDashboard:
                 if proc.stdout is not None:
                     for raw_line in proc.stdout:
                         for seg in raw_line.replace("\r", "\n").splitlines():
-                            line = ansi_pat.sub("", seg).strip()
-                            if line and ("pulling" in line.lower() or "success" in line.lower() or "error" in line.lower()):
-                                self._safe_after(0, lambda msg=line: self.append_log(f"[OLLAMA] {msg}"))
+                            formatted = format_ollama_pull_progress_line(
+                                spec["name"], target, seg, bar_width=14
+                            )
+                            if not formatted or formatted == last_emitted:
+                                continue
+                            last_emitted = formatted
+                            if formatted.startswith("[ERROR]"):
+                                self._safe_after(0, lambda msg=formatted: self.append_log(msg))
+                            else:
+                                self._safe_after(
+                                    0,
+                                    lambda msg=formatted, k=progress_key: self.upsert_log_line(k, msg),
+                                )
                 rc = proc.wait()
                 if rc == 0:
                     self._ollama_online = True
                     self._downloaded_vision_models.add(target)
                     self._failed_vision_models.discard(target)
+                    done_msg = (
+                        f"[OLLAMA] Ready: {spec['name']} ({target}) [{'█' * 14}] 100% · Ready"
+                    )
                     self._safe_after(
                         0,
-                        lambda: self.append_log(
-                            f"[OLLAMA] Ready: {spec['name']} ({target}) downloaded and running on this device."
+                        lambda msg=done_msg, k=progress_key: (
+                            self.upsert_log_line(k, msg),
+                            self._inline_log_texts.pop(k, None),
                         ),
                     )
                 else:
@@ -3461,8 +3611,11 @@ class IKAgentDashboard:
                     self._ollama_online = False
                     self._safe_after(
                         0,
-                        lambda code=rc: self.append_log(
-                            f"[ERROR] Ollama pull failed for '{target}' (exit code {code}). Make sure Ollama is running."
+                        lambda code=rc, k=progress_key: (
+                            self._inline_log_texts.pop(k, None),
+                            self.append_log(
+                                f"[ERROR] Ollama pull failed for '{target}' (exit code {code}). Make sure Ollama is running."
+                            ),
                         ),
                     )
             except FileNotFoundError:
@@ -3470,8 +3623,11 @@ class IKAgentDashboard:
                 self._ollama_online = False
                 self._safe_after(
                     0,
-                    lambda: self.append_log(
-                        "[WARNING] Ollama CLI not found. Install Ollama from https://ollama.com to download vision agents."
+                    lambda k=progress_key: (
+                        self._inline_log_texts.pop(k, None),
+                        self.append_log(
+                            "[WARNING] Ollama CLI not found. Install Ollama from https://ollama.com to download vision agents."
+                        ),
                     ),
                 )
             except Exception as e:
@@ -3479,7 +3635,11 @@ class IKAgentDashboard:
                 self._failed_vision_models.add(target)
                 self._ollama_online = False
                 self._safe_after(
-                    0, lambda msg=err: self.append_log(f"[ERROR] Failed to download '{target}': {msg}")
+                    0,
+                    lambda msg=err, k=progress_key: (
+                        self._inline_log_texts.pop(k, None),
+                        self.append_log(f"[ERROR] Failed to download '{target}': {msg}"),
+                    ),
                 )
             finally:
                 self._downloading_vision_models.discard(target)
@@ -3515,6 +3675,44 @@ class IKAgentDashboard:
 
         if show_in_view and added_visible:
             self._insert_log_entries(added_visible)
+
+    def upsert_log_line(self, key: str, msg: str, source: str = "bot") -> None:
+        """Updates a single horizontal log line in-place by key so progress bars never stack vertically."""
+        single_line = " ".join(str(msg or "").replace("\r", " ").splitlines()).strip()
+        if not single_line:
+            return
+        level = classify_log_line(single_line)
+        entry = (single_line, level)
+        prev_text = self._inline_log_texts.get(key)
+
+        buf = self._log_buffers.get(source, self._log_buffers["bot"])
+        unified_buf = self._log_buffers["all"]
+        replaced = False
+        if prev_text is not None:
+            for target_buf in (buf, unified_buf):
+                for idx in range(len(target_buf) - 1, -1, -1):
+                    if target_buf[idx][0] == prev_text:
+                        target_buf[idx] = entry
+                        replaced = True
+                        break
+
+        if not replaced:
+            buf.append(entry)
+            unified_buf.append(entry)
+
+        self._inline_log_texts[key] = single_line
+
+        show_in_view = self._active_log_source in ("all", source)
+        if not show_in_view:
+            return
+        if replaced:
+            self._rerender_log_box()
+        elif (
+            self._active_log_level == "all"
+            or (self._active_log_level == "info" and level in ("info", "success", "system"))
+            or level == self._active_log_level
+        ):
+            self._insert_log_entries([entry])
 
     def _insert_log_entries(self, entries: list[tuple[str, str]]) -> None:
         self.log_box.configure(state=tk.NORMAL)
@@ -3571,8 +3769,11 @@ class IKAgentDashboard:
         if self._active_log_source == "all":
             for buf in self._log_buffers.values():
                 buf.clear()
+            self._inline_log_texts.clear()
         else:
             self._log_buffers[self._active_log_source].clear()
+            if self._active_log_source == "bot":
+                self._inline_log_texts.clear()
         self._rerender_log_box()
 
     # --- Progress Log Helpers ---
@@ -3835,6 +4036,18 @@ class IKAgentDashboard:
         for key, _ in STAT_DEFINITIONS:
             self.stat_vars[key].set(f"{stats[key]:,}")
         self.stats_var.set(format_stats_line(stats))
+        try:
+            prefs = load_launcher_config()
+            self.metrics_line_var.set(
+                format_metrics_summary_line(
+                    None,
+                    mode=str(prefs.get("operation_mode") or "away"),
+                    hourly_limit=int(prefs.get("max_actions_per_hour", 60) or 60),
+                    upgrades_fallback=stats.get("upgrades_started", 0),
+                )
+            )
+        except Exception:
+            pass
         self._render_priority_table()
 
     def refresh_brain_clicked(self) -> None:
@@ -4684,6 +4897,147 @@ class IKAgentDashboard:
             if dtype in self._shadow_level_vars:
                 self._shadow_level_vars[dtype].set(lvl)
         return stats
+
+    def open_agent_tools_panel(self) -> None:
+        """Opens one unified Agent Tools hub combining Reliability, Metrics, Playbook, and Shadow."""
+        if getattr(self, "_tools_win", None) is not None:
+            try:
+                if self._tools_win.winfo_exists():
+                    self._tools_win.lift()
+                    self._tools_win.focus_force()
+                    return
+            except Exception:
+                self._tools_win = None
+
+        win = tk.Toplevel(self.root)
+        self._tools_win = win
+        win.title(f"IK-Agent v{APP_VERSION} — Agent Tools")
+        win.geometry("500x320")
+        win.resizable(False, False)
+        win.configure(bg=THEME["bg_canvas"])
+        win.transient(self.root)
+
+        body = tk.Frame(win, bg=THEME["bg_canvas"], padx=16, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            body,
+            text="Agent Tools",
+            font=(self.ui_font, 11, "bold"),
+            fg=THEME["text_primary"],
+            bg=THEME["bg_canvas"],
+            anchor="w",
+        ).pack(fill=tk.X)
+
+        tk.Label(
+            body,
+            text="Manage bot safety, backups, learned rules, and per-task autonomy.",
+            font=(self.ui_font, 8),
+            fg=THEME["text_muted"],
+            bg=THEME["bg_canvas"],
+            anchor="w",
+        ).pack(fill=tk.X, pady=(2, 10))
+
+        def _close_tools(_evt: Any = None) -> None:
+            self._tools_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        def _launch(fn: Any) -> None:
+            _close_tools()
+            fn()
+
+        cards = (
+            (
+                "Safety & Bot Mode",
+                "Set Auto / Suggest / Watch mode, hourly safety limits, and Discord/Telegram alerts.",
+                self.open_reliability_panel,
+            ),
+            (
+                "Backup & Restore",
+                "Restore a saved brain backup or export a clean diagnostics report.",
+                self.open_metrics_panel,
+            ),
+            (
+                "Learned Rules",
+                "Pin or remove gameplay rules learned from your manual play.",
+                self.open_playbook_panel,
+            ),
+            (
+                "Task Control",
+                "Choose Auto, Suggest, or Watch separately for Buildings, Troops, Research, and World.",
+                self.open_shadow_panel,
+            ),
+        )
+
+        for title, desc, handler in cards:
+            row = tk.Frame(
+                body,
+                bg=THEME["bg_surface"],
+                highlightbackground=THEME["border"],
+                highlightthickness=1,
+                padx=12,
+                pady=8,
+            )
+            row.pack(fill=tk.X, pady=(0, 7))
+            txt = tk.Frame(row, bg=THEME["bg_surface"])
+            txt.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            tk.Label(
+                txt,
+                text=title,
+                font=(self.ui_font, 9, "bold"),
+                fg=THEME["text_primary"],
+                bg=THEME["bg_surface"],
+                anchor="w",
+            ).pack(fill=tk.X)
+            tk.Label(
+                txt,
+                text=desc,
+                font=(self.ui_font, 8),
+                fg=THEME["text_muted"],
+                bg=THEME["bg_surface"],
+                anchor="w",
+                wraplength=365,
+                justify=tk.LEFT,
+            ).pack(fill=tk.X)
+            RoundedButton(
+                row,
+                text="Open",
+                command=lambda fn=handler: _launch(fn),
+                bg=THEME["blue"],
+                hover_bg=THEME["blue_hover"],
+                press_bg=THEME["blue_press"],
+                border_color=THEME["blue_border"],
+                fg="#FFFFFF",
+                font=(self.ui_font, 8, "bold"),
+                width=68,
+                height=28,
+                radius=6,
+                parent_bg=THEME["bg_surface"],
+            ).pack(side=tk.RIGHT, padx=(10, 0))
+
+        footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=4)
+        footer.pack(fill=tk.X)
+        RoundedButton(
+            footer,
+            text="Close",
+            command=_close_tools,
+            bg=THEME["slate"],
+            hover_bg=THEME["slate_hover"],
+            press_bg=THEME["slate_press"],
+            border_color=THEME["slate_border"],
+            fg=THEME["text_primary"],
+            font=(self.ui_font, 8, "bold"),
+            width=84,
+            height=30,
+            radius=6,
+            parent_bg=THEME["bg_canvas"],
+        ).pack(side=tk.RIGHT)
+
+        win.protocol("WM_DELETE_WINDOW", _close_tools)
+        win.bind("<Escape>", _close_tools)
 
     def open_shadow_panel(self) -> None:
         """Opens the Shadow Mode agreement & autonomy level panel."""
@@ -5565,10 +5919,13 @@ class IKAgentDashboard:
             wraplength=475,
         ).pack(fill=tk.X, pady=(0, 10))
 
+        draft_capture_var = tk.BooleanVar(value=bool(self.knowledge_capture_var.get()))
+        draft_sync_var = tk.BooleanVar(value=bool(self.github_sync_var.get()))
+
         tk.Checkbutton(
             card,
             text="Enable Screenshot Knowledge Capture (saves local crops in knowledge_base/)",
-            variable=self.knowledge_capture_var,
+            variable=draft_capture_var,
             bg=THEME["bg_surface"],
             fg=THEME["text_primary"],
             selectcolor=THEME["bg_input"],
@@ -5579,7 +5936,7 @@ class IKAgentDashboard:
         tk.Checkbutton(
             card,
             text="Enable GitHub Knowledge Sync (uploads captured screenshots — OFF recommended unless private)",
-            variable=self.github_sync_var,
+            variable=draft_sync_var,
             bg=THEME["bg_surface"],
             fg=THEME["warning"],
             selectcolor=THEME["bg_input"],
@@ -5590,13 +5947,45 @@ class IKAgentDashboard:
         footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=10)
         footer.pack(fill=tk.X)
 
-        def _close_priv(_evt: Any = None) -> None:
-            self.accept_privacy_preferences()
+        def _save_priv(_evt: Any = None) -> None:
+            self.accept_privacy_preferences(
+                capture_enabled=bool(draft_capture_var.get()),
+                sync_enabled=bool(draft_sync_var.get()),
+            )
+
+        def _dismiss_priv(_evt: Any = None) -> None:
+            if first_run and not self.privacy_acknowledged_var.get():
+                self.accept_privacy_preferences(
+                    capture_enabled=bool(self.knowledge_capture_var.get()),
+                    sync_enabled=bool(self.github_sync_var.get()),
+                )
+                return
+            self._privacy_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        RoundedButton(
+            footer,
+            text="Close",
+            command=_dismiss_priv,
+            bg=THEME["slate"],
+            hover_bg=THEME["slate_hover"],
+            press_bg=THEME["slate_press"],
+            border_color=THEME["slate_border"],
+            fg=THEME["text_primary"],
+            font=(self.ui_font, 9, "bold"),
+            width=88,
+            height=32,
+            radius=6,
+            parent_bg=THEME["bg_canvas"],
+        ).pack(side=tk.LEFT)
 
         RoundedButton(
             footer,
             text="Save & Continue",
-            command=_close_priv,
+            command=_save_priv,
             bg=THEME["green"],
             hover_bg=THEME["green_hover"],
             press_bg=THEME["green_press"],
@@ -5609,8 +5998,8 @@ class IKAgentDashboard:
             parent_bg=THEME["bg_canvas"],
         ).pack(side=tk.RIGHT)
 
-        win.protocol("WM_DELETE_WINDOW", _close_priv)
-        win.bind("<Escape>", _close_priv)
+        win.protocol("WM_DELETE_WINDOW", _dismiss_priv)
+        win.bind("<Escape>", _dismiss_priv)
 
     def export_diagnostics_clicked(self, output_path: str | None = None) -> tuple[bool, str, dict[str, Any]]:
         """Exports a sanitized diagnostics ZIP (logs, metrics, brain; tokens & screenshots excluded)."""

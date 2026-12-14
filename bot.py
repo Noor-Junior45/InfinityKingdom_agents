@@ -8,6 +8,7 @@ import re
 import sys
 import time
 import urllib.request
+from typing import Any
 import cv2
 import numpy as np
 from ppadb.client import Client as AdbClient
@@ -113,6 +114,418 @@ def setup_logging() -> logging.Logger:
 
 logger = setup_logging()
 
+DAILY_RESOURCE_TYPES: tuple[dict[str, Any], ...] = (
+    {
+        "name": "Farm",
+        "resource": "Food",
+        "template": "templates/resource_farm.png",
+        "ocr": ["Farm"],
+    },
+    {
+        "name": "Logging Camp",
+        "resource": "Wood",
+        "template": "templates/resource_logging_camp.png",
+        "ocr": ["Logging Camp", "Logging", "Wood"],
+    },
+    {
+        "name": "Stone Deposit",
+        "resource": "Stone",
+        "template": "templates/resource_stone_deposit.png",
+        "ocr": ["Stone Deposit", "Stone"],
+    },
+    {
+        "name": "Iron",
+        "resource": "Iron",
+        "template": "templates/resource_iron.png",
+        "ocr": ["Iron"],
+    },
+)
+
+_OCCUPIED_PHRASES: tuple[str, ...] = (
+    "occupied by",
+    "already occupied",
+    "occupying",
+    "gathering by",
+    "gatherer",
+    "other lord",
+    "peace shield",
+    "break shield",
+    "pvp",
+    "plunder",
+    "rally",
+    "marching",
+    "en route",
+    "troops inside",
+    "owner:",
+    "lord:",
+    "alliance:",
+)
+
+_OCCUPIED_ACTION_WORDS: frozenset[str] = frozenset(
+    {"attack", "scout", "plunder", "rally", "recall"}
+)
+
+_PVP_WARNING_PHRASES: tuple[str, ...] = (
+    "already occupied",
+    "occupied by another",
+    "occupied by",
+    "peace shield",
+    "initiate pvp",
+    "attack another",
+    "attack this",
+    "will lose your shield",
+    "march to attack",
+)
+
+
+def is_resource_node_occupied(
+    ocr_items: list[tuple[str, str, int, int]],
+) -> tuple[bool, str]:
+    """
+    Inspects a tapped World Map resource popup to ensure another player is NOT
+    already gathering/occupying the tile.
+
+    Safely ignores the regional speed-up buff line (e.g. 'Occupy Hesperus +20K/h'
+    under 'Speed Up resource gathering'). Returns (True, reason) if occupied or unsafe.
+    """
+    if not ocr_items:
+        return True, "empty_node_popup"
+
+    has_gather_btn = False
+    for norm, raw, _, _ in ocr_items:
+        candidates = []
+        for piece in (norm, raw):
+            low = str(piece or "").strip().lower()
+            if low and low not in candidates:
+                candidates.append(low)
+        if not candidates:
+            continue
+
+        # Harmless regional city speed-up bonus line on open tiles
+        if any("speed up resource gathering" in low for low in candidates):
+            continue
+        if all(low.startswith("occupy ") and "by " not in low and "occupied" not in low for low in candidates):
+            continue
+
+        if any(low == "gather" for low in candidates):
+            has_gather_btn = True
+            continue
+
+        for low in candidates:
+            if low in _OCCUPIED_ACTION_WORDS:
+                return True, f"occupied_action:{low}"
+
+            for phrase in _OCCUPIED_PHRASES:
+                if phrase in low:
+                    return True, f"occupied_text:{phrase}"
+
+    if not has_gather_btn:
+        return True, "no_gather_button"
+
+    return False, "unoccupied"
+
+
+def is_pvp_or_occupied_warning(
+    ocr_items: list[tuple[str, str, int, int]],
+) -> bool:
+    """Returns True if a post-Gather dialog warns about attacking/stealing an occupied tile."""
+    parts = []
+    for norm, raw, _, _ in (ocr_items or []):
+        if norm:
+            parts.append(str(norm).strip().lower())
+        if raw:
+            parts.append(str(raw).strip().lower())
+    joined = " ".join(parts)
+    if not joined:
+        return False
+    return any(phrase in joined for phrase in _PVP_WARNING_PHRASES)
+
+
+RESEARCH_LEVEL_RE = re.compile(r"^(\d{1,2})\s*/\s*(\d{1,2})$")
+_RESEARCH_TREE_TIMER_RE = re.compile(r"^\d{1,2}:\d{2}:\d{2}$")
+
+RESEARCH_TREE_CATEGORIES: tuple[dict[str, Any], ...] = (
+    {
+        "name": "Production",
+        "banner_template": "templates/research_banner_production.png",
+        "tab_template": "templates/research_tab_production.png",
+        "ocr": ["Production"],
+    },
+    {
+        "name": "Troops",
+        "banner_template": "templates/research_banner_troops.png",
+        "tab_template": "templates/research_tab_troops.png",
+        "active_tab_template": "templates/research_tab_troops_active.png",
+        "ocr": ["Troops"],
+    },
+)
+
+_RESEARCH_BLOCKED_POPUP_PHRASES: tuple[str, ...] = (
+    "insufficient",
+    "not enough",
+    "upgrade academy",
+    "academy lv",
+    "prerequisite",
+    "requirement",
+    "unlock",
+    "locked",
+    "researching",
+    "in progress",
+)
+
+
+def parse_research_node_levels(
+    ocr_items: list[tuple[str, str, int, int]],
+    screen_w: int = 1920,
+) -> list[dict[str, Any]]:
+    """
+    Parses unlocked research boxes from OCR items by matching 'cur/max' level ratios
+    (e.g. '4/10', '0/10', '1/10'). Grey/locked research boxes in Infinity Kingdom
+    do NOT display a 'cur/max' counter until their prerequisite is completed.
+    """
+    if not ocr_items:
+        return []
+    sidebar_cutoff = int(screen_w * 0.08)
+    levels: list[dict[str, Any]] = []
+    for norm, raw, lx, ly in ocr_items:
+        if lx < sidebar_cutoff:
+            continue
+        text = str(raw or norm or "").strip()
+        m = RESEARCH_LEVEL_RE.match(text)
+        if not m:
+            continue
+        cur_lvl = int(m.group(1))
+        max_lvl = int(m.group(2))
+        if max_lvl <= 0 or cur_lvl > max_lvl:
+            continue
+
+        # Pair with the closest tech title directly above the level text
+        best_title = ""
+        best_dist = 10**9
+        for t_norm, t_raw, tx, ty in ocr_items:
+            cand = str(t_raw or t_norm or "").strip()
+            if not cand or RESEARCH_LEVEL_RE.match(cand) or _RESEARCH_TREE_TIMER_RE.match(cand):
+                continue
+            if tx < sidebar_cutoff:
+                continue
+            dy = ly - ty
+            dx = tx - lx
+            if 8 <= dy <= 115 and -90 <= dx <= 240:
+                dist = abs(dx) + dy * 2
+                if dist < best_dist:
+                    best_dist = dist
+                    best_title = cand
+
+        levels.append(
+            {
+                "name": best_title or f"Research@{lx},{ly}",
+                "current": cur_lvl,
+                "max": max_lvl,
+                "is_maxed": cur_lvl >= max_lvl,
+                "x": lx + 40,
+                "y": max(20, ly - 18),
+                "level_x": lx,
+                "level_y": ly,
+            }
+        )
+    return levels
+
+
+def is_research_node_grey_locked(
+    screen: Any,
+    cx: int,
+    cy: int,
+    screen_w: int = 1920,
+    screen_h: int = 1080,
+) -> bool:
+    """
+    Detects whether a research box's circular icon (to the left of the text/arrow)
+    is greyscale (locked — requires previous research to be completed first).
+    Returns False when screen is None so OCR/arrow checks still run cleanly.
+    """
+    if screen is None or isinstance(screen, (str, bytes)):
+        return False
+    try:
+        if hasattr(screen, "shape"):
+            if len(screen.shape) < 3:
+                return False
+            h, w = int(screen.shape[0]), int(screen.shape[1])
+        else:
+            h = len(screen)
+            w = len(screen[0]) if h > 0 and not isinstance(screen[0], (str, bytes)) else 0
+    except Exception:
+        return False
+    if h <= 0 or w <= 0:
+        return False
+
+    # Sample the circular icon area to the left of the card text / arrow
+    x1 = max(0, min(w - 1, int(cx - w * 0.11)))
+    x2 = max(x1 + 1, min(w, int(cx - w * 0.015)))
+    y1 = max(0, min(h - 1, int(cy - h * 0.045)))
+    y2 = max(y1 + 1, min(h, int(cy + h * 0.055)))
+
+    step_x = max(1, (x2 - x1) // 14)
+    step_y = max(1, (y2 - y1) // 12)
+    chroma_sum = 0.0
+    colorful = 0
+    total = 0
+    for yy in range(y1, y2, step_y):
+        row = screen[yy]
+        for xx in range(x1, x2, step_x):
+            px = row[xx]
+            if isinstance(px, (str, bytes)) or len(px) < 3:
+                continue
+            b, g, r = int(px[0]), int(px[1]), int(px[2])
+            chroma = max(b, g, r) - min(b, g, r)
+            chroma_sum += chroma
+            if chroma >= 35:
+                colorful += 1
+            total += 1
+    if total == 0:
+        return False
+    mean_chroma = chroma_sum / total
+    colorful_ratio = colorful / total
+    return mean_chroma < 18.0 and colorful_ratio < 0.08
+
+
+def extract_research_tree_timer(
+    ocr_items: list[tuple[str, str, int, int]],
+) -> int | None:
+    """
+    Extracts an active research countdown timer (e.g. '04:08:18') displayed on an
+    actively researching tech card inside the Research Tree (ignores static modal costs
+    when a 'Research' start button is present).
+    """
+    if not ocr_items:
+        return None
+    has_start_btn = any(
+        str(norm or raw or "").strip().lower() == "research"
+        for norm, raw, _, _ in ocr_items
+    )
+    if has_start_btn:
+        return None
+
+    timers: list[int] = []
+    for norm, raw, _, _ in ocr_items:
+        txt = str(raw or norm or "").strip()
+        if not _RESEARCH_TREE_TIMER_RE.match(txt):
+            continue
+        parts = txt.split(":")
+        secs = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        if 5 <= secs <= 30 * 86400:
+            timers.append(secs)
+    return min(timers) if timers else None
+
+
+def select_open_research_candidates(
+    ocr_items: list[tuple[str, str, int, int]],
+    arrow_points: list[tuple[int, int]] | None = None,
+    screen: Any = None,
+    screen_w: int = 1920,
+    screen_h: int = 1080,
+) -> list[dict[str, Any]]:
+    """
+    Finds unlocked, unmaxed, non-grey research boxes on the current Research Tree page.
+    - Grey/locked boxes have no golden arrow, no 'cur/max' counter, and desaturated icons
+      so they are strictly skipped (their open prerequisite box is selected first).
+    - Prefers brand-new open boxes (0/10), then lower-level open boxes and deeper
+      unlocked tiers so research progresses cleanly across the tree.
+    """
+    levels = parse_research_node_levels(ocr_items, screen_w=screen_w)
+
+    # Identify any box that already has an active countdown timer directly underneath it
+    timer_pts = [
+        (tx, ty)
+        for norm, raw, tx, ty in (ocr_items or [])
+        if _RESEARCH_TREE_TIMER_RE.match(str(raw or norm or "").strip())
+    ]
+
+    def _has_active_timer_below(lx: int, ly: int) -> bool:
+        return any(
+            abs(tx - lx) <= int(screen_w * 0.12) and 10 <= (ty - ly) <= int(screen_h * 0.11)
+            for tx, ty in timer_pts
+        )
+
+    candidates: list[dict[str, Any]] = []
+    matched_level_indices: set[int] = set()
+
+    # 1. Golden upward-arrow matches (only rendered on OPEN, unlocked boxes!)
+    for ax, ay in (arrow_points or []):
+        tap_x = min(screen_w - 40, ax + int(screen_w * 0.06))
+        tap_y = min(screen_h - 40, ay + int(screen_h * 0.045))
+
+        matched_idx: int | None = None
+        best_dist = 10**9
+        for idx, lv in enumerate(levels):
+            dx = lv["level_x"] - ax
+            dy = lv["level_y"] - ay
+            if -30 <= dx <= int(screen_w * 0.14) and -20 <= dy <= int(screen_h * 0.12):
+                d = abs(dx) + abs(dy)
+                if d < best_dist:
+                    best_dist = d
+                    matched_idx = idx
+
+        if matched_idx is not None:
+            matched_level_indices.add(matched_idx)
+            lv = levels[matched_idx]
+            if lv["is_maxed"] or _has_active_timer_below(lv["level_x"], lv["level_y"]):
+                continue
+            if is_research_node_grey_locked(screen, lv["x"], lv["y"], screen_w, screen_h):
+                continue
+            candidates.append(
+                {
+                    "name": lv["name"],
+                    "current": lv["current"],
+                    "max": lv["max"],
+                    "x": lv["x"],
+                    "y": lv["y"],
+                    "source": "arrow+ocr",
+                }
+            )
+        else:
+            if is_research_node_grey_locked(screen, tap_x, tap_y, screen_w, screen_h):
+                continue
+            candidates.append(
+                {
+                    "name": f"OpenResearch@{ax},{ay}",
+                    "current": 0,
+                    "max": 10,
+                    "x": tap_x,
+                    "y": tap_y,
+                    "source": "arrow",
+                }
+            )
+
+    # 2. Unmaxed OCR 'cur/max' boxes (only open boxes display cur/max; double-check not grey)
+    for idx, lv in enumerate(levels):
+        if idx in matched_level_indices:
+            continue
+        if lv["is_maxed"] or _has_active_timer_below(lv["level_x"], lv["level_y"]):
+            continue
+        if is_research_node_grey_locked(screen, lv["x"], lv["y"], screen_w, screen_h):
+            continue
+        candidates.append(
+            {
+                "name": lv["name"],
+                "current": lv["current"],
+                "max": lv["max"],
+                "x": lv["x"],
+                "y": lv["y"],
+                "source": "ocr",
+            }
+        )
+
+    # Prefer brand-new open boxes (0/10) first, then lowest level, then further-right open tier
+    candidates.sort(
+        key=lambda c: (
+            0 if c["current"] == 0 else 1,
+            c["current"],
+            -c["x"],
+            c["y"],
+        )
+    )
+    return candidates
+
 
 class IKAutomationAgent:
     def __init__(
@@ -150,6 +563,7 @@ class IKAutomationAgent:
         self._last_ocr_items: list[tuple[str, str, int, int]] = []
         self._due_daily_tasks: list[str] = []
         self._stopped_by_circuit_breaker: bool = False
+        self._daily_resource_idx: int = 0
         self._sync_reliability_settings()
 
         client = AdbClient(host=host, port=port)
@@ -536,6 +950,20 @@ class IKAutomationAgent:
         _, y2 = self.scale_point(0.50, 0.32)
         self.device.shell(f"input swipe {x} {y1} {x} {y2} 400")
         time.sleep(1.2)
+
+    def swipe_research_tree_right(self) -> None:
+        """Scrolls the Academy Research Tree horizontally to reveal deeper tech boxes."""
+        x1, y = self.scale_point(0.78, 0.52)
+        x2, _ = self.scale_point(0.26, 0.52)
+        self.device.shell(f"input swipe {x1} {y} {x2} {y} 420")
+        time.sleep(1.0)
+
+    def swipe_research_tree_left(self) -> None:
+        """Scrolls the Academy Research Tree back toward the left prerequisite boxes."""
+        x1, y = self.scale_point(0.26, 0.52)
+        x2, _ = self.scale_point(0.78, 0.52)
+        self.device.shell(f"input swipe {x1} {y} {x2} {y} 420")
+        time.sleep(1.0)
 
     def find_and_tap(
         self, screen: np.ndarray, template_path: str, threshold: float = 0.82
@@ -1380,8 +1808,204 @@ class IKAutomationAgent:
         self.find_and_tap(screen, "templates/close_btn.png")
         self.tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog")
 
+    def claim_alliance_gifts(
+        self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]
+    ) -> int:
+        """Opens the right-side Alliance Gifts icon and claims Activity + Golden Gifts."""
+        if not self.find_and_tap(screen, "templates/alliance_gifts_icon.png"):
+            return 0
+
+        claimed = 0
+        time.sleep(1.0)
+        tabs = (
+            ("Activity Gifts", "templates/tab_activity_gifts.png", ["Activity Gifts", "Activity"]),
+            ("Golden Gifts", "templates/tab_golden_gifts.png", ["Golden Gifts", "Golden"]),
+        )
+        for tab_label, tab_tpl, tab_ocr in tabs:
+            tab_screen, tab_ocr_items = self.capture_state()
+            if not self.find_and_tap(tab_screen, tab_tpl):
+                self.tap_text_ocr(tab_ocr_items, tab_ocr)
+            time.sleep(0.8)
+
+            # Prefer Claim All button when active, then claim individual gift rows
+            g_screen, g_ocr = self.capture_state()
+            if self.find_and_tap(g_screen, "templates/claim_all_btn.png"):
+                claimed += 1
+                logger.info(f"[GIFTS] Claimed All in {tab_label}.")
+                time.sleep(0.9)
+                self.tap(self.screen_w // 2, int(self.screen_h * 0.18))
+                time.sleep(0.5)
+            else:
+                for _ in range(6):
+                    row_screen, row_ocr = self.capture_state()
+                    if self.find_and_tap(row_screen, "templates/claim_btn.png") or self.tap_text_ocr(
+                        row_ocr, ["Claim"], "right_action_btns"
+                    ):
+                        claimed += 1
+                        time.sleep(0.6)
+                    else:
+                        break
+
+        close_screen, _ = self.capture_state()
+        if not self.find_and_tap(close_screen, "templates/close_btn.png"):
+            self.find_and_tap(close_screen, "templates/back_arrow.png")
+        time.sleep(0.7)
+        if claimed:
+            logger.info(f"[GIFTS] Claimed {claimed} Alliance Gift batch(es).")
+        return claimed
+
+    def claim_missions_and_chests(
+        self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]
+    ) -> int:
+        """Opens Missions scroll icon, claims Growth + Daily rewards, and opens Alliance Mission Chests."""
+        if not self.find_and_tap(screen, "templates/missions_icon.png"):
+            return 0
+
+        claimed = 0
+        time.sleep(1.0)
+
+        # 1. Growth Mission & Daily tabs: Claim All + Claim rows
+        for tab_label, tab_tpl, tab_ocr in (
+            ("Growth Mission", "templates/tab_growth_mission.png", ["Growth Mission", "Growth"]),
+            ("Daily", "templates/tab_daily_mission.png", ["Daily"]),
+        ):
+            m_screen, m_ocr = self.capture_state()
+            if not self.find_and_tap(m_screen, tab_tpl):
+                self.tap_text_ocr(m_ocr, tab_ocr)
+            time.sleep(0.8)
+
+            cur_screen, cur_ocr = self.capture_state()
+            if self.find_and_tap(cur_screen, "templates/claim_all_btn.png") or self.tap_text_ocr(
+                cur_ocr, ["Claim All"]
+            ):
+                claimed += 1
+                logger.info(f"[MISSIONS] Claimed All in {tab_label}.")
+                time.sleep(0.8)
+                self.tap(self.screen_w // 2, int(self.screen_h * 0.15))
+                time.sleep(0.5)
+            else:
+                for _ in range(5):
+                    row_screen, row_ocr = self.capture_state()
+                    if self.find_and_tap(row_screen, "templates/claim_btn.png") or self.tap_text_ocr(
+                        row_ocr, ["Claim"], "right_action_btns"
+                    ):
+                        claimed += 1
+                        time.sleep(0.6)
+                    else:
+                        break
+
+        # 2. Alliance Missions tab: Claim Alliance Gift big chest + milestone chests
+        am_screen, am_ocr = self.capture_state()
+        if self.find_and_tap(am_screen, "templates/tab_alliance_missions.png") or self.tap_text_ocr(
+            am_ocr, ["Alliance Missions", "Alliance"]
+        ):
+            time.sleep(0.8)
+            chest_templates = (
+                "templates/alliance_big_chest.png",
+                "templates/alliance_chest_green.png",
+                "templates/alliance_chest_blue.png",
+                "templates/alliance_chest_purple.png",
+            )
+            for chest_tpl in chest_templates:
+                c_screen, _ = self.capture_state()
+                matches = self.find_all_matches(c_screen, chest_tpl, threshold=0.80)
+                if not matches:
+                    continue
+                for cx, cy in matches[:4]:
+                    self.tap(cx, cy)
+                    claimed += 1
+                    time.sleep(0.7)
+                    # Dismiss reward confirmation popup if opened
+                    self.tap(self.screen_w // 2, int(self.screen_h * 0.15))
+                    time.sleep(0.4)
+
+        exit_screen, _ = self.capture_state()
+        if not self.find_and_tap(exit_screen, "templates/back_arrow.png"):
+            self.find_and_tap(exit_screen, "templates/close_btn.png")
+        time.sleep(0.8)
+        if claimed:
+            logger.info(f"[MISSIONS] Claimed {claimed} mission/chest reward(s).")
+        return claimed
+
+    def claim_free_summon(
+        self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]
+    ) -> int:
+        """
+        Enters Hall of Immortals when the free summon crystal bubble appears and
+        claims ONLY free attempts (never spends Philosopher's Stones or Gems).
+        """
+        opened = self.find_and_tap(screen, "templates/hall_of_immortals_free_bubble.png")
+        if not opened:
+            return 0
+
+        summons = 0
+        time.sleep(1.4)
+        for _ in range(5):
+            h_screen, h_ocr = self.capture_state()
+            tapped_free = self.find_and_tap(h_screen, "templates/hall_of_immortals_free_btn.png")
+            if not tapped_free:
+                # Strict exact-'Free' OCR guard (never matches 'Next Free Attempt' or paid buttons)
+                for norm, _, cx, cy in h_ocr:
+                    if (norm or "").strip().lower() == "free" and cy >= int(self.screen_h * 0.70):
+                        self.tap(cx, cy)
+                        tapped_free = True
+                        break
+            if not tapped_free:
+                break
+
+            summons += 1
+            logger.info(f"[SUMMON] Claimed free Hall of Immortals summon #{summons}!")
+            time.sleep(1.8)
+            post_screen, post_ocr = self.capture_state()
+            if not self.tap_text_ocr(post_ocr, ["Skip", "Confirm", "Continue"]):
+                self.tap(self.screen_w // 2, int(self.screen_h * 0.85))
+            time.sleep(1.0)
+            # Clear secondary reward summary overlay if still present
+            after_screen, after_ocr = self.capture_state()
+            self.tap_text_ocr(after_ocr, ["Confirm", "Continue", "Back"])
+            time.sleep(0.6)
+
+        exit_screen, _ = self.capture_state()
+        if not self.find_and_tap(exit_screen, "templates/back_arrow.png"):
+            self.find_and_tap(exit_screen, "templates/close_btn.png")
+        time.sleep(0.8)
+        return summons
+
+    def check_dragon_upgrade(
+        self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]
+    ) -> int:
+        """Opens Dragon Cave when the dragon upgrade bubble appears and upgrades the active dragon."""
+        if not self.find_and_tap(screen, "templates/dragon_cave_bubble.png"):
+            return 0
+
+        upgrades = 0
+        time.sleep(1.4)
+        for _ in range(3):
+            d_screen, d_ocr = self.capture_state()
+            if self.find_and_tap(d_screen, "templates/dragon_upgrade_btn.png") or self.tap_text_ocr(
+                d_ocr, ["Upgrade"], "right_action_btns"
+            ):
+                upgrades += 1
+                logger.info(f"[DRAGON] Upgraded Dragon in Dragon Cave (#{upgrades})!")
+                time.sleep(1.0)
+                # Dismiss level-up / insufficient popup cleanly
+                pop_screen, pop_ocr = self.capture_state()
+                if any("insufficient" in (n or "").lower() or "not enough" in (n or "").lower() for n, _, _, _ in pop_ocr):
+                    self.find_and_tap(pop_screen, "templates/close_btn.png")
+                    break
+                self.tap_text_ocr(pop_ocr, ["Confirm", "Continue"])
+                time.sleep(0.5)
+            else:
+                break
+
+        exit_screen, _ = self.capture_state()
+        if not self.find_and_tap(exit_screen, "templates/back_arrow.png"):
+            self.find_and_tap(exit_screen, "templates/close_btn.png")
+        time.sleep(0.8)
+        return upgrades
+
     def check_city_claims(self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]) -> None:
-        logger.info("--- 1. Checking City Claims & Alliance Help ---")
+        logger.info("--- 1. Checking City Claims, Gifts, Missions, Free Summon & Dragon ---")
         helped = False
         if self.find_and_tap(screen, "templates/alliance_help.png"):
             helped = True
@@ -1392,6 +2016,25 @@ class IKAutomationAgent:
             screen, ocr_items = self.capture_state()
         if self.tap_text_ocr(ocr_items, ["Help", "Claim", "Free"]):
             helped = True
+            time.sleep(0.6)
+            screen, ocr_items = self.capture_state()
+
+        if self.claim_alliance_gifts(screen, ocr_items) > 0:
+            helped = True
+            screen, ocr_items = self.capture_state()
+
+        if self.claim_missions_and_chests(screen, ocr_items) > 0:
+            helped = True
+            screen, ocr_items = self.capture_state()
+
+        if self.claim_free_summon(screen, ocr_items) > 0:
+            helped = True
+            screen, ocr_items = self.capture_state()
+
+        if self.check_dragon_upgrade(screen, ocr_items) > 0:
+            self.brain = save_brain(building_deltas={"Dragon Cave": 0.5})
+            screen, ocr_items = self.capture_state()
+
         if helped:
             self.brain = save_brain(task_deltas={"Alliance Help": 0.5})
         due_daily = list(getattr(self, "_due_daily_tasks", []) or [])
@@ -1806,58 +2449,261 @@ class IKAutomationAgent:
         pos = [v for v in military_timers.values() if v and v > 0]
         return min(pos) if pos else None
 
+    def _tap_research_help_bubble(
+        self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]
+    ) -> bool:
+        """Taps the Alliance Help handshake bubble shown on an active research box."""
+        if self.find_and_tap(screen, "templates/research_help_bubble.png", threshold=0.78):
+            logger.info("[RESEARCH] Requested Alliance Help via research handshake bubble!")
+            return True
+        if self.find_and_tap(screen, "templates/alliance_help.png", threshold=0.80):
+            logger.info("[RESEARCH] Requested Alliance Help!")
+            return True
+        if self.tap_text_ocr(ocr_items, ["Help"]):
+            logger.info("[RESEARCH] Requested Alliance Help via OCR!")
+            return True
+        return False
+
+    def _enter_research_category(
+        self,
+        screen: np.ndarray,
+        ocr_items: list[tuple[str, str, int, int]],
+        category: dict[str, Any],
+    ) -> bool:
+        """Opens an unlocked Academy category banner (Production / Troops) or switches sidebar tab."""
+        # Inside Academy Hall (bookcases): tap unlocked banner (never grey locked Immortal/Defense)
+        if self.find_and_tap(screen, category["banner_template"], threshold=0.76):
+            logger.info(f"[RESEARCH] Opened Academy '{category['name']}' bookcase.")
+            time.sleep(1.0)
+            return True
+        # Inside Tech Tree sidebar: switch to unlocked tab if visible (or recognize already-active tab)
+        if self.find_and_tap(screen, category["tab_template"], threshold=0.76):
+            logger.info(f"[RESEARCH] Switched to '{category['name']}' research tab.")
+            time.sleep(0.9)
+            return True
+        active_tpl = category.get("active_tab_template")
+        if active_tpl and self.find_all_matches(screen, active_tpl, threshold=0.76):
+            logger.info(f"[RESEARCH] Already on '{category['name']}' research tab.")
+            return True
+        if self.tap_text_ocr(ocr_items, category["ocr"]):
+            logger.info(f"[RESEARCH] Selected '{category['name']}' research category via OCR.")
+            time.sleep(1.0)
+            return True
+        return False
+
+    def _try_start_research_on_current_tree(
+        self, max_scrolls: int = 3
+    ) -> tuple[bool, int | None]:
+        """
+        Scans the visible Research Tree page (and scrolls right up to `max_scrolls` times)
+        to pick an OPEN, unmaxed, non-grey tech box, start research, and tap Alliance Help.
+        Returns (started_or_already_active, live_timer_seconds).
+        """
+        tried_names: set[str] = set()
+
+        for page_idx in range(max_scrolls + 1):
+            tree_screen, tree_ocr = self.capture_state()
+
+            # If a research is ALREADY running on this tree, tap Help bubble & record live timer
+            running_timer = extract_research_tree_timer(tree_ocr)
+            if self._tap_research_help_bubble(tree_screen, tree_ocr):
+                time.sleep(0.6)
+                tree_screen, tree_ocr = self.capture_state()
+                running_timer = running_timer or extract_research_tree_timer(tree_ocr)
+            if running_timer:
+                logger.info(f"[RESEARCH] Research already active on tree ({running_timer}s left).")
+                return True, running_timer
+
+            arrow_pts = self.find_all_matches(
+                tree_screen, "templates/research_open_arrow.png", threshold=0.78
+            )
+            candidates = select_open_research_candidates(
+                tree_ocr,
+                arrow_points=arrow_pts,
+                screen=tree_screen,
+                screen_w=self.screen_w,
+                screen_h=self.screen_h,
+            )
+
+            for cand in candidates:
+                cname = cand["name"]
+                if cname in tried_names:
+                    continue
+                tried_names.add(cname)
+
+                logger.info(
+                    f"[RESEARCH] Inspecting open box '{cname}' ({cand['current']}/{cand['max']}) at ({cand['x']}, {cand['y']})."
+                )
+                self.tap(cand["x"], cand["y"])
+                time.sleep(1.0)
+
+                modal_screen, modal_ocr = self.capture_state()
+                modal_joined = " ".join(
+                    f"{n or ''} {r or ''}".lower() for n, r, _, _ in (modal_ocr or [])
+                )
+
+                # If this box needs a previous research/building or lacks resources, close and try next open box
+                has_research_btn = bool(
+                    self.find_all_matches(modal_screen, "templates/research_btn_label.png", threshold=0.78)
+                    or self.find_all_matches(modal_screen, "templates/research_btn.png", threshold=0.78)
+                    or any(str(n or r or "").strip().lower() == "research" for n, r, _, _ in modal_ocr)
+                )
+                if not has_research_btn and any(
+                    phrase in modal_joined for phrase in _RESEARCH_BLOCKED_POPUP_PHRASES
+                ):
+                    logger.info(
+                        f"[RESEARCH] '{cname}' requires prerequisite/resources; closing and checking other open boxes."
+                    )
+                    self.find_and_tap(modal_screen, "templates/close_btn.png")
+                    time.sleep(0.6)
+                    continue
+
+                t_res_start = time.monotonic()
+                started = (
+                    self.find_and_tap(modal_screen, "templates/research_btn_label.png", threshold=0.78)
+                    or self.find_and_tap(modal_screen, "templates/research_btn.png", threshold=0.78)
+                    or self.tap_text_ocr(modal_ocr, ["Research"])
+                )
+                if started:
+                    time.sleep(1.1)
+                    after_screen, after_ocr = self.capture_state()
+                    after_joined = " ".join(
+                        f"{n or ''} {r or ''}".lower() for n, r, _, _ in (after_ocr or [])
+                    )
+                    if any(p in after_joined for p in ("insufficient", "not enough", "upgrade academy", "prerequisite")):
+                        logger.info(
+                            f"[RESEARCH] Cannot start '{cname}' (insufficient resources or unmet prerequisite); closing."
+                        )
+                        self.find_and_tap(after_screen, "templates/close_btn.png")
+                        time.sleep(0.6)
+                        continue
+
+                    res_act_id = self._telemetry_log_action(
+                        "research", target=cname, params={"level": f"{cand['current']}/{cand['max']}"}
+                    )
+                    self.brain = save_brain(
+                        task_deltas={"Academy Research": 0.5},
+                        stat_deltas={"research_started": 1},
+                    )
+                    logger.info(f"[RESEARCH] Started Academy research: '{cname}'!")
+
+                    # Immediately tap the Alliance Help handshake bubble after pressing Research!
+                    self._tap_research_help_bubble(after_screen, after_ocr)
+                    time.sleep(0.6)
+                    timer_screen, timer_ocr = self.capture_state()
+                    post_timer = extract_research_tree_timer(timer_ocr)
+                    if not post_timer:
+                        post_btns = self.find_all_matches(timer_screen, "templates/research_btn.png")
+                        post_timers = self.extract_active_screen_timers(
+                            timer_screen, timer_ocr, idle_button_points=post_btns, idle_keywords=("research",)
+                        )
+                        post_timer = min(post_timers) if post_timers else None
+                    self._telemetry_log_outcome(
+                        res_act_id, True, time.monotonic() - t_res_start, f"tech={cname}, timer={post_timer}"
+                    )
+                    return True, post_timer
+
+                # Dismiss any unexpected popup before moving to next candidate
+                self.find_and_tap(modal_screen, "templates/close_btn.png")
+                time.sleep(0.5)
+
+            # No startable open box on this viewport -> scroll horizontally right to find newly opened boxes
+            if page_idx < max_scrolls:
+                logger.info(f"[RESEARCH] Scrolling Research Tree right (page {page_idx + 1}/{max_scrolls})...")
+                self.swipe_research_tree_right()
+
+        return False, None
+
     def check_academy_research(self, city_screen: np.ndarray) -> int | None:
         logger.info("--- 4. Checking Academy Research ---")
-        if not self.find_and_tap(city_screen, "templates/research_menu.png"):
+        opened = self.find_and_tap(city_screen, "templates/academy_research_bubble.png", threshold=0.78) or self.find_and_tap(
+            city_screen, "templates/research_menu.png", threshold=0.78
+        )
+        if not opened:
             return None
 
-        time.sleep(1.5)
+        time.sleep(1.4)
         screen, ocr_items = self.capture_state()
+
+        # 1. Claim finished research or tap existing Help handshake bubble immediately
         if self.tap_text_ocr(ocr_items, ["Complete", "Claim", "Collect"]):
             time.sleep(1.0)
             screen, ocr_items = self.capture_state()
 
-        research_timer: int | None = None
-        research_btns = self.find_all_matches(screen, "templates/research_btn.png")
-        existing_timers = self.extract_active_screen_timers(
-            screen, ocr_items, idle_button_points=research_btns, idle_keywords=("research",)
-        )
-        if existing_timers:
-            research_timer = min(existing_timers)
+        if self._tap_research_help_bubble(screen, ocr_items):
+            time.sleep(0.7)
+            screen, ocr_items = self.capture_state()
 
-        t_res_start = time.monotonic()
-        if self.find_and_tap(screen, "templates/research_btn.png") or self.tap_text_ocr(
-            ocr_items, ["Research"], "right_action_btns"
-        ):
-            res_act_id = self._telemetry_log_action("research", target="Academy Research", params={"before_timer": research_timer})
-            self.brain = save_brain(
-                task_deltas={"Academy Research": 0.5},
-                stat_deltas={"research_started": 1},
+        research_timer: int | None = extract_research_tree_timer(ocr_items)
+        if not research_timer:
+            research_btns = self.find_all_matches(screen, "templates/research_btn.png")
+            existing_timers = self.extract_active_screen_timers(
+                screen, ocr_items, idle_button_points=research_btns, idle_keywords=("research",)
             )
-            logger.info("[RESEARCH] Started new Academy technology research!")
-            time.sleep(1.0)
-            help_screen, help_ocr = self.capture_state()
-            post_btns = self.find_all_matches(help_screen, "templates/research_btn.png")
-            post_timers = self.extract_active_screen_timers(
-                help_screen, help_ocr, idle_button_points=post_btns, idle_keywords=("research",)
-            )
-            if post_timers:
-                research_timer = min(post_timers)
-            self._telemetry_log_outcome(res_act_id, True, time.monotonic() - t_res_start, f"post_timers={post_timers}")
-            self.find_and_tap(help_screen, "templates/alliance_help.png")
+            if existing_timers:
+                research_timer = min(existing_timers)
+
+        # 2. Rotate through unlocked research categories (Production, Troops — skips grey locked Immortal/Defense)
+        if not research_timer:
+            start_idx = int(getattr(self, "_research_cat_idx", 0)) % len(RESEARCH_TREE_CATEGORIES)
+            ordered_cats = [
+                RESEARCH_TREE_CATEGORIES[(start_idx + offset) % len(RESEARCH_TREE_CATEGORIES)]
+                for offset in range(len(RESEARCH_TREE_CATEGORIES))
+            ]
+            self._research_cat_idx = (start_idx + 1) % len(RESEARCH_TREE_CATEGORIES)
+
+            for cat in ordered_cats:
+                cur_screen, cur_ocr = self.capture_state()
+                if not self._enter_research_category(cur_screen, cur_ocr, cat):
+                    continue
+                done_or_active, found_timer = self._try_start_research_on_current_tree(max_scrolls=3)
+                if found_timer:
+                    research_timer = found_timer
+                if done_or_active:
+                    break
 
         if research_timer:
             self.brain = save_brain(active_timers_update={"Academy Research": research_timer})
-        elif research_btns and "Academy Research" in self.brain.get("active_timers", {}):
+        elif "Academy Research" in self.brain.get("active_timers", {}):
             self.brain = save_brain(active_timers_update={"Academy Research": 0})
 
-        exit_screen, _ = self.capture_state()
-        if self.find_and_tap(exit_screen, "templates/close_btn.png"):
-            time.sleep(0.6)
+        # 3. Cleanly exit Tech Tree + Academy Hall back to City view
+        for _ in range(2):
             exit_screen, _ = self.capture_state()
-        self.find_and_tap(exit_screen, "templates/back_arrow.png")
-        time.sleep(1.0)
+            if self.find_and_tap(exit_screen, "templates/close_btn.png"):
+                time.sleep(0.5)
+                continue
+            if self.find_and_tap(exit_screen, "templates/back_arrow.png"):
+                time.sleep(0.8)
+            else:
+                break
         return research_timer if (research_timer and research_timer > 0) else None
+
+    def choose_next_daily_resource(self) -> dict[str, Any]:
+        """Cycles daily through all 4 resource types: Farm, Logging Camp, Stone Deposit, Iron."""
+        idx = int(getattr(self, "_daily_resource_idx", 0)) % len(DAILY_RESOURCE_TYPES)
+        spec = DAILY_RESOURCE_TYPES[idx]
+        self._daily_resource_idx = (idx + 1) % len(DAILY_RESOURCE_TYPES)
+        return spec
+
+    def _ensure_ungathered_only_checked(
+        self, search_screen: np.ndarray, search_ocr: list[tuple[str, str, int, int]]
+    ) -> bool:
+        """
+        Ensures 'Search Ungathered Targets Only' is checked in the World Resource Search
+        panel so the bot never targets resource tiles occupied by other players.
+        """
+        matches = self.find_all_matches(
+            search_screen, "templates/search_ungathered_only.png", threshold=0.78
+        )
+        if matches:
+            cx, cy = matches[0]
+            # Tap the circular checkbox on the left side of the matched box
+            self.tap(max(10, cx - 120), cy)
+            logger.info("[FARMING] Enabled 'Search Ungathered Targets Only' filter.")
+            time.sleep(0.4)
+            return True
+        return False
 
     def _locate_and_tap_world_target(
         self, target_keywords: list[str], action_word: str
@@ -1875,14 +2721,37 @@ class IKAutomationAgent:
                 panel_ocr, ["Attack"]
             )
         else:
-            engaged = self.tap_text_ocr(panel_ocr, ["Gather"])
+            # Strict Anti-Occupied Guard: NEVER gather/attack a resource tile owned by another player
+            occupied, reason = is_resource_node_occupied(panel_ocr)
+            if occupied:
+                logger.warning(
+                    f"[FARMING SAFETY] Skipping resource node — tile appears occupied or unsafe ({reason})."
+                )
+                self.find_and_tap(panel_screen, "templates/close_btn.png")
+                return False
+            engaged = self.find_and_tap(panel_screen, "templates/gather_btn.png") or self.tap_text_ocr(
+                panel_ocr, ["Gather"]
+            )
 
         if not engaged:
             logger.info(f"[WORLD] '{action_word}' button not found after selecting target; skipping.")
             return False
 
         time.sleep(1.2)
-        _, march_ocr = self.capture_state()
+        march_screen, march_ocr = self.capture_state()
+        if action_word != "Attack" and is_pvp_or_occupied_warning(march_ocr):
+            logger.warning(
+                "[FARMING SAFETY] Aborting gather — PvP / already-occupied warning dialog detected!"
+            )
+            if not self.tap_text_ocr(march_ocr, ["Cancel"]):
+                self.find_and_tap(march_screen, "templates/close_btn.png")
+            return False
+
+        if action_word != "Attack":
+            if self.find_and_tap(march_screen, "templates/gather_confirm_btn.png", threshold=0.78):
+                return True
+            return self.tap_text_ocr(march_ocr, ["Gather", "March", "Deploy", "Send"])
+
         return self.tap_text_ocr(march_ocr, ["March", "Deploy", "Send"])
 
     def choose_world_activity(self, rng_value: float | None = None) -> str:
@@ -1983,14 +2852,16 @@ class IKAutomationAgent:
 
         if self.find_and_tap(world_screen, "templates/search_btn.png"):
             time.sleep(1.2)
-            _, search_ocr = self.capture_state()
+            search_screen, search_ocr = self.capture_state()
             do_gnome_hunt = self.choose_world_activity() == "gnome"
 
             if do_gnome_hunt and self.tap_text_ocr(search_ocr, ["Gnome", "Gnomes"], "world_search_panel"):
                 logger.info("[WORLD] Searching for Gnome camp...")
                 time.sleep(0.8)
-                _, btn_ocr = self.capture_state()
-                if self.tap_text_ocr(btn_ocr, ["Search"], "world_search_panel"):
+                btn_screen, btn_ocr = self.capture_state()
+                if self.find_and_tap(btn_screen, "templates/world_search_confirm_btn.png") or self.tap_text_ocr(
+                    btn_ocr, ["Search"], "world_search_panel"
+                ):
                     time.sleep(2.0)
                     t_march_start = time.monotonic()
                     march_act_id = self._telemetry_log_action("march", target="Gnome Hunting", params={"activity": "gnome"})
@@ -2009,33 +2880,45 @@ class IKAutomationAgent:
                         logger.info("[GNOME HUNT] Dispatched march to attack Gnome!")
                         time.sleep(1.0)
             else:
-                resource_choice = random.choice(["Wood", "Stone", "Iron", "Food"])
-                logger.info(f"[WORLD] Searching for {resource_choice} node...")
-                if self.tap_text_ocr(search_ocr, [resource_choice], "world_search_panel"):
+                res_spec = self.choose_next_daily_resource()
+                resource_label = res_spec["name"]
+                logger.info(
+                    f"[WORLD] Searching for ungathered {resource_label} ({res_spec['resource']}) node..."
+                )
+                self._ensure_ungathered_only_checked(search_screen, search_ocr)
+                search_screen, search_ocr = self.capture_state()
+                selected_res = self.find_and_tap(search_screen, res_spec["template"]) or self.tap_text_ocr(
+                    search_ocr, res_spec["ocr"], "world_search_panel"
+                )
+                if selected_res:
                     time.sleep(0.8)
-                    _, btn_ocr = self.capture_state()
-                    if self.tap_text_ocr(btn_ocr, ["Search"], "world_search_panel"):
+                    btn_screen, btn_ocr = self.capture_state()
+                    if self.find_and_tap(btn_screen, "templates/world_search_confirm_btn.png") or self.tap_text_ocr(
+                        btn_ocr, ["Search"], "world_search_panel"
+                    ):
                         time.sleep(2.0)
-                        node_keywords = [resource_choice, "Farm", "Sawmill", "Quarry", "Mine", "Lv"]
+                        node_keywords = list(res_spec["ocr"]) + ["Farm", "Logging", "Stone", "Iron", "Lv"]
                         t_march_start = time.monotonic()
                         march_act_id = self._telemetry_log_action(
                             "march",
-                            target=resource_choice,
-                            params={"activity": "resource", "resource": resource_choice},
+                            target=resource_label,
+                            params={"activity": "resource", "resource": res_spec["resource"]},
                         )
                         march_sent = self._locate_and_tap_world_target(node_keywords, "Gather")
                         self._telemetry_log_outcome(
                             march_act_id,
                             bool(march_sent),
                             time.monotonic() - t_march_start,
-                            f"gather_{resource_choice.lower()}" if march_sent else "target_or_march_not_found",
+                            f"gather_{res_spec['resource'].lower()}" if march_sent else "target_or_march_not_found",
                         )
                         if march_sent:
                             self.brain = save_brain(
                                 task_deltas={"Resource Gathering": 0.5},
                                 stat_deltas={"resources_farmed": 1},
                             )
-                            logger.info(f"[FARMING] Dispatched march to gather {resource_choice}!")
+                            logger.info(
+                                f"[FARMING] Dispatched march to gather ungathered {resource_label}!"
+                            )
                             time.sleep(1.0)
 
         time.sleep(1.0)
