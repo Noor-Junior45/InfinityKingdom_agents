@@ -1,4 +1,5 @@
 import ast
+import importlib.util
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import threading
 import time
 import types
 import unittest
+from typing import Any
 from unittest import mock
 
 import app
@@ -452,9 +454,7 @@ class TestPureHelpers(unittest.TestCase):
 
     def test_frozen_meipass_and_appdata_resolution(self):
         extra_mods = {}
-        try:
-            import psutil  # noqa: F401
-        except ImportError:
+        if importlib.util.find_spec("psutil") is None:
             extra_mods["psutil"] = types.SimpleNamespace(pid_exists=lambda _pid: True)
 
         with mock.patch.dict(sys.modules, extra_mods):
@@ -598,9 +598,7 @@ class TestPureHelpers(unittest.TestCase):
 
     def test_brain_lock_active_timers_and_learned_events_whitelist_and_speedup(self):
         extra_mods = {}
-        try:
-            import psutil  # noqa: F401
-        except ImportError:
+        if importlib.util.find_spec("psutil") is None:
             extra_mods["psutil"] = types.SimpleNamespace(pid_exists=lambda _pid: True)
 
         with mock.patch.dict(sys.modules, extra_mods):
@@ -651,7 +649,8 @@ class TestPureHelpers(unittest.TestCase):
 
         self.assertEqual(app.classify_log_line("2026-12-13 10:00:00 [ERROR] Boom"), "error")
         self.assertEqual(app.classify_log_line("2026-12-13 10:00:00 [WARNING] Slow"), "warning")
-        self.assertEqual(app.classify_log_line("[LEARNED BUILDING] 'Wall' -> 9.0"), "success")
+        self.assertEqual(app.classify_log_line("[LEARNED BUILDING] 'Wall' -> 9.0"), "learned")
+        self.assertEqual(app.classify_log_line("[LEARNED] You upgraded Wall. Priority is now 9.0."), "learned")
         self.assertEqual(app.classify_log_line("[ADB] Connecting..."), "system")
 
         entries = [
@@ -659,9 +658,10 @@ class TestPureHelpers(unittest.TestCase):
             ("line2", "warning"),
             ("line3", "error"),
             ("line4", "success"),
+            ("line5", "learned"),
         ]
-        self.assertEqual(len(app.filter_log_lines(entries, "all")), 4)
-        self.assertEqual(len(app.filter_log_lines(entries, "info")), 2)
+        self.assertEqual(len(app.filter_log_lines(entries, "all")), 5)
+        self.assertEqual(len(app.filter_log_lines(entries, "info")), 3)
         self.assertEqual(len(app.filter_log_lines(entries, "error")), 1)
 
     def test_launcher_config_roundtrip_and_desktop_shortcut_linux(self):
@@ -841,6 +841,129 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(idle_rows[15]["rank"], 16)
 
     def _missing_runtime_module_stubs(self):
+        class _StubChannel:
+            def __init__(self, img, ch: int):
+                self._img = img
+                self._ch = ch
+
+            def mean(self) -> float:
+                h, w = self._img.shape[0], self._img.shape[1]
+                total = h * w
+                if total <= 0:
+                    return 0.0
+                if not self._img._rects:
+                    return 0.0
+                acc = 0.0
+                for y1, y2, x1, x2, bgr in self._img._rects:
+                    ry1, ry2 = max(0, y1), min(h, y2)
+                    rx1, rx2 = max(0, x1), min(w, x2)
+                    if ry2 > ry1 and rx2 > rx1:
+                        acc += (ry2 - ry1) * (rx2 - rx1) * float(bgr[self._ch])
+                return acc / float(total)
+
+        class _StubRow:
+            def __init__(self, img, y: int):
+                self._img = img
+                self._y = y
+
+            def __len__(self) -> int:
+                return self._img.shape[1]
+
+            def __getitem__(self, x: int):
+                for y1, y2, x1, x2, bgr in reversed(self._img._rects):
+                    if y1 <= self._y < y2 and x1 <= x < x2:
+                        return bgr
+                return (0, 0, 0)
+
+        class _StubImage:
+            def __init__(self, shape, rects=None):
+                self.shape = tuple(int(v) for v in shape)
+                self.size = 1
+                for v in self.shape:
+                    self.size *= v
+                self._rects = list(rects) if rects else []
+
+            def __len__(self) -> int:
+                return self.shape[0]
+
+            def copy(self):
+                return _StubImage(self.shape, self._rects)
+
+            def __setitem__(self, key, val):
+                if isinstance(key, tuple) and len(key) == 2:
+                    ys, xs = key
+                    y1 = 0 if ys.start is None else max(0, int(ys.start))
+                    y2 = self.shape[0] if ys.stop is None else min(self.shape[0], int(ys.stop))
+                    x1 = 0 if xs.start is None else max(0, int(xs.start))
+                    x2 = self.shape[1] if xs.stop is None else min(self.shape[1], int(xs.stop))
+                    if isinstance(val, (tuple, list)) and len(val) >= 3:
+                        bgr = (int(val[0]), int(val[1]), int(val[2]))
+                    else:
+                        v = int(val)
+                        bgr = (v, v, v)
+                    if y2 > y1 and x2 > x1:
+                        self._rects.append((y1, y2, x1, x2, bgr))
+
+            def __getitem__(self, key):
+                if isinstance(key, int):
+                    return _StubRow(self, key)
+                if isinstance(key, tuple) and len(key) == 2:
+                    ys, xs = key
+                    y1 = 0 if ys.start is None else max(0, int(ys.start))
+                    y2 = self.shape[0] if ys.stop is None else min(self.shape[0], int(ys.stop))
+                    x1 = 0 if xs.start is None else max(0, int(xs.start))
+                    x2 = self.shape[1] if xs.stop is None else min(self.shape[1], int(xs.stop))
+                    sub_rects = []
+                    for ry1, ry2, rx1, rx2, bgr in self._rects:
+                        oy1, oy2 = max(y1, ry1), min(y2, ry2)
+                        ox1, ox2 = max(x1, rx1), min(x2, rx2)
+                        if oy2 > oy1 and ox2 > ox1:
+                            sub_rects.append((oy1 - y1, oy2 - y1, ox1 - x1, ox2 - x1, bgr))
+                    c = self.shape[2] if len(self.shape) > 2 else 1
+                    return _StubImage((max(0, y2 - y1), max(0, x2 - x1), c), sub_rects)
+                if isinstance(key, tuple) and len(key) == 3:
+                    return _StubChannel(self, int(key[2]))
+                raise KeyError(key)
+
+        def _stub_imread(path, _flag=1):
+            try:
+                with open(path, "rb") as fh:
+                    hdr = fh.read(24)
+                if len(hdr) >= 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n":
+                    w = int.from_bytes(hdr[16:20], "big")
+                    h = int.from_bytes(hdr[20:24], "big")
+                    return _StubImage((h, w, 3))
+            except OSError:
+                return None
+            return None
+
+        def _stub_imwrite(path, _img, *_args):
+            with open(path, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            return True
+
+        class _StubBytes(bytes):
+            @property
+            def size(self) -> int:
+                return len(self)
+
+        def _stub_fromfile(path, dtype=None):
+            with open(path, "rb") as fh:
+                return _StubBytes(fh.read())
+
+        def _stub_imdecode(buf, flag=1):
+            if isinstance(buf, (bytes, bytearray)) and len(buf) >= 24 and buf[:8] == b"\x89PNG\r\n\x1a\n":
+                w = int.from_bytes(buf[16:20], "big")
+                h = int.from_bytes(buf[20:24], "big")
+                return _StubImage((h, w, 3))
+            return buf
+
+        def _stub_resize(img, sz, *_a, **_kw):
+            if hasattr(img, "shape"):
+                c = img.shape[2] if len(img.shape) > 2 else 1
+                return _StubImage((int(sz[1]), int(sz[0]), c))
+            return img
+
         extra_mods = {}
         for mod_name in ("cv2", "numpy", "ppadb", "ppadb.client", "rapidocr_onnxruntime", "psutil"):
             if mod_name not in sys.modules:
@@ -855,14 +978,35 @@ class TestPureHelpers(unittest.TestCase):
                         extra_mods[mod_name] = types.SimpleNamespace(pid_exists=lambda _pid: True)
                     elif mod_name == "numpy":
                         extra_mods[mod_name] = types.SimpleNamespace(
-                            ndarray=object,
+                            ndarray=_StubImage,
                             uint8=int,
-                            frombuffer=lambda buf, dtype=None: buf,
+                            int16=int,
+                            frombuffer=lambda buf, dtype=None: _StubBytes(buf) if isinstance(buf, (bytes, bytearray)) else buf,
+                            fromfile=_stub_fromfile,
+                            zeros=lambda shape, dtype=None: _StubImage(shape),
                         )
                     elif mod_name == "cv2":
                         extra_mods[mod_name] = types.SimpleNamespace(
                             IMREAD_COLOR=1,
-                            imdecode=lambda buf, flag=1: buf,
+                            IMWRITE_JPEG_QUALITY=1,
+                            FONT_HERSHEY_SIMPLEX=0,
+                            LINE_AA=16,
+                            MARKER_CROSS=0,
+                            MARKER_DIAMOND=3,
+                            TM_CCOEFF_NORMED=5,
+                            COLOR_BGR2GRAY=6,
+                            imdecode=_stub_imdecode,
+                            imencode=lambda _ext, _img, *_a, **_kw: (True, b"\xff\xd8\xff\xd9"),
+                            imread=_stub_imread,
+                            imwrite=_stub_imwrite,
+                            resize=_stub_resize,
+                            cvtColor=lambda img, *_a, **_kw: img,
+                            circle=lambda img, *_a, **_kw: img,
+                            putText=lambda img, *_a, **_kw: img,
+                            drawMarker=lambda img, *_a, **_kw: img,
+                            rectangle=lambda img, *_a, **_kw: img,
+                            matchTemplate=lambda _s, _t, _m=5: [[0.0]],
+                            minMaxLoc=lambda _res: (0.0, 0.0, (0, 0), (0, 0)),
                         )
                     else:
                         extra_mods[mod_name] = types.SimpleNamespace()
@@ -1174,9 +1318,7 @@ class TestPureHelpers(unittest.TestCase):
 
     def test_brain_lock_vision_pruning_cooldown_clear_and_decay(self):
         extra_mods = {}
-        try:
-            import psutil  # noqa: F401
-        except ImportError:
+        if importlib.util.find_spec("psutil") is None:
             extra_mods["psutil"] = types.SimpleNamespace(pid_exists=lambda _pid: True)
 
         with mock.patch.dict(sys.modules, extra_mods):
@@ -1402,45 +1544,47 @@ class TestPureHelpers(unittest.TestCase):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import test_agent as ta
+            import cv2 as _cv2
             import numpy as _np
 
-            tpl_rep = ta.audit_templates()
-            self.assertGreaterEqual(tpl_rep["total"], 15)
-            self.assertEqual(tpl_rep["missing_refs"], [])
+            with mock.patch.object(ta, "cv2", ta.cv2 or _cv2), mock.patch.object(ta, "np", ta.np or _np):
+                tpl_rep = ta.audit_templates()
+                self.assertGreaterEqual(tpl_rep["total"], 15)
+                self.assertEqual(tpl_rep["missing_refs"], [])
 
-            brain_rep = ta.audit_brain_integrity()
-            self.assertTrue(brain_rep["ok"])
+                brain_rep = ta.audit_brain_integrity()
+                self.assertTrue(brain_rep["ok"])
 
-            class _FakeProbeDev:
-                serial = "127.0.0.1:5555"
+                class _FakeProbeDev:
+                    serial = "127.0.0.1:5555"
 
-                def shell(self, cmd):
-                    if "wm size" in cmd:
-                        return "Physical size: 1920x1080"
-                    return "mCurrentFocus=Window{com.gtarcade.ioe.global}"
+                    def shell(self, cmd):
+                        if "wm size" in cmd:
+                            return "Physical size: 1920x1080"
+                        return "mCurrentFocus=Window{com.gtarcade.ioe.global}"
 
-                def screencap(self):
-                    return b"fake_png"
+                    def screencap(self):
+                        return b"fake_png"
 
-            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
-            frame[392:408, 600:950] = (0, 220, 0)  # Green progress line
-            ocr_box = [[580, 388], [720, 388], [720, 412], [580, 412]]
-            b_box = [[180, 388], [320, 388], [320, 412], [180, 412]]
-            fake_ocr = lambda _scr: ([(b_box, "Castle", 0.96), (ocr_box, "00:12:30", 0.95)], None)
+                frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+                frame[392:408, 600:950] = (0, 220, 0)  # Green progress line
+                ocr_box = [[580, 388], [720, 388], [720, 412], [580, 412]]
+                b_box = [[180, 388], [320, 388], [320, 412], [180, 412]]
+                fake_ocr = lambda _scr: ([(b_box, "Castle", 0.96), (ocr_box, "00:12:30", 0.95)], None)
 
-            with tempfile.TemporaryDirectory() as tmpdir:
-                with mock.patch.object(ta.cv2, "imdecode", return_value=frame):
-                    probe = ta.run_live_screen_probe(
-                        save_overlay=True,
-                        device=_FakeProbeDev(),
-                        ocr=fake_ocr,
-                        out_dir=tmpdir,
-                    )
-                self.assertTrue(probe["ok"])
-                self.assertTrue(probe["in_foreground"])
-                self.assertIn("Castle", probe["detected_buildings"])
-                self.assertIn(750, probe["green_timers_sec"])
-                self.assertTrue(os.path.exists(probe["overlay_path"]))
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    with mock.patch.object(ta.cv2, "imdecode", return_value=frame):
+                        probe = ta.run_live_screen_probe(
+                            save_overlay=True,
+                            device=_FakeProbeDev(),
+                            ocr=fake_ocr,
+                            out_dir=tmpdir,
+                        )
+                    self.assertTrue(probe["ok"])
+                    self.assertTrue(probe["in_foreground"])
+                    self.assertIn("Castle", probe["detected_buildings"])
+                    self.assertIn(750, probe["green_timers_sec"])
+                    self.assertTrue(os.path.exists(probe["overlay_path"]))
 
         self.assertEqual(app.classify_log_line("[TESTER] Brain (PASS): 15 buildings"), "success")
         self.assertEqual(app.classify_log_line("[TESTER] Brain (FAIL): bad score"), "error")
@@ -1585,7 +1729,6 @@ class TestPureHelpers(unittest.TestCase):
     def test_auto_photos_naming_format_50_day_cap_dup_guard_no_delete_and_size_warn(self):
         """Tests folder creation, HH-MM-SS_<reason>.jpg naming, 960x540 q70, 50/day cap, 60s aHash dedup, zero deletions, 5GB warning, and error resilience."""
         import logging
-        import shutil
 
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
@@ -2079,15 +2222,15 @@ class TestPureHelpers(unittest.TestCase):
             s_capped, val_c, src_c = gs.compute_wakeup_sleep(next_builder_timer=950, next_queue_timer=1400)
             self.assertEqual((s_capped, val_c, src_c), (600.0, 950, "builder"))
 
-            # 4. bot.py run() logs "paused: user active" and sleeps 30s without touching ADB when active
+            # 4. bot.py run() pauses when user is playing and sleeps 5s without touching ADB
             agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
-            with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(True, 42.0)), mock.patch.object(
+            with mock.patch.object(bot, "should_pause_for_human_play", return_value=(True, "human_tap")), mock.patch.object(
                 agent, "ensure_game_foreground"
             ) as mock_fg, mock.patch("time.sleep", side_effect=KeyboardInterrupt) as mock_sleep:
                 with self.assertLogs("IKAgent", level="INFO") as cm:
                     agent.run()
-            self.assertTrue(any("paused: user active" in msg for msg in cm.output))
-            mock_sleep.assert_called_once_with(30)
+            self.assertTrue(any("[PAUSED] You are playing - bot stepped aside." in msg for msg in cm.output))
+            mock_sleep.assert_called_once_with(5)
             mock_fg.assert_not_called()
 
 
@@ -2143,16 +2286,32 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertIsNone(b_timer)
 
                     # Exercise instrumented research
-                    res_calls = {"n": 0}
-                    def _res_find(_s, tpl):
-                        res_calls["n"] += 1
-                        return True if res_calls["n"] <= 2 else False
+                    res_frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+                    res_frame[240:420, 650:960] = (30, 190, 220)
+                    def _res_find(_s, tpl, threshold=0.82):
+                        return any(
+                            k in tpl
+                            for k in (
+                                "academy_research_bubble",
+                                "research_banner_production",
+                                "research_btn_label",
+                            )
+                        )
+                    def _res_all(_s, tpl, threshold=0.82):
+                        return [(840, 320)] if "research_open_arrow" in tpl else []
+                    res_ocr = [
+                        ("Farm Extension", "Farm Extension", 920, 320),
+                        ("0/10", "0/10", 900, 365),
+                        ("Research", "Research", 1200, 820),
+                    ]
                     with mock.patch.object(agent, "find_and_tap", side_effect=_res_find), mock.patch.object(
-                        agent, "capture_state", return_value=(frame, [("Research", "Research", 1600, 500)])
-                    ), mock.patch.object(agent, "find_all_matches", return_value=[]), mock.patch.object(
+                        agent, "capture_state", return_value=(res_frame, res_ocr)
+                    ), mock.patch.object(agent, "find_all_matches", side_effect=_res_all), mock.patch.object(
                         agent, "extract_active_screen_timers", side_effect=[[], [95]]
-                    ), mock.patch.object(agent, "tap_text_ocr", return_value=False):
-                        r_timer = agent.check_academy_research(frame)
+                    ), mock.patch.object(agent, "tap_text_ocr", return_value=False), mock.patch.object(
+                        agent, "tap"
+                    ):
+                        r_timer = agent.check_academy_research(res_frame)
                     self.assertEqual(r_timer, 95)
 
                     # Exercise instrumented train & heal
@@ -2179,7 +2338,13 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertEqual(m_timer, 45)
 
                     # Exercise instrumented march
-                    with mock.patch.object(agent, "find_and_tap", side_effect=[True, False, True, False, True]), mock.patch.object(
+                    with mock.patch.object(
+                        agent,
+                        "find_and_tap",
+                        side_effect=lambda _s, tpl, *_a, **_kw: any(
+                            k in tpl for k in ("world_btn", "search_btn", "world_search_confirm_btn", "city_btn")
+                        ),
+                    ), mock.patch.object(
                         agent, "choose_world_activity", return_value="gnome"
                     ), mock.patch.object(agent, "tap_text_ocr", return_value=True), mock.patch.object(
                         agent, "_locate_and_tap_world_target", return_value=True
@@ -2274,18 +2439,20 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertEqual(rows[-2], ("human", "upgrade:Castle", "builders", 1))
                     self.assertEqual(rows[-1], ("human", "upgrade:Wall", "builders", 0))
 
-    def test_shadow_rolling_50_stats_and_autonomy_gating(self):
+    def test_informational_agreement_stats_and_no_autonomy_gating(self):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
+            import bot
             import brain_lock
             import game_state as gs
 
-            # Gate unit checks
-            self.assertFalse(brain_lock.can_promote_to_auto(29, 100.0))
-            self.assertFalse(brain_lock.can_promote_to_auto(35, 79.9))
-            self.assertTrue(brain_lock.can_promote_to_auto(30, 80.0))
-            self.assertEqual(brain_lock.compute_autonomy_level(29, 100.0, "shadow", manual_override=False), "shadow")
-            self.assertEqual(brain_lock.compute_autonomy_level(10, 20.0, "auto", manual_override=True), "auto")
+            # Autonomy gating functions & keys are removed completely
+            self.assertFalse(hasattr(brain_lock, "can_promote_to_auto"))
+            self.assertFalse(hasattr(brain_lock, "compute_autonomy_level"))
+            self.assertFalse(hasattr(brain_lock, "set_manual_autonomy_level"))
+            self.assertFalse(hasattr(brain_lock, "sync_autonomy_from_shadow_stats"))
+            self.assertFalse(hasattr(bot, "should_skip_decision_type"))
+            self.assertFalse(hasattr(bot, "get_decision_type_autonomy"))
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 db_path = os.path.join(tmpdir, "game_state.db")
@@ -2298,70 +2465,32 @@ class TestPureHelpers(unittest.TestCase):
                     brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
                 ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
                     brain = brain_lock.load_brain()
-                    self.assertEqual(brain["autonomy_level"]["builders"], "shadow")
+                    self.assertNotIn("autonomy_level", brain)
+                    self.assertNotIn("autonomy_manual_overrides", brain)
                     t0 = 1_750_000_000.0
                     gs.record_shadow_prediction(brain, now=t0)
 
-                    # 20 initial mismatches -> rolling agreement 0% -> remains 'shadow'
-                    for i in range(20):
+                    # Informational agreement stats still accumulate in SQLite without writing autonomy keys
+                    for i in range(10):
                         gs.record_human_action_and_compare("upgrade:Wall", target="Wall", timestamp=t0 + 1 + i)
-                    st1 = gs.get_decision_type_stats("builders")
-                    self.assertEqual(st1["total"], 20)
-                    self.assertEqual(st1["matches"], 0)
-                    self.assertEqual(st1["rolling_agreement_pct"], 0.0)
-                    self.assertEqual(brain_lock.load_brain()["autonomy_level"]["builders"], "shadow")
+                    for i in range(10):
+                        gs.record_human_action_and_compare("upgrade:Castle", target="Castle", timestamp=t0 + 20 + i)
+                    st = gs.get_decision_type_stats("builders")
+                    self.assertEqual(st["total"], 20)
+                    self.assertEqual(st["matches"], 10)
+                    self.assertEqual(st["rolling_agreement_pct"], 50.0)
+                    reloaded = brain_lock.load_brain()
+                    self.assertNotIn("autonomy_level", reloaded)
+                    self.assertNotIn("autonomy_manual_overrides", reloaded)
 
-                    # Next 50 samples: 45 matches + 5 mismatches -> total=70, matches=45, rolling_50 = 90.0% -> promotes to 'auto'
-                    for i in range(45):
-                        gs.record_human_action_and_compare("upgrade:Castle", target="Castle", timestamp=t0 + 30 + i)
-                    for i in range(5):
-                        gs.record_human_action_and_compare("upgrade:Wall", target="Wall", timestamp=t0 + 80 + i)
-
-                    st2 = gs.get_decision_type_stats("builders")
-                    self.assertEqual(st2["total"], 70)
-                    self.assertEqual(st2["matches"], 45)
-                    self.assertEqual(st2["rolling_agreement_pct"], 90.0)
-                    self.assertEqual(brain_lock.load_brain()["autonomy_level"]["builders"], "auto")
-
-                    # Manual UI override to 'suggest' persists even though rolling stats are 90%
-                    updated = brain_lock.set_manual_autonomy_level("builders", "suggest")
-                    self.assertEqual(updated["autonomy_level"]["builders"], "suggest")
-                    self.assertTrue(updated["autonomy_manual_overrides"].get("builders"))
-                    synced = brain_lock.sync_autonomy_from_shadow_stats(gs.get_decision_type_stats())
-                    self.assertEqual(synced["autonomy_level"]["builders"], "suggest")
-
-    def test_bot_skips_shadow_mode_decision_types_and_logs_reason(self):
-        extra_mods = self._missing_runtime_module_stubs()
-        with mock.patch.dict(sys.modules, extra_mods):
-            import bot
-            import brain_lock
-            import game_state as gs
-            import numpy as _np
-
-            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
-            with tempfile.TemporaryDirectory() as tmpdir:
-                db_path = os.path.join(tmpdir, "game_state.db")
-                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
-                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
-                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
-                with mock.patch.object(gs, "DATA_DIR", tmpdir), mock.patch.object(
-                    gs, "DB_FILE", db_path
-                ), mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
-                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
-                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
-                    brain_lock.save_brain(
-                        autonomy_level_update={
-                            "builders": "shadow",
-                            "troops": "auto",
-                            "research": "suggest",
-                            "world": "shadow",
-                        }
-                    )
+                    # bot.run() executes ALL 4 stages unconditionally (never skips by autonomy)
+                    fake_frame = object()
                     agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
                     agent.screen_w = 1920
                     agent.screen_h = 1080
                     agent.debug = False
                     agent.use_vision = False
+                    agent.use_ollama_planner = False
                     agent.vision_model = "moondream"
                     agent.template_cache = {}
                     agent._cycle_matched_templates = {}
@@ -2370,39 +2499,36 @@ class TestPureHelpers(unittest.TestCase):
                     agent.last_game_state = None
                     agent.consecutive_idle_cycles = 0
                     agent.any_template_matched_this_cycle = False
-                    agent.brain = brain_lock.load_brain()
+                    agent.brain = reloaded
 
-                    with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(False, 999.0)), mock.patch.object(
+                    def _mark_cycle_ok(*_a, **_kw):
+                        agent.any_template_matched_this_cycle = True
+
+                    with mock.patch.object(bot, "should_pause_for_human_play", return_value=(False, "human_idle")), mock.patch.object(
                         agent, "ensure_game_foreground", return_value=True
                     ), mock.patch.object(
-                        agent, "capture_state", return_value=(frame, [("Castle", "Castle", 260, 400)])
+                        agent, "capture_state", return_value=(fake_frame, [("Castle", "Castle", 260, 400)])
                     ), mock.patch.object(
                         agent, "clear_popups"
                     ), mock.patch.object(
-                        agent, "check_city_claims"
+                        agent, "check_city_claims", side_effect=_mark_cycle_ok
                     ), mock.patch.object(
-                        agent, "check_buildings"
+                        agent, "check_buildings", return_value=60
                     ) as m_bld, mock.patch.object(
                         agent, "check_military_and_hospital", return_value=120
                     ) as m_mil, mock.patch.object(
                         agent, "check_academy_research", return_value=180
                     ) as m_res, mock.patch.object(
-                        agent, "farm_world_and_gnomes"
+                        agent, "farm_world_and_gnomes", return_value=90
                     ) as m_wld, mock.patch.object(
                         agent, "recover_to_city"
-                    ) as m_rec, mock.patch("time.sleep", side_effect=KeyboardInterrupt):
-                        with self.assertLogs("IKAgent", level="INFO") as cm:
-                            agent.run()
+                    ), mock.patch("time.sleep", side_effect=KeyboardInterrupt):
+                        agent.run()
 
-                    m_bld.assert_not_called()
-                    m_wld.assert_not_called()
+                    m_bld.assert_called_once()
                     m_mil.assert_called_once()
                     m_res.assert_called_once()
-                    m_rec.assert_not_called()
-                    joined = "\n".join(cm.output)
-                    self.assertIn("[SHADOW SKIP] Skipping 'builders'", joined)
-                    self.assertIn("[SHADOW SKIP] Skipping 'world'", joined)
-                    self.assertIn("[SUGGEST] 'research'", joined)
+                    m_wld.assert_called_once()
 
 
     def test_planner_enumerate_prompt_validate_and_mocked_http_server(self):
@@ -2410,7 +2536,6 @@ class TestPureHelpers(unittest.TestCase):
         import sqlite3
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
-            import brain_lock
             import game_state as gs
             import planner
 
@@ -2587,7 +2712,7 @@ class TestPureHelpers(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_bot_ollama_planner_toggle_and_autonomy_gating(self):
+    def test_bot_ollama_planner_toggle_passes_all_legal_actions(self):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import bot
@@ -2612,12 +2737,6 @@ class TestPureHelpers(unittest.TestCase):
                 "prerequisites": {},
                 "cooldowns": {},
                 "active_timers": {},
-                "autonomy_level": {
-                    "builders": "shadow",
-                    "troops": "auto",
-                    "research": "auto",
-                    "world": "suggest",
-                },
             }
             st = gs.GameState(
                 builder_slots=[{"idle": True, "seconds_left": 0}],
@@ -2633,20 +2752,19 @@ class TestPureHelpers(unittest.TestCase):
             self.assertIsNone(dec)
             self.assertEqual(plan[0], "city_claims")
 
-            # 2. Toggle ON -> filters out 'shadow' builders and promotes planner's chosen world stage
+            # 2. Toggle ON -> passes ALL legal actions (including builders) and promotes planner's chosen world stage
             agent.use_ollama_planner = True
             with mock.patch.object(
                 bot,
                 "plan_next_action",
                 return_value={"chosen": "gnome_hunt", "chosen_type": "world", "chosen_target": "Gnome Hunting", "reason": "AP full", "confidence": 0.9, "fallback_used": False},
             ) as mock_plan:
-                with self.assertLogs("IKAgent", level="INFO") as cm:
-                    plan2, dec2 = agent.select_planner_stage_order(st, base_plan=["city_claims", "buildings", "military", "research", "world"])
+                plan2, dec2 = agent.select_planner_stage_order(st, base_plan=["city_claims", "buildings", "military", "research", "world"])
             passed_legal = mock_plan.call_args.kwargs["legal_actions"]
-            self.assertTrue(all(a["type"] != "builders" for a in passed_legal))
+            self.assertTrue(any(a["type"] == "builders" for a in passed_legal))
             self.assertEqual(plan2[:2], ["city_claims", "world"])
             self.assertEqual(agent.choose_world_activity(), "gnome")
-            self.assertTrue(any("[SUGGEST] Ollama planner recommends gnome_hunt" in m for m in cm.output))
+            self.assertEqual(dec2["chosen"], "gnome_hunt")
 
 
     def test_memory_playbook_decay_pruning_pinned_and_merge(self):
@@ -2895,7 +3013,7 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertEqual(b1["building_scores"]["Castle"], 10.0)
                     self.assertEqual(b1["building_scores"]["Farm"], -5.0)
 
-    def test_brain_snapshot_pruning_14_and_rollback(self):
+    def test_brain_snapshot_keeps_all_versions_and_rollback(self):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import brain_lock
@@ -2918,10 +3036,10 @@ class TestPureHelpers(unittest.TestCase):
                         created_names.append(name)
 
                     versions = brain_lock.list_brain_versions()
-                    # Keeps only the newest 14 snapshots
-                    self.assertEqual(len(versions), 14)
-                    self.assertNotIn(created_names[0], versions)
-                    self.assertNotIn(created_names[3], versions)
+                    # Keeps EVERY snapshot — never prunes old backups
+                    self.assertEqual(len(versions), 18)
+                    self.assertIn(created_names[0], versions)
+                    self.assertIn(created_names[3], versions)
                     self.assertIn(created_names[-1], versions)
 
                     # Mutate Castle priority and rollback to snapshot v4 (created_names[4])
@@ -3004,112 +3122,63 @@ class TestPureHelpers(unittest.TestCase):
                     )
 
 
-    def test_reliability_modes_auto_switch_and_watch_together_execution(self):
+    def test_reliability_config_strips_legacy_mode_keys_and_preserves_settings(self):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
-            import bot
-            import brain_lock
             import reliability as rel
+
+            self.assertFalse(hasattr(rel, "OPERATION_MODES"))
+            self.assertFalse(hasattr(rel, "resolve_operation_mode"))
+            self.assertFalse(hasattr(rel, "sanitize_operation_mode"))
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 cfg_path = os.path.join(tmpdir, "launcher_config.json")
-                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
-                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
-                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
-                with mock.patch.object(rel, "DATA_DIR", tmpdir), mock.patch.object(
-                    brain_lock, "BRAIN_FILE", tmp_brain
-                ), mock.patch.object(
-                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
-                ), mock.patch.object(
-                    brain_lock, "LOCK_FILE", tmp_lock
-                ):
-                    import shutil
-                    shutil.copyfile(os.path.join(app.BASE_DIR, "agent_brain.default.json"), tmp_default)
-                    brain_lock.reset_brain()
-
-                    # Save 'away' mode + auto switch enabled
-                    app.save_launcher_config(
-                        {
-                            "mode": "away",
-                            "auto_mode_switch": True,
-                            "pause_on_user_active": True,
-                            "server_timezone": "UTC+2",
-                            "server_reset_hour": 4,
-                            "hourly_action_cap": 25,
-                            "stop_on_repeated_failure": True,
-                            "max_failed_recoveries": 3,
-                            "telegram_enabled": True,
-                            "telegram_bot_token": "tg-secret",
-                            "telegram_chat_id": "12345",
-                            "discord_enabled": True,
-                            "discord_webhook_url": "https://discord.example/hook",
-                        },
-                        cfg_path,
-                    )
+                with mock.patch.object(rel, "DATA_DIR", tmpdir):
+                    # Legacy mode keys in an existing config are silently ignored and stripped on save
+                    with open(cfg_path, "w", encoding="utf-8") as f:
+                        json.dump(
+                            {
+                                "mode": "watch",
+                                "auto_restore_mode": "away",
+                                "auto_mode_switch": True,
+                                "server_timezone": "UTC+2",
+                                "server_reset_hour": 4,
+                                "hourly_action_cap": 25,
+                                "stop_on_repeated_failure": True,
+                                "max_failed_recoveries": 3,
+                            },
+                            f,
+                        )
                     loaded = app.load_launcher_config(cfg_path)
-                    self.assertEqual(loaded["mode"], "away")
+                    for legacy_key in ("mode", "auto_restore_mode", "auto_mode_switch"):
+                        self.assertNotIn(legacy_key, loaded)
                     self.assertEqual(loaded["server_timezone"], "UTC+2")
                     self.assertEqual(loaded["server_reset_hour"], 4)
                     self.assertEqual(loaded["hourly_action_cap"], 25)
                     self.assertEqual(loaded["max_failed_recoveries"], 3)
 
-                    # User active within 10m (<600s) switches 'away' -> 'together'
-                    m1 = rel.resolve_operation_mode(config_path=cfg_path, idle_seconds=90.0)
-                    self.assertEqual(m1["mode"], "together")
-                    self.assertTrue(m1["switched"])
-                    self.assertFalse(m1["allow_taps"])
-                    self.assertEqual(app.load_launcher_config(cfg_path)["mode"], "together")
+                    rcfg = rel.read_reliability_config(cfg_path)
+                    for legacy_key in ("mode", "auto_restore_mode", "auto_mode_switch"):
+                        self.assertNotIn(legacy_key, rcfg)
+                    self.assertEqual(rcfg["hourly_action_cap"], 25)
 
-                    # User idle >=10m (>=600s) switches automatically back to 'away'
-                    m2 = rel.resolve_operation_mode(config_path=cfg_path, idle_seconds=650.0)
-                    self.assertEqual(m2["mode"], "away")
-                    self.assertTrue(m2["switched"])
-                    self.assertTrue(m2["allow_taps"])
-                    self.assertEqual(app.load_launcher_config(cfg_path)["mode"], "away")
-
-                    # 'watch' mode stays learn-only even when user is idle (never taps)
-                    app.save_launcher_config({"mode": "watch", "auto_restore_mode": ""}, cfg_path)
-                    m_watch = rel.resolve_operation_mode(config_path=cfg_path, idle_seconds=900.0)
-                    self.assertEqual(m_watch["mode"], "watch")
-                    self.assertFalse(m_watch["switched"])
-                    self.assertTrue(m_watch["learn_only"])
-                    self.assertFalse(m_watch["allow_taps"])
-
-                    # bot.run() in 'watch' mode never calls ensure_game_foreground and sleeps 30s
-                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
-                    with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(False, 999.0)), mock.patch.object(
-                        agent, "ensure_game_foreground"
-                    ) as m_fg, mock.patch("time.sleep", side_effect=KeyboardInterrupt) as m_sleep:
-                        with self.assertLogs("IKAgent", level="INFO") as cm:
-                            agent.run()
-                    self.assertTrue(any("[MODE: WATCH]" in ln for ln in cm.output))
-                    m_fg.assert_not_called()
-                    m_sleep.assert_called_once_with(30)
-
-                    # bot.run() in 'together' mode records suggestion but makes no taps
-                    app.save_launcher_config({"mode": "together", "auto_restore_mode": ""}, cfg_path)
-                    with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(False, 999.0)), mock.patch.object(
-                        agent, "ensure_game_foreground"
-                    ) as m_fg2, mock.patch.object(
-                        bot, "record_shadow_prediction", return_value=77
-                    ) as m_pred, mock.patch("time.sleep", side_effect=KeyboardInterrupt) as m_sleep2:
-                        with self.assertLogs("IKAgent", level="INFO") as cm2:
-                            agent.run()
-                    self.assertTrue(any("[MODE: TOGETHER]" in ln for ln in cm2.output))
-                    m_pred.assert_called_once()
-                    m_fg2.assert_not_called()
-                    m_sleep2.assert_called_once_with(30)
+                    rel.update_reliability_config({"hourly_action_cap": 40, "mode": "together"}, cfg_path)
+                    with open(cfg_path, "r", encoding="utf-8") as fh:
+                        on_disk = json.load(fh)
+                    self.assertEqual(on_disk["hourly_action_cap"], 40)
+                    for legacy_key in ("mode", "auto_restore_mode", "auto_mode_switch"):
+                        self.assertNotIn(legacy_key, on_disk)
 
     def test_watchdogs_bluestacks_registry_backoff_mocked_adb_and_relaunch(self):
         import reliability as rel
 
-        # 1. Registry + known folder detection
+        # 1. Registry + known folder detection (portable across POSIX & Windows via ntpath.join)
         reg_exe = rel.find_bluestacks_exe(
-            registry_reader=lambda k, v: r"D:\\Games\BlueStacks_nxt" if (k == r"SOFTWARE\BlueStacks_nxt" and v == "InstallDir") else None,
-            path_exists=lambda path: path == r"D:\\Games\BlueStacks_nxt\HD-Player.exe",
+            registry_reader=lambda k, v: r"D:\Games\BlueStacks_nxt" if (k == r"SOFTWARE\BlueStacks_nxt" and v == "InstallDir") else None,
+            path_exists=lambda path: path == r"D:\Games\BlueStacks_nxt\HD-Player.exe",
             os_name="nt",
         )
-        self.assertEqual(reg_exe, r"D:\\Games\BlueStacks_nxt\HD-Player.exe")
+        self.assertEqual(reg_exe, r"D:\Games\BlueStacks_nxt\HD-Player.exe")
 
         folder_exe = rel.find_bluestacks_exe(
             registry_reader=lambda _k, _v: None,
@@ -3375,7 +3444,6 @@ class TestPureHelpers(unittest.TestCase):
                 import shutil
                 with open(os.path.join(app.BASE_DIR, "agent_brain.default.json"), "r", encoding="utf-8") as _bf:
                     agent.brain = json.load(_bf)
-                agent.brain["autonomy_level"] = {"builders": "auto", "troops": "auto", "research": "auto", "world": "auto"}
                 agent.use_ollama_planner = True
                 low_dec = {
                     "chosen": "gather",
@@ -3400,7 +3468,6 @@ class TestPureHelpers(unittest.TestCase):
                     tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
                     app.save_launcher_config(
                         {
-                            "mode": "away",
                             "stop_on_repeated_failure": True,
                             "max_failed_recoveries": 3,
                             "stuck_alert_minutes": 30,
@@ -3414,10 +3481,7 @@ class TestPureHelpers(unittest.TestCase):
                         brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
                     ), mock.patch.object(
                         brain_lock, "LOCK_FILE", tmp_lock
-                    ), mock.patch.object(
-                        bot, "resolve_operation_mode", return_value={"mode": "away", "switched": False, "previous_mode": "away", "reason": "configured"}
                     ):
-                        import shutil
                         shutil.copyfile(os.path.join(app.BASE_DIR, "agent_brain.default.json"), tmp_default)
                         brain_lock.reset_brain()
 
@@ -3434,7 +3498,7 @@ class TestPureHelpers(unittest.TestCase):
                         cb_agent.daily_scheduler = rel.DailyScheduler(state_path=os.path.join(tmpdir, "daily.json"))
                         cb_agent.daily_scheduler.mark_all_completed()
 
-                        with mock.patch.object(bot, "should_pause_for_user_activity", return_value=(False, 999.0)), mock.patch.object(
+                        with mock.patch.object(bot, "should_pause_for_human_play", return_value=(False, "human_idle")), mock.patch.object(
                             cb_agent, "ensure_game_foreground", return_value=True
                         ), mock.patch.object(
                             cb_agent, "capture_state", return_value=(fake_screen, [])
@@ -3463,21 +3527,21 @@ class TestPureHelpers(unittest.TestCase):
         with mock.patch.dict(sys.modules, extra_mods):
             import bot
 
-            self.assertEqual(app.APP_VERSION, "1.1.0")
-            self.assertEqual(bot.APP_VERSION, "1.1.0")
+            self.assertEqual(app.APP_VERSION, "1.1.1")
+            self.assertEqual(bot.APP_VERSION, "1.1.1")
 
         with open(os.path.join(app.BASE_DIR, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.1.0")
+        self.assertEqual(pkg["version"], "1.1.1")
         self.assertIn("discover", pkg["scripts"]["lint"])
 
         with open(os.path.join(app.BASE_DIR, "installer", "IK-Agent-Setup.iss"), "r", encoding="utf-8") as f:
             iss = f.read()
-        self.assertIn('#define AppVersion "1.1.0"', iss)
+        self.assertIn('#define AppVersion "1.1.1"', iss)
 
         with open(os.path.join(app.BASE_DIR, "IK-Agent.spec"), "r", encoding="utf-8") as f:
             spec_txt = f.read()
-        for mod_file in ("game_state.py", "planner.py", "memory.py", "reliability.py"):
+        for mod_file in ("game_state.py", "data_store.py", "planner.py", "memory.py", "reliability.py"):
             self.assertIn(f'("{mod_file}", ".")', spec_txt)
         self.assertIn('"sqlite3"', spec_txt)
         self.assertNotIn("test_agent.py", spec_txt)
@@ -3485,9 +3549,9 @@ class TestPureHelpers(unittest.TestCase):
         with open(os.path.join(app.BASE_DIR, ".github", "workflows", "release-windows.yml"), "r", encoding="utf-8") as f:
             wf_txt = f.read()
         self.assertIn('unittest discover -p "test_*.py"', wf_txt)
-        for staged in ("game_state.py", "planner.py", "memory.py", "reliability.py"):
+        for staged in ("game_state.py", "data_store.py", "planner.py", "memory.py", "reliability.py"):
             self.assertIn(f'"{staged}"', wf_txt)
-        self.assertIn("1.1.0", wf_txt)
+        self.assertIn("1.1.1", wf_txt)
 
     def test_legacy_removed_keys_stripped_from_launcher_config_on_load_and_save(self):
         removed_keys = (
@@ -3636,7 +3700,7 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertFalse(any("debug_captures" in n or "knowledge_base" in n or "archive" in n for n in names))
 
                     manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-                    self.assertEqual(manifest["app_version"], "1.1.0")
+                    self.assertEqual(manifest["app_version"], "1.1.1")
                     self.assertIn("archive", manifest["excluded"])
 
                     red_cfg = json.loads(zf.read("config/launcher_config_redacted.json").decode("utf-8"))
@@ -3849,25 +3913,34 @@ class TestDashboardJourneys(unittest.TestCase):
         dash.switch_main_view("logs")
         self.assertEqual(dash._active_view, "logs")
 
-        # 3. Verify Bot start/stop & Learner start/stop launch exact commands
+        # 3. Verify Bot start/stop launches Bot + Learner together and stops both cleanly
         fake_bot_proc = mock.MagicMock()
         fake_bot_proc.pid = 4321
         fake_bot_proc.poll.return_value = None
+        fake_auto_learner = mock.MagicMock()
+        fake_auto_learner.pid = 4322
+        fake_auto_learner.poll.return_value = None
 
-        with mock.patch("subprocess.Popen", return_value=fake_bot_proc) as mock_popen:
+        with mock.patch("subprocess.Popen", side_effect=[fake_bot_proc, fake_auto_learner]) as mock_popen:
             dash.toggle_bot()
             time.sleep(0.1)
             self.assertIs(dash.bot_proc, fake_bot_proc)
+            self.assertIs(dash.teach_proc, fake_auto_learner)
+            self.assertTrue(dash._learner_started_by_bot)
             self.assertEqual(dash.btn_start_bot.cget("text"), "■  Stop Bot")
             self.assertEqual(dash.btn_start_bot._bg, app.THEME["red"])
-            cmd = mock_popen.call_args[0][0]
-            self.assertIn(app.BOT_SCRIPT, cmd)
-            self.assertIn("--vision-model", cmd)
-            self.assertIn("moondream", cmd)
+            bot_cmd = mock_popen.call_args_list[0][0][0]
+            learner_cmd = mock_popen.call_args_list[1][0][0]
+            self.assertIn(app.BOT_SCRIPT, bot_cmd)
+            self.assertIn("--vision-model", bot_cmd)
+            self.assertIn("moondream", bot_cmd)
+            self.assertIn(app.TEACH_SCRIPT, learner_cmd)
 
             dash.toggle_bot()
             fake_bot_proc.terminate.assert_called_once()
+            fake_auto_learner.terminate.assert_called_once()
             self.assertIsNone(dash.bot_proc)
+            self.assertIsNone(dash.teach_proc)
             self.assertEqual(dash.btn_start_bot.cget("text"), "▶  Start Bot")
             self.assertEqual(dash.btn_start_bot._bg, app.THEME["green"])
             self.assertEqual(dash.status_badge.config.get("text"), "OFFLINE")
@@ -3884,14 +3957,16 @@ class TestDashboardJourneys(unittest.TestCase):
             fake_teach_proc.terminate.assert_called_once()
             self.assertIsNone(dash.teach_proc)
 
-        # 4. Verify Reset Brain red trash icon & invokes brain_lock.reset_brain() via subprocess
+        # 4. Verify Reset Brain red trash icon & invokes backup + reset_brain() via subprocess
         self.assertEqual(dash.btn_reset_brain._icon, "trash")
         self.assertEqual(dash.btn_reset_brain._icon_color, "#EF4444")
-        with mock.patch("subprocess.run") as mock_run:
+        fake_reset_res = mock.MagicMock(stdout="brain_20261215_000000_before-reset.json\n", stderr="", returncode=0)
+        with mock.patch("subprocess.run", return_value=fake_reset_res) as mock_run:
             dash.reset_brain_clicked()
             time.sleep(0.1)
             reset_cmd = mock_run.call_args[0][0]
-            self.assertEqual(reset_cmd[2], "from brain_lock import reset_brain; reset_brain()")
+            self.assertIn("snapshot_brain_version(label='before-reset')", reset_cmd[2])
+            self.assertIn("reset_brain()", reset_cmd[2])
 
         # 4b. Verify ADB button automatically matches startup connected log, keeps equal width with ADB Port box, resets on port edit/failure, and reconnects on click
         expected_right_w = dash._adb_port_box.cget("width")
@@ -3982,77 +4057,23 @@ class TestDashboardJourneys(unittest.TestCase):
             self.assertEqual(dash.btn_download_vision.cget("text"), "✓")
             self.assertEqual(dash.btn_download_vision.cget("fg"), "#22C55E")
 
-        # 7. Verify Setup & Diagnostics modal and Shadow Panel open & override autonomy cleanly
+        # 7. Verify Setup & Diagnostics modal and Always-On Reliability & Alerts modal open cleanly
         with mock.patch.object(app, "check_ollama_status", return_value=(True, "Ollama online · 'moondream' installed")):
             dash.open_setup_modal()
             self.assertIsNotNone(dash._setup_win)
 
-        with mock.patch.object(
-            app,
-            "load_shadow_stats_safe",
-            return_value={
-                "builders": {"total": 40, "matches": 35, "rolling_agreement_pct": 87.5, "updated_at": 1.0},
-                "troops": {"total": 10, "matches": 4, "rolling_agreement_pct": 40.0, "updated_at": 1.0},
-                "research": {"total": 0, "matches": 0, "rolling_agreement_pct": 0.0, "updated_at": 0.0},
-                "world": {"total": 0, "matches": 0, "rolling_agreement_pct": 0.0, "updated_at": 0.0},
-            },
-        ), mock.patch.object(
-            app,
-            "set_autonomy_level_safe",
-            return_value={**self._sample_brain(), "autonomy_level": {"builders": "auto", "troops": "suggest", "research": "shadow", "world": "shadow"}, "autonomy_manual_overrides": {"troops": True}},
-        ) as mock_set_lvl:
-            dash.open_shadow_panel()
-            self.assertIsNotNone(dash._shadow_win)
-            self.assertIn("87.5%", dash._shadow_stat_vars["builders"].get())
-            dash._shadow_combos["troops"].trigger_select("suggest")
-            mock_set_lvl.assert_called_once_with("troops", "suggest")
-            self.assertEqual(dash._shadow_level_vars["troops"].get(), "suggest")
+        for removed_tools_attr in (
+            "btn_agent_tools",
+            "open_agent_tools_panel",
+            "open_shadow_panel",
+            "open_playbook_panel",
+            "open_metrics_panel",
+            "rollback_selected_brain",
+            "mode_var",
+            "auto_mode_switch_var",
+        ):
+            self.assertFalse(hasattr(dash, removed_tools_attr), f"Removed Tools attribute still present: {removed_tools_attr}")
 
-        # 7b. Verify Playbook panel opens and pin/edit/delete actions operate cleanly
-        sample_rules = [
-            {"id": 1, "rule_text": "Prioritize Castle first", "decision_type": "builders", "evidence_count": 3, "confidence": 0.88, "pinned": False}
-        ]
-        with mock.patch.object(app, "load_playbook_rules_safe", side_effect=lambda: list(sample_rules)), mock.patch.object(
-            app, "load_skills_safe", return_value=[{"skill_id": "skill:wall__train", "success_rate": 1.0, "steps": ["upgrade:Wall", "train"]}]
-        ), mock.patch.object(
-            app, "pin_playbook_rule_safe", side_effect=lambda rid, pin: (sample_rules[0].__setitem__("pinned", pin) or True)
-        ) as m_pin, mock.patch.object(
-            app, "edit_playbook_rule_safe", side_effect=lambda rid, rule_text=None, decision_type=None: (sample_rules[0].__setitem__("rule_text", rule_text) or True)
-        ) as m_edit, mock.patch.object(
-            app, "delete_playbook_rule_safe", side_effect=lambda rid: (sample_rules.clear() or True)
-        ) as m_del:
-            dash.open_playbook_panel()
-            self.assertIsNotNone(dash._playbook_win)
-            iid = dash.playbook_tree.get_children()[0]
-            dash.playbook_tree.selection_set(iid)
-            self.assertTrue(dash.pin_selected_playbook_rule())
-            m_pin.assert_called_once_with(1, True)
-            dash.playbook_tree.selection_set(dash.playbook_tree.get_children()[0])
-            self.assertTrue(dash.edit_selected_playbook_rule(new_text="Always upgrade Castle prerequisites", new_type="builders"))
-            m_edit.assert_called_once()
-            dash.playbook_tree.selection_set(dash.playbook_tree.get_children()[0])
-            self.assertTrue(dash.delete_selected_playbook_rule())
-            m_del.assert_called_once_with(1)
-
-        # 7c. Verify Metrics tab renders 7-day trend, displays 3-day regression warning, and Rollback restores snapshot
-        fake_metrics = {
-            "daily": [{"date": f"2026-12-0{i+1}", "builder_idle_pct": 25.0 * (i % 4), "upgrades_per_day": 4 - (i % 4), "resources_wasted_at_cap": i, "blocked_rate": 10.0 * i, "recoveries_per_day": i, "planner_fallback_rate": 10.0 * i} for i in range(7)],
-            "summary": {"builder_idle_pct": 50.0, "upgrades_per_day": 2.5, "resources_wasted_at_cap": 6, "blocked_rate": 20.0, "recoveries_per_day": 1.5, "planner_fallback_rate": 15.0},
-            "regressions": [{"metric": "builder_idle_pct", "label": "Builder Idle %", "message": "Builder Idle % worsened for 3 consecutive days (25.0 -> 100.0)"}],
-        }
-        with mock.patch.object(app, "load_daily_metrics_safe", return_value=fake_metrics), mock.patch.object(
-            app, "list_brain_versions_safe", return_value=["brain_20261214_170000_001_nightly.json"]
-        ), mock.patch.object(
-            app, "rollback_brain_safe", return_value=self._sample_brain()
-        ) as m_rb:
-            dash.open_metrics_panel()
-            self.assertIsNotNone(dash._metrics_win)
-            self.assertEqual(len(dash.metrics_tree.get_children()), 7)
-            self.assertIn("Regression Warning", dash.metrics_warning_var.get())
-            self.assertTrue(dash.rollback_selected_brain("brain_20261214_170000_001_nightly.json"))
-            m_rb.assert_called_once_with("brain_20261214_170000_001_nightly.json")
-
-        # 7d. Verify Always-On Reliability & Alerts modal opens cleanly
         dash.open_reliability_panel()
         self.assertIsNotNone(dash._reliability_win)
 
@@ -4246,27 +4267,31 @@ class TestDashboardJourneys(unittest.TestCase):
                 self.assertLessEqual(int(width_str), 760)
                 self.assertGreaterEqual(int(width_str), 680)
 
-    def test_merged_tools_hub_replaces_four_toolbar_buttons(self):
+    def test_tools_button_removed_and_single_line_stats_bar(self):
         root = _FakeRoot()
         dash = app.IKAgentDashboard(root)
         time.sleep(0.1)
 
-        # Merged Tools button exists beside the view switcher; the 4 old toolbar buttons are gone
-        self.assertTrue(hasattr(dash, "btn_agent_tools"))
-        self.assertIn("Tools", dash.btn_agent_tools.cget("text"))
+        # Tools button and legacy panel buttons/methods are completely gone
         for removed in (
+            "btn_agent_tools",
             "btn_reliability_panel",
             "btn_metrics_panel",
             "btn_playbook_panel",
             "btn_shadow_panel",
+            "open_agent_tools_panel",
+            "open_shadow_panel",
+            "open_playbook_panel",
+            "open_metrics_panel",
         ):
-            self.assertFalse(hasattr(dash, removed), f"Old button {removed} should be merged into Tools")
+            self.assertFalse(hasattr(dash, removed), f"Removed Tools attribute {removed} should not exist")
 
-        # Merged single-line stats bar holds useful dashboard metrics with no duplicate second line
+        # Merged single-line stats bar holds useful dashboard metrics with no Mode: indicator
         self.assertFalse(hasattr(dash, "metrics_line_var"))
         stats_text = dash.stats_var.get()
-        for token in ("Cycles:", "Upgrades:", "Troops:", "Research:", "Farmed:", "Idle:", "Mode:"):
+        for token in ("Cycles:", "Upgrades:", "Troops:", "Research:", "Farmed:", "Idle:"):
             self.assertIn(token, stats_text)
+        self.assertNotIn("Mode:", stats_text)
         self.assertNotIn("Upgrades/d:", stats_text)
 
         # Refresh button sits in the Live Logs footer matching Clear Logs sizing
@@ -4276,22 +4301,17 @@ class TestDashboardJourneys(unittest.TestCase):
         self.assertEqual(dash.btn_refresh_brain.cget("padx"), dash.btn_clear_logs.cget("padx"))
         self.assertEqual(dash.btn_refresh_brain.cget("font"), dash.btn_clear_logs.cget("font"))
 
-        # Clicking Tools opens the unified Agent Tools Hub and Escape dismisses it cleanly
-        dash.btn_agent_tools.cget("command")()
-        self.assertIsNotNone(dash._tools_win)
-        dash._tools_win.bindings["<Escape>"]()
-        self.assertIsNone(dash._tools_win)
-
     def test_format_stats_line_merged_single_line_metrics(self):
         default_line = app.format_stats_line(app.extract_stats(None))
         self.assertEqual(
             default_line,
-            "Cycles: 0 | Upgrades: 0 | Troops: 0 | Research: 0 | Farmed: 0 | Idle: 0% | Mode: Auto",
+            "Cycles: 0 | Upgrades: 0 | Troops: 0 | Research: 0 | Farmed: 0 | Idle: 0%",
         )
+        self.assertNotIn("Mode:", default_line)
         self.assertNotIn("Upgrades/d:", default_line)
         self.assertNotIn("\n", default_line)
 
-        suggest_line = app.format_stats_line(
+        filled_line = app.format_stats_line(
             {
                 "cycles": 12,
                 "upgrades_started": 5,
@@ -4299,16 +4319,13 @@ class TestDashboardJourneys(unittest.TestCase):
                 "research_started": 3,
                 "resources_gathered": 14,
             },
-            mode="together",
             idle_pct=12.4,
         )
         self.assertEqual(
-            suggest_line,
-            "Cycles: 12 | Upgrades: 5 | Troops: 8 | Research: 3 | Farmed: 14 | Idle: 12% | Mode: Suggest",
+            filled_line,
+            "Cycles: 12 | Upgrades: 5 | Troops: 8 | Research: 3 | Farmed: 14 | Idle: 12%",
         )
-
-        watch_line = app.format_stats_line({"cycles": 1}, mode="watch", idle_pct=0.0)
-        self.assertIn("Mode: Watch", watch_line)
+        self.assertNotIn("Mode:", filled_line)
 
 
 
@@ -5438,9 +5455,10 @@ class TestLearnerAccuracyPatternsAndMutualExclusion(unittest.TestCase):
                     plan = agent.get_task_execution_plan(rng_value=0.5)
                 self.assertLess(plan.index("research"), plan.index("military"))
 
-    def test_bot_and_learner_mutual_exclusion_both_directions(self):
+    def test_bot_and_learner_co_run_and_stop_semantics(self):
         class _FakeProc:
-            def __init__(self):
+            def __init__(self, tag="proc"):
+                self.tag = tag
                 self.alive = True
                 self.terminated = False
 
@@ -5479,11 +5497,19 @@ class TestLearnerAccuracyPatternsAndMutualExclusion(unittest.TestCase):
             def set(self, v):
                 self._v = v
 
+        def _sync_thread(target, daemon=True):
+            class _T:
+                def start(self):
+                    target()
+
+            return _T()
+
         def _make_dash():
             dash = app.IKAgentDashboard.__new__(app.IKAgentDashboard)
             dash._closing = False
             dash._starting_bot = False
             dash._bot_start_gen = 0
+            dash._learner_started_by_bot = False
             dash.bot_proc = None
             dash.teach_proc = None
             dash.btn_start_bot = _FakeBtn()
@@ -5500,45 +5526,434 @@ class TestLearnerAccuracyPatternsAndMutualExclusion(unittest.TestCase):
             dash._record_stop_diary_summary = lambda _lbl: None
             return dash
 
-        # Direction 1: Bot running -> Start Learner stops Bot first & logs exact message
+        # Case 1: Start Bot automatically starts Learner; Stop Bot stops BOTH
         dash1 = _make_dash()
-        running_bot = _FakeProc()
-        new_learner = _FakeProc()
-        dash1.bot_proc = running_bot
-        with mock.patch.object(app.subprocess, "Popen", return_value=new_learner):
-            dash1.toggle_learner()
+        bot_p1 = _FakeProc("bot1")
+        learner_p1 = _FakeProc("learner1")
+        with mock.patch.object(app.threading, "Thread", side_effect=_sync_thread), mock.patch.object(
+            app, "try_auto_connect_adb", return_value="Connected to 127.0.0.1:5555"
+        ), mock.patch.object(app.subprocess, "Popen", side_effect=[bot_p1, learner_p1]):
+            dash1.start_bot()
 
-        self.assertTrue(running_bot.terminated)
-        self.assertIsNone(dash1.bot_proc)
-        self.assertIs(dash1.teach_proc, new_learner)
-        self.assertIn("[UI] Bot stopped because the Learner started.", dash1._logs)
+        self.assertIs(dash1.bot_proc, bot_p1)
+        self.assertIs(dash1.teach_proc, learner_p1)
+        self.assertTrue(dash1._learner_started_by_bot)
         self.assertIn("Stop Learner", dash1.btn_learner.text)
 
-        # Direction 2: Learner running -> Start Bot stops Learner first, resets button & logs exact message
+        dash1.stop_bot()
+        self.assertTrue(bot_p1.terminated)
+        self.assertTrue(learner_p1.terminated)
+        self.assertIsNone(dash1.bot_proc)
+        self.assertIsNone(dash1.teach_proc)
+        self.assertFalse(dash1._learner_started_by_bot)
+
+        # Case 2: User starts Learner first, then starts & stops Bot -> Learner stays running!
         dash2 = _make_dash()
-        running_learner = _FakeProc()
-        new_bot = _FakeProc()
-        dash2.teach_proc = running_learner
-        dash2.btn_learner.text = "■  Stop Learner"
-
-        def _sync_thread(target, daemon=True):
-            class _T:
-                def start(self):
-                    target()
-
-            return _T()
+        user_learner = _FakeProc("user_learner")
+        bot_p2 = _FakeProc("bot2")
+        with mock.patch.object(app.subprocess, "Popen", return_value=user_learner):
+            dash2.toggle_learner()
+        self.assertIs(dash2.teach_proc, user_learner)
+        self.assertFalse(dash2._learner_started_by_bot)
 
         with mock.patch.object(app.threading, "Thread", side_effect=_sync_thread), mock.patch.object(
             app, "try_auto_connect_adb", return_value="Connected to 127.0.0.1:5555"
-        ), mock.patch.object(app.subprocess, "Popen", return_value=new_bot):
+        ), mock.patch.object(app.subprocess, "Popen", return_value=bot_p2):
             dash2.start_bot()
+        self.assertIs(dash2.bot_proc, bot_p2)
+        self.assertIs(dash2.teach_proc, user_learner)
+        self.assertFalse(dash2._learner_started_by_bot)
 
-        self.assertTrue(running_learner.terminated)
-        self.assertIsNone(dash2.teach_proc)
-        self.assertIs(dash2.bot_proc, new_bot)
-        self.assertEqual(dash2.btn_learner.text, "👁  Start Learner")
-        self.assertEqual(dash2.btn_learner.palette[0], app.THEME["sky"])
-        self.assertIn("[UI] Learner stopped because the Bot started.", dash2._logs)
+        dash2.stop_bot()
+        self.assertTrue(bot_p2.terminated)
+        self.assertFalse(user_learner.terminated)
+        self.assertIs(dash2.teach_proc, user_learner)
+
+        # Case 3: Bot running -> Toggle Learner NEVER stops Bot
+        dash3 = _make_dash()
+        running_bot = _FakeProc("bot3")
+        manual_learner = _FakeProc("learner3")
+        dash3.bot_proc = running_bot
+        with mock.patch.object(app.subprocess, "Popen", return_value=manual_learner):
+            dash3.toggle_learner()
+        self.assertFalse(running_bot.terminated)
+        self.assertIs(dash3.bot_proc, running_bot)
+        self.assertIs(dash3.teach_proc, manual_learner)
+
+
+class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
+    def _runtime_stubs(self):
+        return TestPureHelpers()._missing_runtime_module_stubs()
+
+    def test_legacy_brain_keys_silently_dropped_on_load(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    with open(os.path.join(app.BASE_DIR, "agent_brain.default.json"), "r", encoding="utf-8") as f:
+                        legacy = json.load(f)
+                    legacy["autonomy_level"] = {"builders": "shadow", "troops": "suggest"}
+                    legacy["autonomy_manual_overrides"] = {"builders": True}
+                    with open(tmp_brain, "w", encoding="utf-8") as f:
+                        json.dump(legacy, f)
+
+                    loaded = brain_lock.load_brain()
+                    self.assertNotIn("autonomy_level", loaded)
+                    self.assertNotIn("autonomy_manual_overrides", loaded)
+
+                    saved = brain_lock.save_brain(building_deltas={"Wall": 0.5})
+                    self.assertNotIn("autonomy_level", saved)
+                    self.assertNotIn("autonomy_manual_overrides", saved)
+                    with open(tmp_brain, "r", encoding="utf-8") as f:
+                        on_disk = json.load(f)
+                    self.assertNotIn("autonomy_level", on_disk)
+                    self.assertNotIn("autonomy_manual_overrides", on_disk)
+
+    def test_human_tap_pause_fallback_takeover_and_bot_activity_throttle(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import teach_agent as ta
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                now = 1_760_000_000.0
+
+                # 1. Fresh human tap (< 60s) -> paused; after >= 60s -> active
+                ta.write_human_activity(last_human_tap_ts=now - 15.0, heartbeat_ts=now - 2.0, data_dir=tmpdir)
+                paused, src = bot.should_pause_for_human_play(now=now, data_dir=tmpdir)
+                self.assertTrue(paused)
+                self.assertEqual(src, "human_tap")
+
+                later = now + 50.0  # 65s after tap
+                ta.write_human_activity(heartbeat_ts=later - 2.0, data_dir=tmpdir)
+                paused2, src2 = bot.should_pause_for_human_play(now=later, data_dir=tmpdir)
+                self.assertFalse(paused2)
+                self.assertEqual(src2, "human_idle")
+
+                # 2. Stale heartbeat (> 30s old) -> falls back to PC idle < 60s
+                stale_dir = os.path.join(tmpdir, "stale")
+                os.makedirs(stale_dir, exist_ok=True)
+                ta.write_human_activity(last_human_tap_ts=now - 500.0, heartbeat_ts=now - 45.0, data_dir=stale_dir)
+                with mock.patch.object(bot, "get_user_idle_seconds", return_value=20.0):
+                    p_fb, src_fb = bot.should_pause_for_human_play(now=now, data_dir=stale_dir)
+                self.assertTrue(p_fb)
+                self.assertEqual(src_fb, "pc_input_fallback")
+
+                with mock.patch.object(bot, "get_user_idle_seconds", return_value=120.0):
+                    p_fb_idle, src_fb_idle = bot.should_pause_for_human_play(now=now, data_dir=stale_dir)
+                self.assertFalse(p_fb_idle)
+                self.assertEqual(src_fb_idle, "pc_idle")
+
+                # 3. Missing human_activity.json -> falls back to PC idle < 60s
+                empty_dir = os.path.join(tmpdir, "empty")
+                os.makedirs(empty_dir, exist_ok=True)
+                with mock.patch.object(bot, "get_user_idle_seconds", return_value=10.0):
+                    p_miss, src_miss = bot.should_pause_for_human_play(now=now, data_dir=empty_dir)
+                self.assertTrue(p_miss)
+                self.assertEqual(src_miss, "pc_input_fallback")
+
+                # 4. Mid-cycle takeover (< 5s) raises UserTookOver and blocks ADB tap/swipe
+                takeover_dir = os.path.join(tmpdir, "takeover")
+                os.makedirs(takeover_dir, exist_ok=True)
+                ta.write_human_activity(last_human_tap_ts=now - 1.5, heartbeat_ts=now - 0.5, data_dir=takeover_dir)
+                with self.assertRaises(bot.UserTookOver):
+                    bot.check_human_takeover(now=now, data_dir=takeover_dir)
+
+                agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                agent.device = mock.MagicMock()
+                agent.screen_w = 1920
+                agent.screen_h = 1080
+                with mock.patch.object(bot, "check_human_takeover", side_effect=bot.UserTookOver("taken over")):
+                    with self.assertRaises(bot.UserTookOver):
+                        agent.tap_point(500, 500)
+                    with self.assertRaises(bot.UserTookOver):
+                        agent.swipe_down_list()
+                    with self.assertRaises(bot.UserTookOver):
+                        agent.swipe_research_tree_right()
+                    with self.assertRaises(bot.UserTookOver):
+                        agent.swipe_research_tree_left()
+                agent.device.shell.assert_not_called()
+
+                # 5. bot_activity.json atomic write throttled to <= 1/sec
+                bot.reset_bot_activity_throttle()
+                self.assertTrue(bot.record_bot_tap(now=now, data_dir=tmpdir))
+                self.assertFalse(bot.record_bot_tap(now=now + 0.4, data_dir=tmpdir))
+                self.assertTrue(bot.record_bot_tap(now=now + 1.2, data_dir=tmpdir))
+                bot_tap_ts = ta.read_bot_activity(data_dir=tmpdir)
+                self.assertAlmostEqual(bot_tap_ts, now + 1.2, places=3)
+
+    def test_bot_run_catches_user_takeover_and_resumes_with_recover_to_city(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent.screen_w = 1920
+                    agent.screen_h = 1080
+                    agent.debug = False
+                    agent.use_vision = False
+                    agent.use_ollama_planner = False
+                    agent.vision_model = "moondream"
+                    agent.template_cache = {}
+                    agent._cycle_matched_templates = {}
+                    agent._last_march_timers = []
+                    agent.current_state_id = None
+                    agent.last_game_state = None
+                    agent.consecutive_idle_cycles = 0
+                    agent.any_template_matched_this_cycle = False
+                    agent.brain = brain_lock.load_brain()
+
+                    # Cycle 1: active -> check_buildings raises UserTookOver -> logs PAUSED & sleeps 5s
+                    # Cycle 2: paused -> sleeps 5s without duplicate PAUSED log
+                    # Cycle 3: active again -> logs RESUME, calls recover_to_city(), then stops via KeyboardInterrupt
+                    pause_seq = [
+                        (False, "human_idle"),
+                        (True, "human_tap"),
+                        (False, "human_idle"),
+                    ]
+                    sleep_calls = []
+
+                    def _fake_sleep(secs):
+                        sleep_calls.append(secs)
+                        if len(sleep_calls) >= 3:
+                            raise KeyboardInterrupt()
+
+                    def _mark_healthy(*_a, **_kw):
+                        agent.any_template_matched_this_cycle = True
+
+                    with mock.patch.object(bot, "should_pause_for_human_play", side_effect=pause_seq), mock.patch.object(
+                        agent, "ensure_game_foreground", return_value=True
+                    ), mock.patch.object(
+                        agent, "capture_state", return_value=(object(), [("Castle", "Castle", 260, 400)])
+                    ), mock.patch.object(
+                        agent, "clear_popups"
+                    ), mock.patch.object(
+                        agent, "check_city_claims", side_effect=_mark_healthy
+                    ), mock.patch.object(
+                        agent, "check_buildings", side_effect=[bot.UserTookOver("tap"), 60]
+                    ), mock.patch.object(
+                        agent, "check_military_and_hospital", return_value=60
+                    ), mock.patch.object(
+                        agent, "check_academy_research", return_value=60
+                    ), mock.patch.object(
+                        agent, "farm_world_and_gnomes", return_value=60
+                    ), mock.patch.object(
+                        agent, "recover_to_city", return_value=True
+                    ) as m_recover, mock.patch("time.sleep", side_effect=_fake_sleep):
+                        with self.assertLogs("IKAgent", level="INFO") as cm:
+                            agent.run()
+
+                    paused_lines = [m for m in cm.output if "[PAUSED] You are playing - bot stepped aside." in m]
+                    resume_lines = [m for m in cm.output if "[RESUME] You stopped playing - bot is playing again." in m]
+                    self.assertEqual(len(paused_lines), 1, cm.output)
+                    self.assertEqual(len(resume_lines), 1, cm.output)
+                    self.assertEqual(sleep_calls[:2], [5, 5])
+                    m_recover.assert_called_once()
+
+    def test_learner_ignores_bot_taps_and_adapts_capture_rate(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import teach_agent as ta
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                now = 1_760_000_500.0
+                ta.reset_ignored_bot_tap_count()
+                bot.reset_bot_activity_throttle()
+                bot.record_bot_tap(now=now - 0.8, data_dir=tmpdir)
+
+                # Within 1.5s of bot tap -> ignored & counter increments
+                self.assertTrue(ta.should_ignore_bot_tap(tap_ts=now, data_dir=tmpdir))
+                self.assertEqual(ta.get_ignored_bot_tap_count(), 1)
+
+                # Beyond 1.5s of bot tap -> treated as human tap
+                self.assertFalse(ta.should_ignore_bot_tap(tap_ts=now + 2.0, data_dir=tmpdir))
+                self.assertEqual(ta.get_ignored_bot_tap_count(), 1)
+
+                # Adaptive capture interval: 0.7s ONLY when human tapped < 60s ago AND bot NOT tapped < 10s ago
+                self.assertEqual(
+                    ta.compute_frame_capture_interval(now=now, last_human_tap_ts=now - 5.0, last_bot_tap_ts=now - 20.0),
+                    0.7,
+                )
+                # Bot tapped 4s ago -> stays at slow 3.0s rate
+                self.assertEqual(
+                    ta.compute_frame_capture_interval(now=now, last_human_tap_ts=now - 5.0, last_bot_tap_ts=now - 4.0),
+                    3.0,
+                )
+                # No recent human tap (> 60s) -> slow 3.0s rate
+                self.assertEqual(
+                    ta.compute_frame_capture_interval(now=now, last_human_tap_ts=now - 90.0, last_bot_tap_ts=0.0),
+                    3.0,
+                )
+
+    def test_data_store_log_learned_dedupe_and_diary_count(self):
+        import data_store as ds
+        import datetime as _dt
+        import logging as _logging
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ds.reset_learned_dedupe()
+            logger = _logging.getLogger("IKTestLearned")
+            now_dt = _dt.datetime(2026, 12, 15, 10, 0, 0)
+            with self.assertLogs("IKTestLearned", level="INFO") as cm:
+                ok1 = ds.log_learned("You upgraded Wall. Priority is now 9.5.", logger_obj=logger, now=now_dt, data_dir=tmpdir)
+                ok2 = ds.log_learned("[LEARNED] You upgraded Wall. Priority is now 9.5.", logger_obj=logger, now=now_dt + _dt.timedelta(seconds=20), data_dir=tmpdir)
+                ok3 = ds.log_learned("[LEARNED] You upgraded Wall. Priority is now 9.5.", logger_obj=logger, now=now_dt + _dt.timedelta(seconds=65), data_dir=tmpdir)
+                ok4 = ds.log_learned("New screen seen, photo saved.", logger_obj=logger, now=now_dt + _dt.timedelta(seconds=70), data_dir=tmpdir)
+
+            self.assertTrue(ok1)
+            self.assertFalse(ok2)  # exact duplicate within 60s suppressed
+            self.assertTrue(ok3)   # allowed after 60s window
+            self.assertTrue(ok4)
+            self.assertEqual(len(cm.output), 3)
+            self.assertTrue(all("[LEARNED] " in line for line in cm.output))
+
+            summary = ds.build_diary_summary(date_str="2026-12-15", data_dir=tmpdir)
+            self.assertIn("Learned today: 3", summary)
+
+    def test_worker_reset_brain_backs_up_before_reset(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                vdir = os.path.join(tmpdir, "brain_versions")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    brain_lock, "BRAIN_VERSIONS_DIR", vdir
+                ):
+                    default_farm = brain_lock.load_brain()["building_scores"]["Farm"]
+                    brain_lock.save_brain(building_deltas={"Farm": 4.0})
+                    self.assertAlmostEqual(brain_lock.load_brain()["building_scores"]["Farm"], default_farm + 4.0, places=2)
+
+                    with mock.patch("builtins.print") as m_print:
+                        handled = app.dispatch_worker_mode(["--worker-reset-brain"])
+                    self.assertTrue(handled)
+                    versions = brain_lock.list_brain_versions()
+                    self.assertEqual(len(versions), 1)
+                    self.assertIn("before-reset", versions[0])
+                    m_print.assert_called_with(versions[0])
+                    # Brain is reset to defaults, while backup preserves the modified Farm score
+                    self.assertAlmostEqual(brain_lock.load_brain()["building_scores"]["Farm"], default_farm, places=2)
+                    with open(os.path.join(vdir, versions[0]), "r", encoding="utf-8") as f:
+                        backup_data = json.load(f)
+                    self.assertAlmostEqual(backup_data["building_scores"]["Farm"], default_farm + 4.0, places=2)
+
+    def test_preview_html_synced_without_tools_or_mode(self):
+        html_path = os.path.join(app.BASE_DIR, "preview.html")
+        with open(html_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("v1.1.1", content)
+        self.assertNotIn("btnAgentTools", content)
+        self.assertNotIn("agentToolsModal", content)
+        self.assertNotIn("btnPrivacy", content)
+        self.assertNotIn("privacyModal", content)
+        self.assertNotIn("Mode: Auto", content)
+        self.assertNotIn("Mode: ${modeLabel}", content)
+        self.assertIn(".log-learned { color: #2DD4BF; }", content)
+        self.assertIn("learnerStartedByBot", content)
+
+    def test_packaging_guard_spec_and_release_workflow_include_all_imported_modules(self):
+        """Parses IK-Agent.spec and release-windows.yml Copy-Item list and fails if any top-level .py module imported by app.py, bot.py, or teach_agent.py is missing."""
+        import re
+
+        base_dir = app.BASE_DIR
+        local_py_modules = {
+            fname[:-3]: fname
+            for fname in os.listdir(base_dir)
+            if fname.endswith(".py") and os.path.isfile(os.path.join(base_dir, fname))
+        }
+
+        def _collect_local_imports(entry_files: tuple[str, ...]) -> set[str]:
+            discovered: set[str] = set()
+            queue = list(entry_files)
+            visited: set[str] = set()
+            while queue:
+                fname = queue.pop(0)
+                if fname in visited:
+                    continue
+                visited.add(fname)
+                fpath = os.path.join(base_dir, fname)
+                with open(fpath, "r", encoding="utf-8-sig") as fh:
+                    tree = ast.parse(fh.read(), filename=fname)
+                for node in ast.walk(tree):
+                    mod_names: list[str] = []
+                    if isinstance(node, ast.Import):
+                        mod_names = [alias.name.split(".")[0] for alias in node.names]
+                    elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                        mod_names = [node.module.split(".")[0]]
+                    for top in mod_names:
+                        mod_file = local_py_modules.get(top)
+                        if not mod_file or mod_file == "app.py" or mod_file.startswith("test_"):
+                            continue
+                        if mod_file not in discovered:
+                            discovered.add(mod_file)
+                            queue.append(mod_file)
+            return discovered
+
+        required_modules = _collect_local_imports(("app.py", "bot.py", "teach_agent.py")) | {
+            "bot.py",
+            "teach_agent.py",
+        }
+        self.assertIn("data_store.py", required_modules)
+
+        # Parse IK-Agent.spec datas = [...]
+        spec_path = os.path.join(base_dir, "IK-Agent.spec")
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            spec_tree = ast.parse(fh.read(), filename=spec_path)
+        spec_datas: set[str] = set()
+        for node in spec_tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "datas" and isinstance(node.value, ast.List):
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Tuple) and elt.elts and isinstance(elt.elts[0], ast.Constant):
+                                spec_datas.add(str(elt.elts[0].value))
+
+        missing_from_spec = sorted(required_modules - spec_datas)
+        self.assertEqual(missing_from_spec, [], f"Missing from IK-Agent.spec datas: {missing_from_spec}")
+
+        # Parse Copy-Item -Path ... -Destination $outDir in .github/workflows/release-windows.yml
+        wf_path = os.path.join(base_dir, ".github", "workflows", "release-windows.yml")
+        with open(wf_path, "r", encoding="utf-8") as fh:
+            wf_text = fh.read()
+        m = re.search(r"Copy-Item\s+-Path\s+([^\r\n]+?)\s+-Destination\s+\$outDir", wf_text)
+        self.assertIsNotNone(m, "Could not locate Copy-Item -Path ... -Destination $outDir in release-windows.yml")
+        workflow_copied = set(re.findall(r'"([^"]+\.py)"', m.group(1)))
+
+        missing_from_workflow = sorted(required_modules - workflow_copied)
+        self.assertEqual(
+            missing_from_workflow,
+            [],
+            f"Missing from release-windows.yml Copy-Item list: {missing_from_workflow}",
+        )
+
+        # Also guard local build_desktop_exe.bat copy lines
+        bat_path = os.path.join(base_dir, "build_desktop_exe.bat")
+        with open(bat_path, "r", encoding="utf-8") as fh:
+            bat_text = fh.read()
+        bat_copied = set(re.findall(r'copy\s+/Y\s+([A-Za-z0-9_]+\.py)\s+"dist\\IK-Agent\\"', bat_text, re.IGNORECASE))
+        missing_from_bat = sorted(required_modules - bat_copied)
+        self.assertEqual(missing_from_bat, [], f"Missing from build_desktop_exe.bat: {missing_from_bat}")
 
 
 if __name__ == "__main__":

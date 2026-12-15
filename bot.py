@@ -6,17 +6,16 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 import cv2
 import numpy as np
 from ppadb.client import Client as AdbClient
 from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import (
-    AUTONOMY_LEVELS,
-    DECISION_TYPES,
     EPSILON_EXPLORE,
     compute_progress_reward,
     enforce_single_instance,
@@ -41,6 +40,7 @@ from data_store import (
     date_str_for,
     diary,
     get_debug_log_path,
+    log_learned,
 )
 from planner import (
     enumerate_legal_actions,
@@ -53,17 +53,13 @@ from memory import (
     reflect_daily,
 )
 from game_state import (
-    SHADOW_PREDICTION_INTERVAL_SECONDS,
     build_game_state,
-    compute_shadow_predictions,
     compute_wakeup_sleep,
-    get_decision_type_stats,
     get_pattern_hint,
+    get_user_idle_seconds,
     log_action,
     log_outcome,
     log_state,
-    record_shadow_prediction,
-    should_pause_for_user_activity,
 )
 from reliability import (
     AlertManager,
@@ -73,16 +69,16 @@ from reliability import (
     WatchdogManager,
     detect_logged_out_screen,
     read_reliability_config,
-    resolve_operation_mode,
 )
 
 # --- Configuration & Base Resolution Constants (1920x1080) ---
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 GAME_PACKAGE = "com.gtarcade.ioe.global"
 BASE_WIDTH = 1920
 BASE_HEIGHT = 1080
 BUNDLE_DIR = get_bundle_dir()
-DATA_DIR = get_data_dir()
+_DEFAULT_DATA_DIR = get_data_dir()
+DATA_DIR = _DEFAULT_DATA_DIR
 LOG_FILE = get_debug_log_path(data_dir=DATA_DIR)
 BOT_PID_FILE = os.path.join(DATA_DIR, "bot.pid")
 DEBUG_DIR = os.path.join(DATA_DIR, "debug_captures")
@@ -90,7 +86,149 @@ MAX_DEBUG_CAPTURES = 20
 DECAY_INTERVAL_CYCLES = 25
 BLOCKED_COOLDOWN_SECONDS = 30 * 60
 MAX_PATTERN_TIEBREAKER_BONUS = 0.5
+HUMAN_PAUSE_WINDOW_SECONDS = 60.0
+HUMAN_HEARTBEAT_MAX_AGE_SECONDS = 30.0
+HUMAN_TAKEOVER_WINDOW_SECONDS = 5.0
+BOT_ACTIVITY_WRITE_MIN_INTERVAL = 1.0
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
+
+_BOT_ACTIVITY_LOCK = threading.Lock()
+_LAST_BOT_ACTIVITY_WRITE_TS = 0.0
+
+
+class UserTookOver(Exception):
+    """Raised when the player taps in Infinity Kingdom while the bot is about to tap or swipe."""
+
+
+def _resolve_bot_data_dir(data_dir: str | None = None) -> str:
+    if data_dir is not None:
+        return str(data_dir)
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return DATA_DIR
+    return get_data_dir()
+
+
+def get_human_activity_path(data_dir: str | None = None) -> str:
+    return os.path.join(_resolve_bot_data_dir(data_dir), "human_activity.json")
+
+
+def get_bot_activity_path(data_dir: str | None = None) -> str:
+    return os.path.join(_resolve_bot_data_dir(data_dir), "bot_activity.json")
+
+
+def read_human_activity(data_dir: str | None = None) -> dict[str, float] | None:
+    """Reads human_activity.json safely; returns None if missing or unreadable."""
+    path = get_human_activity_path(data_dir)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            return {
+                "last_human_tap_ts": float(raw.get("last_human_tap_ts", 0.0) or 0.0),
+                "heartbeat_ts": float(raw.get("heartbeat_ts", 0.0) or 0.0),
+            }
+    except Exception:
+        pass
+    return None
+
+
+_LAST_BOT_ACTIVITY_WRITE_BY_PATH: dict[str, float] = {}
+
+
+def reset_bot_activity_throttle() -> None:
+    """Resets bot_activity.json write throttle (for tests)."""
+    global _LAST_BOT_ACTIVITY_WRITE_TS
+    with _BOT_ACTIVITY_LOCK:
+        _LAST_BOT_ACTIVITY_WRITE_TS = 0.0
+        _LAST_BOT_ACTIVITY_WRITE_BY_PATH.clear()
+
+
+def record_bot_tap(
+    now: float | None = None,
+    *,
+    data_dir: str | None = None,
+    force: bool = False,
+) -> bool:
+    """
+    Atomically writes {"last_bot_tap_ts": ...} to get_data_dir()/bot_activity.json,
+    throttled to at most once per second unless force=True.
+    """
+    global _LAST_BOT_ACTIVITY_WRITE_TS
+    cur_now = float(now if now is not None else time.time())
+    path = os.path.abspath(get_bot_activity_path(data_dir))
+    with _BOT_ACTIVITY_LOCK:
+        last_ts = _LAST_BOT_ACTIVITY_WRITE_BY_PATH.get(path, 0.0)
+        if (
+            not force
+            and last_ts > 0.0
+            and 0.0 <= (cur_now - last_ts) < BOT_ACTIVITY_WRITE_MIN_INTERVAL
+        ):
+            return False
+        payload = {"last_bot_tap_ts": round(cur_now, 3)}
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, path)
+            _LAST_BOT_ACTIVITY_WRITE_BY_PATH[path] = cur_now
+            if data_dir is None:
+                _LAST_BOT_ACTIVITY_WRITE_TS = cur_now
+            return True
+        except Exception:
+            return False
+
+
+def should_pause_for_human_play(
+    *,
+    now: float | None = None,
+    data_dir: str | None = None,
+    idle_fn: Callable[[], float | None] | None = None,
+) -> tuple[bool, str]:
+    """
+    Returns (paused, reason):
+      - If human_activity.json heartbeat is fresh (<= 30s old), pauses only when
+        last_human_tap_ts is within the last 60 seconds.
+      - If heartbeat is missing or > 30s old (Learner not running), falls back to
+        PC-input idle check with a 60-second threshold.
+    """
+    cur_now = float(now if now is not None else time.time())
+    activity = read_human_activity(data_dir)
+    if activity is not None:
+        hb = float(activity.get("heartbeat_ts", 0.0) or 0.0)
+        if hb > 0.0 and (cur_now - hb) <= HUMAN_HEARTBEAT_MAX_AGE_SECONDS:
+            last_tap = float(activity.get("last_human_tap_ts", 0.0) or 0.0)
+            if last_tap > 0.0 and 0.0 <= (cur_now - last_tap) < HUMAN_PAUSE_WINDOW_SECONDS:
+                return True, "human_tap"
+            return False, "human_idle"
+
+    probe = idle_fn if callable(idle_fn) else get_user_idle_seconds
+    try:
+        idle_sec = probe()
+    except Exception:
+        idle_sec = None
+    if idle_sec is not None and float(idle_sec) < HUMAN_PAUSE_WINDOW_SECONDS:
+        return True, "pc_input_fallback"
+    return False, "pc_idle"
+
+
+def check_human_takeover(
+    *,
+    now: float | None = None,
+    data_dir: str | None = None,
+) -> None:
+    """Raises UserTookOver if a real human tap occurred in the game within the last 5 seconds."""
+    cur_now = float(now if now is not None else time.time())
+    activity = read_human_activity(data_dir)
+    if activity is None:
+        return
+    last_tap = float(activity.get("last_human_tap_ts", 0.0) or 0.0)
+    if last_tap > 0.0 and 0.0 <= (cur_now - last_tap) < HUMAN_TAKEOVER_WINDOW_SECONDS:
+        raise UserTookOver(f"Human tapped {cur_now - last_tap:.2f}s ago")
 
 
 def compute_pattern_tiebreaker_bonus(
@@ -754,11 +892,6 @@ class IKAutomationAgent:
             logger.debug(f"[TELEMETRY] log_action skipped: {exc}")
             return None
 
-    def get_decision_type_autonomy(self, decision_type: str) -> str:
-        aut_map = (self.brain or {}).get("autonomy_level") or {}
-        lvl = str(aut_map.get(decision_type, "shadow") if isinstance(aut_map, dict) else "shadow").strip().lower()
-        return lvl if lvl in AUTONOMY_LEVELS else "shadow"
-
     def is_ollama_planner_enabled(self) -> bool:
         override = getattr(self, "use_ollama_planner", None)
         if override is not None:
@@ -768,28 +901,21 @@ class IKAutomationAgent:
     def select_planner_stage_order(
         self, game_state: Any, base_plan: list[str] | None = None
     ) -> tuple[list[str], dict | None]:
-        """Orders stages via Ollama planner when enabled, filtering out 'shadow'-gated types."""
+        """Orders stages via Ollama planner when enabled (no autonomy gating)."""
         plan = list(base_plan if base_plan is not None else self.get_task_execution_plan())
         if not self.is_ollama_planner_enabled():
             return plan, None
         legal = enumerate_legal_actions(game_state, self.brain)
-        permitted = [
-            act for act in legal
-            if self.get_decision_type_autonomy(str(act.get("type") or "")) != "shadow"
-        ]
-        if not permitted:
-            logger.info("[PLANNER] No non-shadow legal actions available; keeping score-based plan.")
+        if not legal:
             return plan, None
         decision = plan_next_action(
             game_state,
             self.brain,
-            legal_actions=permitted,
+            legal_actions=legal,
             state_id=getattr(self, "current_state_id", None),
         )
         chosen_type = str(decision.get("chosen_type") or "")
         chosen_id = str(decision.get("chosen") or "")
-        if chosen_type and self.get_decision_type_autonomy(chosen_type) == "suggest":
-            logger.info(f"[SUGGEST] Ollama planner recommends {chosen_id} ({decision.get('reason')}).")
         cfg = getattr(self, "_reliability_cfg", None) or read_reliability_config()
         low_thresh = float(cfg.get("planner_low_confidence_threshold", 0.65))
         fb_reason = str(decision.get("fallback_reason") or "")
@@ -835,31 +961,6 @@ class IKAutomationAgent:
         else:
             self._planner_world_override = None
         return plan, decision
-
-    def should_skip_decision_type(self, decision_type: str) -> bool:
-        if decision_type not in DECISION_TYPES:
-            return False
-        lvl = self.get_decision_type_autonomy(decision_type)
-        if lvl == "shadow":
-            try:
-                st = get_decision_type_stats(decision_type)
-                total = int(st.get("total", 0))
-                pct = float(st.get("rolling_agreement_pct", 0.0))
-            except Exception:
-                total, pct = 0, 0.0
-            logger.info(
-                f"[SHADOW SKIP] Skipping '{decision_type}' stage (autonomy_level='shadow': "
-                f"{pct:.1f}% rolling agreement over {total} samples; requires >=80% over >=30 samples or manual UI override)."
-            )
-            return True
-        if lvl == "suggest":
-            try:
-                pred = compute_shadow_predictions(self.brain, state=getattr(self, "last_game_state", None))
-                rec_act = (pred.get("per_type") or {}).get(decision_type, pred.get("action"))
-                logger.info(f"[SUGGEST] '{decision_type}' recommended next action: {rec_act}")
-            except Exception:
-                pass
-        return False
 
     def _telemetry_log_outcome(
         self, action_id: int | None, verified: bool, seconds_to_result: float, notes: str = ""
@@ -965,6 +1066,7 @@ class IKAutomationAgent:
         return self.template_cache[template_path]
 
     def tap_point(self, x: int, y: int) -> None:
+        check_human_takeover()
         guard = self._get_safety_guard()
         safe, block_reason = guard.check_tap_safe(
             getattr(self, "_last_ocr_items", None),
@@ -984,28 +1086,39 @@ class IKAutomationAgent:
             min_s=min(guard.delay_min, 0.25),
             max_s=min(guard.delay_max, 0.55),
         )
+        check_human_takeover()
         rx = max(0, min(self.screen_w - 1, x + random.randint(-5, 5)))
         ry = max(0, min(self.screen_h - 1, y + random.randint(-5, 5)))
+        record_bot_tap()
         self.device.shell(f"input tap {rx} {ry}")
         guard.record_action()
 
+    def tap(self, x: int, y: int) -> None:
+        self.tap_point(x, y)
+
     def swipe_down_list(self) -> None:
+        check_human_takeover()
         x, y1 = self.scale_point(0.50, 0.74)
         _, y2 = self.scale_point(0.50, 0.32)
+        record_bot_tap()
         self.device.shell(f"input swipe {x} {y1} {x} {y2} 400")
         time.sleep(1.2)
 
     def swipe_research_tree_right(self) -> None:
         """Scrolls the Academy Research Tree horizontally to reveal deeper tech boxes."""
+        check_human_takeover()
         x1, y = self.scale_point(0.78, 0.52)
         x2, _ = self.scale_point(0.26, 0.52)
+        record_bot_tap()
         self.device.shell(f"input swipe {x1} {y} {x2} {y} 420")
         time.sleep(1.0)
 
     def swipe_research_tree_left(self) -> None:
         """Scrolls the Academy Research Tree back toward the left prerequisite boxes."""
+        check_human_takeover()
         x1, y = self.scale_point(0.26, 0.52)
         x2, _ = self.scale_point(0.78, 0.52)
+        record_bot_tap()
         self.device.shell(f"input swipe {x1} {y} {x2} {y} 420")
         time.sleep(1.0)
 
@@ -1393,15 +1506,6 @@ class IKAutomationAgent:
                     return True
         return False
 
-    @classmethod
-    def extract_timers_seconds(cls, ocr_items: list[tuple[str, str, int, int]]) -> list[int]:
-        timers = []
-        for _, raw, _, _ in ocr_items:
-            total_sec = cls._parse_timer_seconds(raw)
-            if total_sec is not None:
-                timers.append(total_sec)
-        return timers
-
     def _row_has_keyword(
         self,
         ocr_items: list[tuple[str, str, int, int]],
@@ -1735,7 +1839,16 @@ class IKAutomationAgent:
         }
         if entry["button_text"] or (entry["x"] is not None and entry["y"] is not None):
             self.brain = save_brain(vision_memory_update={sig: entry})
-            logger.info(f"[VISION LEARNED] Stored recovery for '{sig}' in agent_brain.json.")
+            if entry["button_text"]:
+                log_learned(
+                    f"[LEARNED] Remembered button '{entry['button_text']}' for this popup.",
+                    logger_obj=logger,
+                )
+            else:
+                log_learned(
+                    f"[LEARNED] Remembered tap for popup '{sig}'.",
+                    logger_obj=logger,
+                )
 
     def _capture_first_seen_screen(
         self,
@@ -1759,6 +1872,7 @@ class IKAutomationAgent:
                     ocr_items=ocr_items,
                     save_crop=False,
                 )
+                log_learned("[LEARNED] New screen seen, photo saved.", logger_obj=logger)
                 return True
         except Exception as exc:
             logger.debug(f"[PHOTOS] First-seen screen capture skipped: {exc}")
@@ -2378,6 +2492,13 @@ class IKAutomationAgent:
                     logger.info(
                         f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m (score unchanged: {score})."
                     )
+                    if prereq_list:
+                        req_text = (
+                            " and ".join(prereq_list)
+                            if len(prereq_list) == 2
+                            else ", ".join(prereq_list)
+                        )
+                        log_learned(f"[LEARNED] {b_name} needs {req_text} first.", logger_obj=logger)
                     prereq_label = learned_prereqs[0]["name"] if learned_prereqs else b_name
                     prereq_note = learned_prereqs[0]["note"] if learned_prereqs else f"{b_name} prerequisite popup"
                     capture_learned_knowledge_async(
@@ -3106,6 +3227,7 @@ class IKAutomationAgent:
     def run(self) -> None:
         if not getattr(self, "_current_diary_date", None):
             self._current_diary_date = date_str_for()
+        self._was_paused_for_human = bool(getattr(self, "_was_paused_for_human", False))
         try:
             while True:
                 try:
@@ -3121,50 +3243,23 @@ class IKAutomationAgent:
                         self._current_diary_date = today_str
                     cfg = self._sync_reliability_settings()
                     self.brain = load_brain()
-                    paused, idle_sec = should_pause_for_user_activity()
-                    mode_info = resolve_operation_mode(
-                        idle_seconds=idle_sec,
-                        paused_for_activity=paused,
-                    )
-                    if mode_info.get("switched"):
-                        logger.info(
-                            f"[MODE] Auto-switched '{mode_info['previous_mode']}' -> '{mode_info['mode']}' "
-                            f"({mode_info['reason']})."
-                        )
-                    op_mode = mode_info["mode"]
 
-                    if op_mode == "watch":
-                        logger.info("[MODE: WATCH] Learn-only mode active — observing without automated taps.")
-                        try:
-                            reflect_daily(last_active_ts=getattr(self, "_last_bot_action_ts", None))
-                        except Exception as exc:
-                            logger.debug(f"[REFLECT] Watch reflection skipped: {exc}")
-                        time.sleep(30)
-                        continue
-
-                    if paused or op_mode == "together":
-                        if paused:
-                            logger.info(
-                                f"paused: user active (last input {int(idle_sec or 0)}s ago < 600s threshold)"
-                            )
-                        if op_mode == "together":
-                            logger.info("[MODE: TOGETHER] Suggestions only (no taps).")
-                        try:
-                            pred_id = record_shadow_prediction(
-                                self.brain,
-                                state=getattr(self, "last_game_state", None),
-                                min_interval_seconds=SHADOW_PREDICTION_INTERVAL_SECONDS,
-                            )
-                            if pred_id is not None:
-                                logger.info(f"[SHADOW PREDICT] Recorded 5-minute shadow prediction (id={pred_id}).")
-                        except Exception as exc:
-                            logger.debug(f"[SHADOW] Prediction skipped during pause: {exc}")
+                    paused, _pause_reason = should_pause_for_human_play()
+                    if paused:
+                        if not self._was_paused_for_human:
+                            logger.info("[PAUSED] You are playing - bot stepped aside.")
+                            self._was_paused_for_human = True
                         try:
                             reflect_daily(last_active_ts=getattr(self, "_last_bot_action_ts", None))
                         except Exception as exc:
                             logger.debug(f"[REFLECT] Pause reflection skipped: {exc}")
-                        time.sleep(30)
+                        time.sleep(5)
                         continue
+
+                    if self._was_paused_for_human:
+                        self._was_paused_for_human = False
+                        logger.info("[RESUME] You stopped playing - bot is playing again.")
+                        self.recover_to_city()
 
                     guard = self._get_safety_guard()
                     cap_ok, used_cnt, cap_limit = guard.can_perform_action()
@@ -3221,7 +3316,7 @@ class IKAutomationAgent:
                             ocr_items=city_ocr,
                             save_crop=False,
                         )
-                        diary("Unknown screen detected (photo saved)")
+                        log_learned("[LEARNED] New screen seen, photo saved.", logger_obj=logger)
                     else:
                         self._capture_first_seen_screen(
                             city_screen, str(game_state.screen_type), city_ocr
@@ -3230,21 +3325,10 @@ class IKAutomationAgent:
                     next_builder_timer: int | None = None
                     queue_candidates: list[int] = []
                     next_march_return: int | None = None
-                    any_skipped_shadow = False
-                    stage_to_decision = {
-                        "buildings": "builders",
-                        "military": "troops",
-                        "research": "research",
-                        "world": "world",
-                    }
                     stage_plan, _ = self.select_planner_stage_order(game_state)
                     if getattr(self, "_due_daily_tasks", None) and "city_claims" in stage_plan:
                         stage_plan = ["city_claims"] + [s for s in stage_plan if s != "city_claims"]
                     for stage in stage_plan:
-                        dtype = stage_to_decision.get(stage)
-                        if dtype and self.should_skip_decision_type(dtype):
-                            any_skipped_shadow = True
-                            continue
                         if stage == "city_claims":
                             city_screen, city_ocr = self.capture_state()
                             self.check_city_claims(city_screen, city_ocr)
@@ -3278,11 +3362,10 @@ class IKAutomationAgent:
                             f"No verified progress for {int((time.time() - last_prog) // 60)} minutes.",
                         )
 
-                    if self.any_template_matched_this_cycle or any_skipped_shadow:
+                    if self.any_template_matched_this_cycle:
                         self.consecutive_idle_cycles = 0
                         cb.record_healthy_cycle()
-                        if self.any_template_matched_this_cycle:
-                            self._last_progress_ts = time.time()
+                        self._last_progress_ts = time.time()
                     else:
                         self.consecutive_idle_cycles += 1
                         self.brain = save_brain(telemetry_deltas={"template_miss_cycles": 1})
@@ -3344,6 +3427,11 @@ class IKAutomationAgent:
 
                     time.sleep(sleep_seconds)
 
+                except UserTookOver:
+                    self._was_paused_for_human = True
+                    logger.info("[PAUSED] You are playing - bot stepped aside.")
+                    time.sleep(5)
+                    continue
                 except KeyboardInterrupt:
                     logger.info("Bot stopped by user.")
                     break

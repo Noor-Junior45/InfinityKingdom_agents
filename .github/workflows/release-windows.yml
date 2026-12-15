@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag / version (e.g. v1.1.0)"
+        description: "Release tag / version (e.g. v1.1.1)"
         required: true
-        default: "v1.1.0"
+        default: "v1.1.1"
 
 permissions:
   contents: write
@@ -37,7 +37,7 @@ jobs:
           }
           $cleanVer = $tag.TrimStart("v")
           if ($cleanVer -notmatch '^\d+\.\d+(\.\d+)?(\.\d+)?$') {
-            $cleanVer = "1.1.0"
+            $cleanVer = "1.1.1"
           }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$cleanVer" >> $env:GITHUB_OUTPUT

@@ -50,7 +50,7 @@ def _resolve_data_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 SUPPORTED_PYTHON_MIN = (3, 10)
 SUPPORTED_PYTHON_MAX = (3, 12)
 
@@ -94,7 +94,6 @@ def get_current_debug_log_path(data_dir: str | None = None, now: Any = None) -> 
         return os.path.join(base, "logs", f"debug-{stamp}.log")
 
 
-IK_LOG = get_current_debug_log_path(DATA_DIR)
 TEACH_LOG = os.path.join(DATA_DIR, "teach_agent.log")
 BRAIN_FILE_PATH = os.path.join(DATA_DIR, "agent_brain.json")
 
@@ -530,171 +529,18 @@ def build_learner_command(py_exe: str, frozen: bool | None = None) -> list[str]:
 
 
 def build_reset_brain_command(py_exe: str, frozen: bool | None = None) -> list[str]:
-    """Constructs the brain reset subprocess command line (source or standalone .exe)."""
+    """Constructs the brain backup + reset subprocess command line (source or standalone .exe)."""
     use_frozen = is_frozen_bundle() if frozen is None else frozen
     if use_frozen:
         return [py_exe, "--worker-reset-brain"]
-    return [py_exe, "-c", "from brain_lock import reset_brain; reset_brain()"]
-
-
-SHADOW_DECISION_TYPES: tuple[tuple[str, str], ...] = (
-    ("builders", "Builders"),
-    ("troops", "Troops"),
-    ("research", "Research"),
-    ("world", "World"),
-)
-
-
-def list_brain_versions_safe() -> list[str]:
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import brain_lock as _bl  # type: ignore
-
-        return _bl.list_brain_versions()
-    except Exception:
-        return []
-
-
-def rollback_brain_safe(version: str) -> dict[str, Any] | None:
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import brain_lock as _bl  # type: ignore
-
-        return _bl.rollback_brain(version)
-    except Exception:
-        return None
-
-
-def load_daily_metrics_safe(days: int = 7) -> dict[str, Any]:
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import game_state as _gs  # type: ignore
-
-        return _gs.compute_daily_metrics(days=days)
-    except Exception:
-        return {"daily": [], "summary": {}, "regressions": []}
-
-
-def load_playbook_rules_safe() -> list[dict[str, Any]]:
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import memory as _mem  # type: ignore
-
-        return _mem.list_playbook_rules()
-    except Exception:
-        return []
-
-
-def pin_playbook_rule_safe(rule_id: int, pinned: bool) -> bool:
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import memory as _mem  # type: ignore
-
-        return _mem.pin_playbook_rule(rule_id, pinned=pinned)
-    except Exception:
-        return False
-
-
-def edit_playbook_rule_safe(
-    rule_id: int,
-    rule_text: str | None = None,
-    decision_type: str | None = None,
-) -> bool:
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import memory as _mem  # type: ignore
-
-        return _mem.edit_playbook_rule(rule_id, rule_text=rule_text, decision_type=decision_type)
-    except Exception:
-        return False
-
-
-def delete_playbook_rule_safe(rule_id: int) -> bool:
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import memory as _mem  # type: ignore
-
-        return _mem.delete_playbook_rule(rule_id)
-    except Exception:
-        return False
-
-
-def load_skills_safe() -> list[dict[str, Any]]:
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import memory as _mem  # type: ignore
-
-        return _mem.list_skills()
-    except Exception:
-        return []
-
-
-def load_shadow_stats_safe() -> dict[str, dict[str, Any]]:
-    """Reads per-decision-type shadow agreement stats safely from game_state SQLite."""
-    defaults = {
-        k: {"total": 0, "matches": 0, "rolling_agreement_pct": 0.0, "updated_at": 0.0}
-        for k, _ in SHADOW_DECISION_TYPES
-    }
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import game_state as _gs  # type: ignore
-
-        raw = _gs.get_decision_type_stats()
-        if isinstance(raw, dict):
-            for k, _ in SHADOW_DECISION_TYPES:
-                if isinstance(raw.get(k), dict):
-                    defaults[k] = raw[k]
-            return defaults
-    except Exception:
-        pass
-    return defaults
-
-
-def set_autonomy_level_safe(decision_type: str, level: str) -> dict[str, Any] | None:
-    """Applies a manual autonomy_level override exclusively via brain_lock."""
-    if BASE_DIR not in sys.path:
-        sys.path.insert(0, BASE_DIR)
-    try:
-        import brain_lock as _bl  # type: ignore
-
-        return _bl.set_manual_autonomy_level(decision_type, level)
-    except ImportError:
-        pass
-    except Exception:
-        return None
-    py_exe = VENV_PYTHON if os.path.exists(VENV_PYTHON) else None
-    if not py_exe:
-        return None
-    try:
-        res = subprocess.run(
-            [
-                py_exe,
-                "-c",
-                "import json, sys; from brain_lock import set_manual_autonomy_level; "
-                "print(json.dumps(set_manual_autonomy_level(sys.argv[1], sys.argv[2])))",
-                decision_type,
-                level,
-            ],
-            cwd=DATA_DIR,
-            capture_output=True,
-            text=True,
-            timeout=6,
-            creationflags=_no_window_flags(),
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return json.loads(res.stdout.strip().splitlines()[-1])
-    except Exception:
-        pass
-    return None
+    return [
+        py_exe,
+        "-c",
+        "from brain_lock import snapshot_brain_version, reset_brain; "
+        "fname = snapshot_brain_version(label='before-reset'); "
+        "reset_brain(); "
+        "print(fname)",
+    ]
 
 
 def load_brain_safe() -> dict[str, Any] | None:
@@ -769,12 +615,9 @@ def extract_stats(brain: dict[str, Any] | None) -> dict[str, int]:
 
 def format_stats_line(
     stats: dict[str, int],
-    mode: str = "away",
     idle_pct: float = 0.0,
 ) -> str:
     """Formats the compact single-row dashboard metrics bar matching the desktop layout."""
-    mode_key = str(mode or "away").strip().lower()
-    mode_label = "Suggest" if mode_key == "together" else ("Watch" if mode_key == "watch" else "Auto")
     idle_val = max(0.0, float(idle_pct or 0.0))
     parts = [
         f"Cycles: {int(stats.get('cycles', 0) or 0):,}",
@@ -783,7 +626,6 @@ def format_stats_line(
         f"Research: {int(stats.get('research_started', 0) or 0):,}",
         f"Farmed: {int(stats.get('resources_gathered', 0) or 0):,}",
         f"Idle: {idle_val:.0f}%",
-        f"Mode: {mode_label}",
     ]
     return " | ".join(parts)
 
@@ -1274,14 +1116,16 @@ def classify_log_line(line: str) -> str:
         return "system"
     if any(tok in upper for tok in ("[ERROR]", "[CRITICAL]", "TRACEBACK", "EXCEPTION", "FAILED")):
         return "error"
-    if any(tok in upper for tok in ("[WARNING]", "[WARN]", "COOLDOWN", "NO ACTIVE ADB", "PAUSED: USER ACTIVE", "[SHADOW SKIP]", "[PLANNER FALLBACK]")):
+    if any(tok in upper for tok in ("[WARNING]", "[WARN]", "COOLDOWN", "NO ACTIVE ADB", "[PAUSED]", "PAUSED: USER ACTIVE", "[PLANNER FALLBACK]")):
         return "warning"
+    if "[LEARNED]" in upper or "[LEARNED " in upper:
+        return "learned"
     if any(
         tok in upper
-        for tok in ("[LEARNED", "[UNLOCKED]", "[ADAPTIVE]", "[VISION", "[KNOWLEDGE]", "UPGRADE STARTED", "CONNECTED TO", "READY", "SUCCESS")
+        for tok in ("[RESUME]", "[UNLOCKED]", "[ADAPTIVE]", "[VISION", "[KNOWLEDGE]", "UPGRADE STARTED", "CONNECTED TO", "READY", "SUCCESS")
     ):
         return "success"
-    if any(tok in upper for tok in ("[UI]", "[ADB]", "[SETUP]", "[DEBUG", "[DIAG]", "[SHADOW", "[SUGGEST]", "[PLANNER]", "[REFLECT]", "[SKILLS]", "[PLAYBOOK]")):
+    if any(tok in upper for tok in ("[UI]", "[ADB]", "[SETUP]", "[DEBUG", "[DIAG]", "[PLANNER]", "[REFLECT]", "[SKILLS]", "[PLAYBOOK]")):
         return "system"
     return "info"
 
@@ -1294,7 +1138,7 @@ def filter_log_lines(
     if level_filter == "all":
         return list(entries)
     if level_filter == "info":
-        return [e for e in entries if e[1] in ("info", "success", "system")]
+        return [e for e in entries if e[1] in ("info", "success", "learned", "system")]
     return [e for e in entries if e[1] == level_filter]
 
 
@@ -1315,11 +1159,6 @@ def _enable_windows_dpi_awareness() -> None:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
-
-
-def _sanitize_mode_str(raw: Any, default: str = "away") -> str:
-    val = str(raw or "").strip().lower()
-    return val if val in ("away", "together", "watch") else default
 
 
 def _clamp_int_cfg(raw: Any, default: int, lo: int, hi: int) -> int:
@@ -1347,9 +1186,6 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         "autoscroll": True,
         "debug_mode": False,
         "pause_on_user_active": True,
-        "mode": "away",
-        "auto_restore_mode": "",
-        "auto_mode_switch": True,
         "bluestacks_path": "",
         "server_timezone": "UTC",
         "server_reset_hour": 0,
@@ -1374,6 +1210,9 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         "github_token",
         "knowledge_capture",
         "privacy_acknowledged",
+        "mode",
+        "auto_restore_mode",
+        "auto_mode_switch",
     )
     try:
         path = Path(config_path)
@@ -1384,7 +1223,6 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
             return defaults
         had_legacy_keys = any(k in raw for k in legacy_removed_keys)
         port, _ = sanitize_adb_port(str(raw.get("adb_port", "5555")))
-        auto_restore = str(raw.get("auto_restore_mode") or "").strip().lower()
         d_min = _clamp_float_cfg(raw.get("human_delay_min", 0.35), 0.35, 0.0, 5.0)
         d_max = _clamp_float_cfg(raw.get("human_delay_max", 1.15), 1.15, d_min, 10.0)
         cleaned = {
@@ -1396,9 +1234,6 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
             "autoscroll": bool(raw.get("autoscroll", True)),
             "debug_mode": bool(raw.get("debug_mode", False)),
             "pause_on_user_active": bool(raw.get("pause_on_user_active", True)),
-            "mode": _sanitize_mode_str(raw.get("mode", "away")),
-            "auto_restore_mode": auto_restore if auto_restore in ("away", "together", "watch") else "",
-            "auto_mode_switch": bool(raw.get("auto_mode_switch", raw.get("pause_on_user_active", True))),
             "bluestacks_path": str(raw.get("bluestacks_path") or "").strip(),
             "server_timezone": str(raw.get("server_timezone") or "UTC").strip() or "UTC",
             "server_reset_hour": _clamp_int_cfg(raw.get("server_reset_hour", 0), 0, 0, 23),
@@ -1441,10 +1276,12 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
             "github_token",
             "knowledge_capture",
             "privacy_acknowledged",
+            "mode",
+            "auto_restore_mode",
+            "auto_mode_switch",
         ):
             merged.pop(old_key, None)
         port, _ = sanitize_adb_port(str(merged.get("adb_port", "5555")))
-        auto_restore = str(merged.get("auto_restore_mode") or "").strip().lower()
         d_min = _clamp_float_cfg(merged.get("human_delay_min", 0.35), 0.35, 0.0, 5.0)
         d_max = _clamp_float_cfg(merged.get("human_delay_max", 1.15), 1.15, d_min, 10.0)
         payload = {
@@ -1456,9 +1293,6 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
             "autoscroll": bool(merged.get("autoscroll", True)),
             "debug_mode": bool(merged.get("debug_mode", False)),
             "pause_on_user_active": bool(merged.get("pause_on_user_active", True)),
-            "mode": _sanitize_mode_str(merged.get("mode", "away")),
-            "auto_restore_mode": auto_restore if auto_restore in ("away", "together", "watch") else "",
-            "auto_mode_switch": bool(merged.get("auto_mode_switch", True)),
             "bluestacks_path": str(merged.get("bluestacks_path") or "").strip(),
             "server_timezone": str(merged.get("server_timezone") or "UTC").strip() or "UTC",
             "server_reset_hour": _clamp_int_cfg(merged.get("server_reset_hour", 0), 0, 0, 23),
@@ -1717,16 +1551,13 @@ def export_diagnostics_zip(
         # 7-day metrics & regression check (never copying raw image/token artifacts)
         metrics_payload: dict[str, Any] = {}
         try:
-            if db_path:
-                import game_state as _gs  # type: ignore
+            import game_state as _gs  # type: ignore
 
-                daily_rows = _gs.compute_daily_metrics(days=7, db_path=db_path)
-                metrics_payload = {
-                    "daily": daily_rows,
-                    "regressions": _gs.detect_metric_regressions(daily_rows),
-                }
-            else:
-                metrics_payload = load_daily_metrics_safe()
+            daily_rows = _gs.compute_daily_metrics(days=7, db_path=db_path)
+            metrics_payload = {
+                "daily": daily_rows,
+                "regressions": _gs.detect_metric_regressions(daily_rows),
+            }
         except Exception as exc:
             metrics_payload = {"error": str(exc)}
 
@@ -2347,14 +2178,9 @@ class IKAgentDashboard:
         prefs = load_launcher_config()
         self._window_icon_img: Any = None
         self._setup_win: Any = None
-        self._shadow_win: Any = None
-        self._playbook_win: Any = None
-        self._metrics_win: Any = None
         self._last_regression_warn_key: str = ""
-        self.rollback_version_var = tk.StringVar(value="")
         self._reliability_win: Any = None
-        self.mode_var = tk.StringVar(value=prefs.get("mode", "away"))
-        self.auto_mode_switch_var = tk.BooleanVar(value=prefs.get("auto_mode_switch", True))
+        self._learner_started_by_bot: bool = False
         self.bluestacks_path_var = tk.StringVar(value=str(prefs.get("bluestacks_path") or ""))
         self.server_tz_var = tk.StringVar(value=str(prefs.get("server_timezone") or "UTC"))
         self.server_reset_hour_var = tk.StringVar(value=str(prefs.get("server_reset_hour", 0)))
@@ -2367,9 +2193,6 @@ class IKAgentDashboard:
         self.telegram_chat_id_var = tk.StringVar(value=str(prefs.get("telegram_chat_id") or ""))
         self.discord_enabled_var = tk.BooleanVar(value=prefs.get("discord_enabled", False))
         self.discord_webhook_var = tk.StringVar(value=str(prefs.get("discord_webhook_url") or ""))
-        self._playbook_rules_cache: list[dict[str, Any]] = []
-        self._shadow_stat_vars: dict[str, Any] = {}
-        self._shadow_level_vars: dict[str, Any] = {}
         self._vision_popup: Any = None
         self._ollama_online: bool | None = None
         self._downloaded_vision_models: set[str] = set()
@@ -2386,10 +2209,7 @@ class IKAgentDashboard:
         )
         self.adb_status_var = tk.StringVar(value="Waiting for environment check...")
         self.stats_var = tk.StringVar(
-            value=format_stats_line(
-                extract_stats(None),
-                mode=str(prefs.get("mode") or "away"),
-            )
+            value=format_stats_line(extract_stats(None))
         )
         self.stats_sync_var = tk.StringVar(value="Waiting for sync...")
         self.priority_detail_var = tk.StringVar(value="Loading progress from agent_brain.json...")
@@ -2473,8 +2293,6 @@ class IKAgentDashboard:
                 "autoscroll": self.autoscroll_var.get(),
                 "debug_mode": self.debug_mode_var.get(),
                 "pause_on_user_active": self.pause_on_user_active_var.get(),
-                "mode": _sanitize_mode_str(self.mode_var.get()),
-                "auto_mode_switch": self.auto_mode_switch_var.get(),
                 "bluestacks_path": self.bluestacks_path_var.get().strip(),
                 "server_timezone": self.server_tz_var.get().strip() or "UTC",
                 "server_reset_hour": _clamp_int_cfg(self.server_reset_hour_var.get(), 0, 0, 23),
@@ -2980,22 +2798,6 @@ class IKAgentDashboard:
         )
         self.view_toggle.pack(side=tk.LEFT)
 
-        # Separate Tools button placed directly beside the Live Logs / Progress Log switcher
-        tools_wrap = tk.Frame(row, bg=THEME["border_strong"], padx=1, pady=1)
-        tools_wrap.pack(side=tk.LEFT, padx=(self._s(8), 0))
-        self.btn_agent_tools = self._make_mini_button(
-            tools_wrap,
-            text="⚙ Tools",
-            command=self.open_agent_tools_panel,
-            bg=THEME["bg_surface"],
-            hover_bg=THEME["bg_hover"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 8, "bold"),
-            padx=self._s(10),
-            pady=self._s(4),
-        )
-        self.btn_agent_tools.pack(side=tk.LEFT)
-
         # Contextual toolbar container on the exact same row (no duplicate switchers)
         self._context_toolbar_host = tk.Frame(row, bg=THEME["bg_canvas"])
         self._context_toolbar_host.pack(side=tk.RIGHT, fill=tk.Y)
@@ -3143,6 +2945,7 @@ class IKAgentDashboard:
         self.log_box.tag_configure("info", foreground="#E2E8F0")
         self.log_box.tag_configure("system", foreground="#60A5FA")
         self.log_box.tag_configure("success", foreground="#4ADE80")
+        self.log_box.tag_configure("learned", foreground="#2DD4BF")
         self.log_box.tag_configure("warning", foreground="#FBBF24")
         self.log_box.tag_configure("error", foreground="#F87171")
 
@@ -3593,7 +3396,7 @@ class IKAgentDashboard:
             if show_in_view:
                 if (
                     self._active_log_level == "all"
-                    or (self._active_log_level == "info" and level in ("info", "success", "system"))
+                    or (self._active_log_level == "info" and level in ("info", "success", "learned", "system"))
                     or level == self._active_log_level
                 ):
                     added_visible.append(entry)
@@ -3634,7 +3437,7 @@ class IKAgentDashboard:
             self._rerender_log_box()
         elif (
             self._active_log_level == "all"
-            or (self._active_log_level == "info" and level in ("info", "success", "system"))
+            or (self._active_log_level == "info" and level in ("info", "success", "learned", "system"))
             or level == self._active_log_level
         ):
             self._insert_log_entries([entry])
@@ -3973,12 +3776,7 @@ class IKAgentDashboard:
         stats = extract_stats(brain)
         for key, _ in STAT_DEFINITIONS:
             self.stat_vars[key].set(f"{stats[key]:,}")
-        mode_val = "away"
-        try:
-            mode_val = str(self.mode_var.get() or load_launcher_config().get("mode") or "away")
-        except Exception:
-            pass
-        self.stats_var.set(format_stats_line(stats, mode=mode_val))
+        self.stats_var.set(format_stats_line(stats))
         self._render_priority_table()
 
     def refresh_brain_clicked(self) -> None:
@@ -4032,12 +3830,46 @@ class IKAgentDashboard:
         else:
             self.start_bot()
 
+    def _set_learner_button_running(self, running: bool) -> None:
+        if not hasattr(self, "btn_learner"):
+            return
+        if running:
+            self.btn_learner.set_palette(
+                THEME["red"], THEME["red_hover"], THEME["red_press"], THEME["red_border"]
+            )
+            self.btn_learner.configure(text="■  Stop Learner")
+        else:
+            self.btn_learner.set_palette(
+                THEME["sky"], THEME["sky_hover"], THEME["sky_press"], THEME["sky_border"]
+            )
+            self.btn_learner.configure(text="👁  Start Learner")
+
+    def _launch_learner_process(self, *, started_by_bot: bool) -> bool:
+        if self.teach_proc and self.teach_proc.poll() is None:
+            return True
+        py_exe = (
+            sys.executable
+            if is_frozen_bundle()
+            else (VENV_PYTHONW if os.path.exists(VENV_PYTHONW) else sys.executable)
+        )
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            self.teach_proc = subprocess.Popen(
+                build_learner_command(py_exe),
+                cwd=DATA_DIR,
+                creationflags=flags,
+            )
+            self._learner_started_by_bot = bool(started_by_bot)
+            self._set_learner_button_running(True)
+            self.append_log("[UI] Started Background Gameplay Learner (watching manual play).")
+            return True
+        except Exception as e:
+            self.append_log(f"[ERROR] Failed to start Gameplay Learner: {e}")
+            return False
+
     def start_bot(self, reset_first: bool = False) -> None:
         if self._starting_bot or (self.bot_proc and self.bot_proc.poll() is None):
             return
-
-        if self.teach_proc and self.teach_proc.poll() is None:
-            self.stop_learner(log_message="[UI] Learner stopped because the Bot started.")
 
         port, valid = sanitize_adb_port(self.adb_port_var.get())
         if not valid:
@@ -4090,6 +3922,8 @@ class IKAgentDashboard:
                     self._set_bot_button_running(True)
                     self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
                     self.append_log("[UI] Started Autonomous Farming Bot.")
+                    if not (self.teach_proc and self.teach_proc.poll() is None):
+                        self._launch_learner_process(started_by_bot=True)
 
                 self._safe_after(0, on_started)
             except Exception as e:
@@ -4134,6 +3968,9 @@ class IKAgentDashboard:
         self.append_log(log_message or "[UI] Stopped Farming Bot.")
         if was_running:
             self._record_stop_diary_summary("Bot")
+        if getattr(self, "_learner_started_by_bot", False):
+            self._learner_started_by_bot = False
+            self.stop_learner()
 
     def stop_learner(self, log_message: str | None = None) -> bool:
         was_running = bool(self.teach_proc and self.teach_proc.poll() is None)
@@ -4144,11 +3981,8 @@ class IKAgentDashboard:
             except subprocess.TimeoutExpired:
                 self.teach_proc.kill()
         self.teach_proc = None
-        if hasattr(self, "btn_learner"):
-            self.btn_learner.set_palette(
-                THEME["sky"], THEME["sky_hover"], THEME["sky_press"], THEME["sky_border"]
-            )
-            self.btn_learner.configure(text="👁  Start Learner")
+        self._learner_started_by_bot = False
+        self._set_learner_button_running(False)
         if was_running or log_message:
             self.append_log(log_message or "[UI] Stopped Background Gameplay Learner.")
         if was_running:
@@ -4159,27 +3993,7 @@ class IKAgentDashboard:
         if self.teach_proc and self.teach_proc.poll() is None:
             self.stop_learner()
         else:
-            if self._starting_bot or (self.bot_proc and self.bot_proc.poll() is None):
-                self.stop_bot(log_message="[UI] Bot stopped because the Learner started.")
-            py_exe = (
-                sys.executable
-                if is_frozen_bundle()
-                else (VENV_PYTHONW if os.path.exists(VENV_PYTHONW) else sys.executable)
-            )
-            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            try:
-                self.teach_proc = subprocess.Popen(
-                    build_learner_command(py_exe),
-                    cwd=DATA_DIR,
-                    creationflags=flags,
-                )
-                self.btn_learner.set_palette(
-                    THEME["red"], THEME["red_hover"], THEME["red_press"], THEME["red_border"]
-                )
-                self.btn_learner.configure(text="■  Stop Learner")
-                self.append_log("[UI] Started Background Gameplay Learner (watching manual play).")
-            except Exception as e:
-                self.append_log(f"[ERROR] Failed to start Gameplay Learner: {e}")
+            self._launch_learner_process(started_by_bot=False)
 
     def reset_brain_clicked(self) -> None:
         if self._resetting_brain:
@@ -4204,17 +4018,21 @@ class IKAgentDashboard:
                     else (VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable)
                 )
                 flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                subprocess.run(
+                res = subprocess.run(
                     build_reset_brain_command(py_exe),
                     cwd=DATA_DIR,
                     check=True,
+                    capture_output=True,
+                    text=True,
                     creationflags=flags,
                 )
+                lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+                backup_name = lines[-1] if lines else "brain_versions/before-reset.json"
 
                 def on_done() -> None:
                     self._resetting_brain = False
                     self._set_button_enabled(self.btn_reset_brain, True)
-                    self.append_log("[UI] Brain reset to agent_brain.default.json.")
+                    self.append_log(f"[UI] Brain backed up as {backup_name}, then reset.")
                     self._request_brain_refresh(force=True)
                     if was_running:
                         self.start_bot()
@@ -4305,10 +4123,8 @@ class IKAgentDashboard:
 
         if self.teach_proc and self.teach_proc.poll() is not None:
             self.teach_proc = None
-            self.btn_learner.set_palette(
-                THEME["sky"], THEME["sky_hover"], THEME["sky_press"], THEME["sky_border"]
-            )
-            self.btn_learner.configure(text="👁  Start Learner")
+            self._learner_started_by_bot = False
+            self._set_learner_button_running(False)
 
         self._safe_after(POLL_INTERVAL_MS, self._poll_status_and_logs)
 
@@ -4566,49 +4382,17 @@ class IKAgentDashboard:
             planner_var.set(_planner_text(new_val))
             self.append_log(f"[UI] Ollama Strategic Planner set to {'ON' if new_val else 'OFF'}.")
 
-        add_row("7. Activity-Aware Pause (10m Idle Guard)", activity_pause_var, "Toggle Pause", toggle_activity_pause)
-        versions_init = list_brain_versions_safe()
-        if versions_init and not self.rollback_version_var.get():
-            self.rollback_version_var.set(versions_init[0])
-        rb_status_var = tk.StringVar(
-            value=f"{len(versions_init)} snapshot(s) in brain_versions/ (latest: {versions_init[0]})"
-            if versions_init
-            else "No snapshots in brain_versions/ yet"
-        )
+        add_row("7. Activity-Aware Pause (Game Tap Guard)", activity_pause_var, "Toggle Pause", toggle_activity_pause)
         add_row("8. Ollama Strategic Planner (/api/chat)", planner_var, "Toggle Planner", toggle_ollama_planner)
-        rb_row = tk.Frame(checklist_card, bg=THEME["bg_surface"], pady=6)
-        rb_row.pack(fill=tk.X)
-        rb_left = tk.Frame(rb_row, bg=THEME["bg_surface"])
-        rb_left.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        tk.Label(rb_left, text="9. Brain Version Rollback (Last 14 Nightly)", font=(self.ui_font, 9, "bold"), fg=THEME["text_primary"], bg=THEME["bg_surface"], anchor="w").pack(fill=tk.X)
-        tk.Label(rb_left, textvariable=rb_status_var, font=(self.ui_font, 8), fg=THEME["text_secondary"], bg=THEME["bg_surface"], anchor="w").pack(fill=tk.X, pady=(2, 0))
-        self.setup_rollback_combo = ttk.Combobox(rb_row, textvariable=self.rollback_version_var, values=tuple(versions_init), state="readonly", width=22, style="Dark.TCombobox")
-        self.setup_rollback_combo.pack(side=tk.LEFT, padx=(6, 6))
-        RoundedButton(
-            rb_row,
-            text="Rollback",
-            command=lambda: (self.rollback_selected_brain(), rb_status_var.set(f"Restored: {self.rollback_version_var.get()}")),
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 8, "bold"),
-            width=82,
-            height=28,
-            radius=6,
-            parent_bg=THEME["bg_surface"],
-        ).pack(side=tk.RIGHT)
-        tk.Frame(checklist_card, bg=THEME["border"], height=1).pack(fill=tk.X)
         rel_summary_var = tk.StringVar(
             value=(
-                f"Mode={self.mode_var.get().upper()} · Cap={self.hourly_action_cap_var.get()}/h · "
+                f"Cap={self.hourly_action_cap_var.get()}/h · "
                 f"Reset={self.server_reset_hour_var.get()}:00 {self.server_tz_var.get()} · "
                 f"Breaker={'ON (' + self.max_failed_recoveries_var.get() + ')' if self.stop_on_failure_var.get() else 'OFF'}"
             )
         )
         add_row(
-            "10. Always-On Mode, Watchdogs & Alerts",
+            "9. Always-On Mode, Watchdogs & Alerts",
             rel_summary_var,
             "Configure",
             self.open_reliability_panel,
@@ -4704,837 +4488,6 @@ class IKAgentDashboard:
         win.bind("<Escape>", close_modal)
         run_check_ollama()
 
-    def _refresh_shadow_panel_data(self, brain: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-        b = brain if isinstance(brain, dict) else (load_brain_safe() or {})
-        aut_map = b.get("autonomy_level") if isinstance(b.get("autonomy_level"), dict) else {}
-        ovr_map = b.get("autonomy_manual_overrides") if isinstance(b.get("autonomy_manual_overrides"), dict) else {}
-        stats = load_shadow_stats_safe()
-        for dtype, _label in SHADOW_DECISION_TYPES:
-            row = stats.get(dtype, {})
-            total = int(row.get("total", 0))
-            matches = int(row.get("matches", 0))
-            pct = float(row.get("rolling_agreement_pct", 0.0))
-            lvl = str(aut_map.get(dtype, "shadow"))
-            tag = " [Manual]" if ovr_map.get(dtype) else (" [Auto-ready]" if total >= 30 and pct >= 80.0 else "")
-            if dtype in self._shadow_stat_vars:
-                self._shadow_stat_vars[dtype].set(
-                    f"{pct:.1f}% agreement ({matches}/{total} samples · rolling 50){tag}"
-                )
-            if dtype in self._shadow_level_vars:
-                self._shadow_level_vars[dtype].set(lvl)
-        return stats
-
-    def open_agent_tools_panel(self) -> None:
-        """Opens one unified Agent Tools hub combining Reliability, Metrics, Playbook, and Shadow."""
-        if getattr(self, "_tools_win", None) is not None:
-            try:
-                if self._tools_win.winfo_exists():
-                    self._tools_win.lift()
-                    self._tools_win.focus_force()
-                    return
-            except Exception:
-                self._tools_win = None
-
-        win = tk.Toplevel(self.root)
-        self._tools_win = win
-        win.title(f"IK-Agent v{APP_VERSION} — Agent Tools")
-        win.geometry("500x320")
-        win.resizable(False, False)
-        win.configure(bg=THEME["bg_canvas"])
-        win.transient(self.root)
-
-        body = tk.Frame(win, bg=THEME["bg_canvas"], padx=16, pady=14)
-        body.pack(fill=tk.BOTH, expand=True)
-
-        tk.Label(
-            body,
-            text="Agent Tools",
-            font=(self.ui_font, 11, "bold"),
-            fg=THEME["text_primary"],
-            bg=THEME["bg_canvas"],
-            anchor="w",
-        ).pack(fill=tk.X)
-
-        tk.Label(
-            body,
-            text="Manage bot safety, backups, learned rules, and per-task autonomy.",
-            font=(self.ui_font, 8),
-            fg=THEME["text_muted"],
-            bg=THEME["bg_canvas"],
-            anchor="w",
-        ).pack(fill=tk.X, pady=(2, 10))
-
-        def _close_tools(_evt: Any = None) -> None:
-            self._tools_win = None
-            try:
-                win.destroy()
-            except Exception:
-                pass
-
-        def _launch(fn: Any) -> None:
-            _close_tools()
-            fn()
-
-        cards = (
-            (
-                "Safety & Bot Mode",
-                "Set Auto / Suggest / Watch mode, hourly safety limits, and Discord/Telegram alerts.",
-                self.open_reliability_panel,
-            ),
-            (
-                "Backup & Restore",
-                "Restore a saved brain backup or export a clean diagnostics report.",
-                self.open_metrics_panel,
-            ),
-            (
-                "Learned Rules",
-                "Pin or remove gameplay rules learned from your manual play.",
-                self.open_playbook_panel,
-            ),
-            (
-                "Task Control",
-                "Choose Auto, Suggest, or Watch separately for Buildings, Troops, Research, and World.",
-                self.open_shadow_panel,
-            ),
-        )
-
-        for title, desc, handler in cards:
-            row = tk.Frame(
-                body,
-                bg=THEME["bg_surface"],
-                highlightbackground=THEME["border"],
-                highlightthickness=1,
-                padx=12,
-                pady=8,
-            )
-            row.pack(fill=tk.X, pady=(0, 7))
-            txt = tk.Frame(row, bg=THEME["bg_surface"])
-            txt.pack(side=tk.LEFT, fill=tk.X, expand=True)
-            tk.Label(
-                txt,
-                text=title,
-                font=(self.ui_font, 9, "bold"),
-                fg=THEME["text_primary"],
-                bg=THEME["bg_surface"],
-                anchor="w",
-            ).pack(fill=tk.X)
-            tk.Label(
-                txt,
-                text=desc,
-                font=(self.ui_font, 8),
-                fg=THEME["text_muted"],
-                bg=THEME["bg_surface"],
-                anchor="w",
-                wraplength=365,
-                justify=tk.LEFT,
-            ).pack(fill=tk.X)
-            RoundedButton(
-                row,
-                text="Open",
-                command=lambda fn=handler: _launch(fn),
-                bg=THEME["blue"],
-                hover_bg=THEME["blue_hover"],
-                press_bg=THEME["blue_press"],
-                border_color=THEME["blue_border"],
-                fg="#FFFFFF",
-                font=(self.ui_font, 8, "bold"),
-                width=68,
-                height=28,
-                radius=6,
-                parent_bg=THEME["bg_surface"],
-            ).pack(side=tk.RIGHT, padx=(10, 0))
-
-        footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=4)
-        footer.pack(fill=tk.X)
-        RoundedButton(
-            footer,
-            text="Close",
-            command=_close_tools,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 8, "bold"),
-            width=84,
-            height=30,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.RIGHT)
-
-        win.protocol("WM_DELETE_WINDOW", _close_tools)
-        win.bind("<Escape>", _close_tools)
-
-    def open_shadow_panel(self) -> None:
-        """Opens the Shadow Mode agreement & autonomy level panel."""
-        if self._shadow_win is not None:
-            try:
-                if self._shadow_win.winfo_exists():
-                    self._refresh_shadow_panel_data()
-                    self._shadow_win.lift()
-                    self._shadow_win.focus_force()
-                    return
-            except Exception:
-                self._shadow_win = None
-
-        win = tk.Toplevel(self.root)
-        self._shadow_win = win
-        win.title("IK-Agent — Shadow Mode & Autonomy")
-        win.geometry("540x345")
-        win.resizable(False, False)
-        win.configure(bg=THEME["bg_canvas"])
-        win.transient(self.root)
-
-        if os.name == "nt" and os.path.exists(ICON_ICO):
-            try:
-                win.iconbitmap(ICON_ICO)
-            except Exception:
-                pass
-
-        body = tk.Frame(win, bg=THEME["bg_canvas"], padx=18, pady=16)
-        body.pack(fill=tk.BOTH, expand=True)
-
-        tk.Label(
-            body,
-            text="Shadow Mode Agreement & Autonomy",
-            font=(self.ui_font, 13, "bold"),
-            fg=THEME["text_primary"],
-            bg=THEME["bg_canvas"],
-            anchor="w",
-        ).pack(fill=tk.X)
-
-        tk.Label(
-            body,
-            text="Auto promotes at >=80% rolling 50-sample agreement over >=30 samples (or override manually).",
-            font=(self.ui_font, 8),
-            fg=THEME["text_secondary"],
-            bg=THEME["bg_canvas"],
-            anchor="w",
-        ).pack(fill=tk.X, pady=(2, 12))
-
-        card = tk.Frame(
-            body,
-            bg=THEME["bg_surface"],
-            highlightbackground=THEME["border"],
-            highlightthickness=1,
-            padx=14,
-            pady=8,
-        )
-        card.pack(fill=tk.BOTH, expand=True)
-
-        self._shadow_stat_vars = {}
-        self._shadow_level_vars = {}
-        self._shadow_combos: dict[str, Any] = {}
-
-        for dtype, title in SHADOW_DECISION_TYPES:
-            row = tk.Frame(card, bg=THEME["bg_surface"], pady=8)
-            row.pack(fill=tk.X)
-
-            left = tk.Frame(row, bg=THEME["bg_surface"])
-            left.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-            tk.Label(
-                left,
-                text=title,
-                font=(self.ui_font, 9, "bold"),
-                fg=THEME["text_primary"],
-                bg=THEME["bg_surface"],
-                anchor="w",
-            ).pack(fill=tk.X)
-
-            s_var = tk.StringVar(value="0.0% agreement (0/0 samples · rolling 50)")
-            self._shadow_stat_vars[dtype] = s_var
-            tk.Label(
-                left,
-                textvariable=s_var,
-                font=(self.ui_font, 8),
-                fg=THEME["text_secondary"],
-                bg=THEME["bg_surface"],
-                anchor="w",
-            ).pack(fill=tk.X, pady=(2, 0))
-
-            lvl_var = tk.StringVar(value="shadow")
-            self._shadow_level_vars[dtype] = lvl_var
-            combo = ttk.Combobox(
-                row,
-                textvariable=lvl_var,
-                values=("shadow", "suggest", "auto"),
-                state="readonly",
-                width=10,
-                style="Dark.TCombobox",
-            )
-            combo.pack(side=tk.RIGHT, padx=(10, 0))
-            self._shadow_combos[dtype] = combo
-
-            def _on_select(_evt: Any = None, d: str = dtype, var: Any = lvl_var) -> None:
-                chosen = str(var.get() or "shadow").strip().lower()
-                updated = set_autonomy_level_safe(d, chosen)
-                if isinstance(updated, dict):
-                    self._last_brain = updated
-                self._refresh_shadow_panel_data(updated)
-                self.append_log(f"[SHADOW] Manual autonomy for '{d}' set to '{chosen}'.")
-
-            combo.bind("<<ComboboxSelected>>", _on_select)
-            tk.Frame(card, bg=THEME["border"], height=1).pack(fill=tk.X)
-
-        self._refresh_shadow_panel_data()
-
-        footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=10)
-        footer.pack(fill=tk.X)
-
-        def _close_shadow(_evt: Any = None) -> None:
-            self._shadow_win = None
-            try:
-                win.destroy()
-            except Exception:
-                pass
-
-        RoundedButton(
-            footer,
-            text="Refresh Stats",
-            command=lambda: self._refresh_shadow_panel_data(),
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 9, "bold"),
-            width=120,
-            height=32,
-            radius=7,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.LEFT)
-
-        RoundedButton(
-            footer,
-            text="Close",
-            command=_close_shadow,
-            bg=THEME["blue"],
-            hover_bg=THEME["blue_hover"],
-            press_bg=THEME["blue_press"],
-            border_color=THEME["blue_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 9, "bold"),
-            width=90,
-            height=32,
-            radius=7,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.RIGHT)
-
-        win.protocol("WM_DELETE_WINDOW", _close_shadow)
-        win.bind("<Escape>", _close_shadow)
-
-    def _refresh_playbook_panel_data(self) -> list[dict[str, Any]]:
-        rules = load_playbook_rules_safe()
-        self._playbook_rules_cache = rules
-        tree = getattr(self, "playbook_tree", None)
-        if tree is not None:
-            for iid in tree.get_children():
-                tree.delete(iid)
-            for r in rules:
-                pin_lbl = "PIN" if r.get("pinned") else "-"
-                tree.insert(
-                    "",
-                    tk.END,
-                    values=(
-                        str(r.get("id")),
-                        pin_lbl,
-                        str(r.get("decision_type", "general")),
-                        f"{float(r.get('confidence', 0.0)):.2f}",
-                        str(r.get("evidence_count", 1)),
-                        str(r.get("rule_text", "")),
-                    ),
-                )
-        sk_tree = getattr(self, "skills_tree", None)
-        if sk_tree is not None:
-            for iid in sk_tree.get_children():
-                sk_tree.delete(iid)
-            for sk in load_skills_safe():
-                sk_tree.insert(
-                    "",
-                    tk.END,
-                    values=(
-                        str(sk.get("skill_id", "")),
-                        f"{float(sk.get('success_rate', 1.0)) * 100:.0f}%",
-                        " -> ".join(sk.get("steps") or []),
-                    ),
-                )
-        return rules
-
-    def _selected_playbook_rule_id(self) -> int | None:
-        tree = getattr(self, "playbook_tree", None)
-        if tree is None:
-            return None
-        sel = tree.selection()
-        if not sel:
-            return None
-        vals = tree.item(sel[0], "values")
-        if not vals:
-            return None
-        try:
-            return int(vals[0])
-        except (TypeError, ValueError):
-            return None
-
-    def pin_selected_playbook_rule(self) -> bool:
-        rid = self._selected_playbook_rule_id()
-        if rid is None:
-            return False
-        cur = next((r for r in self._playbook_rules_cache if int(r.get("id", -1)) == rid), None)
-        new_pin = not bool(cur.get("pinned")) if cur else True
-        ok = pin_playbook_rule_safe(rid, new_pin)
-        if ok:
-            self._refresh_playbook_panel_data()
-            self.append_log(f"[PLAYBOOK] {'Pinned' if new_pin else 'Unpinned'} rule #{rid} (pinned rules never prune).")
-        return ok
-
-    def delete_selected_playbook_rule(self) -> bool:
-        rid = self._selected_playbook_rule_id()
-        if rid is None:
-            return False
-        ok = delete_playbook_rule_safe(rid)
-        if ok:
-            self._refresh_playbook_panel_data()
-            self.append_log(f"[PLAYBOOK] Deleted rule #{rid}.")
-        return ok
-
-    def edit_selected_playbook_rule(self, new_text: str | None = None, new_type: str | None = None) -> bool:
-        rid = self._selected_playbook_rule_id()
-        if rid is None:
-            return False
-        cur = next((r for r in self._playbook_rules_cache if int(r.get("id", -1)) == rid), None)
-        if new_text is not None:
-            ok = edit_playbook_rule_safe(rid, rule_text=new_text, decision_type=new_type)
-            if ok:
-                self._refresh_playbook_panel_data()
-                self.append_log(f"[PLAYBOOK] Updated rule #{rid}.")
-            return ok
-
-        parent_win = self._playbook_win or self.root
-        dlg = tk.Toplevel(parent_win)
-        dlg.title(f"Edit Playbook Rule #{rid}")
-        dlg.geometry("460x185")
-        dlg.resizable(False, False)
-        dlg.configure(bg=THEME["bg_canvas"])
-        dlg.transient(parent_win)
-
-        frm = tk.Frame(dlg, bg=THEME["bg_canvas"], padx=14, pady=12)
-        frm.pack(fill=tk.BOTH, expand=True)
-
-        txt_var = tk.StringVar(value=str(cur.get("rule_text", "")) if cur else "")
-        type_var = tk.StringVar(value=str(cur.get("decision_type", "general")) if cur else "general")
-
-        tk.Label(frm, text="Rule Text:", font=(self.ui_font, 8), fg=THEME["text_secondary"], bg=THEME["bg_canvas"], anchor="w").pack(fill=tk.X)
-        tk.Entry(frm, textvariable=txt_var, bg=THEME["bg_input"], fg=THEME["text_primary"], insertbackground=THEME["text_primary"], relief=tk.FLAT).pack(fill=tk.X, pady=(2, 8))
-
-        tk.Label(frm, text="Decision Type:", font=(self.ui_font, 8), fg=THEME["text_secondary"], bg=THEME["bg_canvas"], anchor="w").pack(fill=tk.X)
-        ttk.Combobox(frm, textvariable=type_var, values=("builders", "troops", "research", "world", "general"), state="readonly", width=16, style="Dark.TCombobox").pack(anchor="w", pady=(2, 10))
-
-        def _save_edit() -> None:
-            if edit_playbook_rule_safe(rid, rule_text=txt_var.get(), decision_type=type_var.get()):
-                self._refresh_playbook_panel_data()
-                self.append_log(f"[PLAYBOOK] Edited rule #{rid}.")
-            dlg.destroy()
-
-        RoundedButton(
-            frm,
-            text="Save Rule",
-            command=_save_edit,
-            bg=THEME["blue"],
-            hover_bg=THEME["blue_hover"],
-            press_bg=THEME["blue_press"],
-            border_color=THEME["blue_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 9, "bold"),
-            width=110,
-            height=30,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.RIGHT)
-        return True
-
-    def open_playbook_panel(self) -> None:
-        """Opens the Playbook & Skills window with a Playbook tab listing rules + delete/edit/pin."""
-        if self._playbook_win is not None:
-            try:
-                if self._playbook_win.winfo_exists():
-                    self._refresh_playbook_panel_data()
-                    self._playbook_win.lift()
-                    self._playbook_win.focus_force()
-                    return
-            except Exception:
-                self._playbook_win = None
-
-        win = tk.Toplevel(self.root)
-        self._playbook_win = win
-        win.title("IK-Agent — Playbook & Memory")
-        win.geometry("680x440")
-        win.resizable(False, False)
-        win.configure(bg=THEME["bg_canvas"])
-        win.transient(self.root)
-
-        body = tk.Frame(win, bg=THEME["bg_canvas"], padx=16, pady=14)
-        body.pack(fill=tk.BOTH, expand=True)
-
-        notebook = ttk.Notebook(body, style="Dark.TNotebook")
-        notebook.pack(fill=tk.BOTH, expand=True)
-
-        pb_tab = tk.Frame(notebook, bg=THEME["bg_recessed"], padx=8, pady=8)
-        sk_tab = tk.Frame(notebook, bg=THEME["bg_recessed"], padx=8, pady=8)
-        notebook.add(pb_tab, text="Playbook")
-        notebook.add(sk_tab, text="Skills")
-
-        cols = ("id", "pin", "type", "conf", "evid", "rule")
-        self.playbook_tree = ttk.Treeview(pb_tab, columns=cols, show="headings", height=10, style="Dark.Treeview", selectmode="browse")
-        self.playbook_tree.heading("id", text="#", anchor="center")
-        self.playbook_tree.heading("pin", text="Pin", anchor="center")
-        self.playbook_tree.heading("type", text="Type", anchor="center")
-        self.playbook_tree.heading("conf", text="Conf", anchor="center")
-        self.playbook_tree.heading("evid", text="Evid", anchor="center")
-        self.playbook_tree.heading("rule", text="Rule", anchor="w")
-        self.playbook_tree.column("id", width=40, stretch=False, anchor="center")
-        self.playbook_tree.column("pin", width=46, stretch=False, anchor="center")
-        self.playbook_tree.column("type", width=78, stretch=False, anchor="center")
-        self.playbook_tree.column("conf", width=56, stretch=False, anchor="center")
-        self.playbook_tree.column("evid", width=48, stretch=False, anchor="center")
-        self.playbook_tree.column("rule", width=340, stretch=True, anchor="w")
-        self.playbook_tree.pack(fill=tk.BOTH, expand=True)
-
-        pb_btns = tk.Frame(pb_tab, bg=THEME["bg_recessed"], pady=8)
-        pb_btns.pack(fill=tk.X)
-
-        self.btn_pin_rule = RoundedButton(
-            pb_btns,
-            text="Pin / Unpin",
-            command=self.pin_selected_playbook_rule,
-            bg=THEME["blue"],
-            hover_bg=THEME["blue_hover"],
-            press_bg=THEME["blue_press"],
-            border_color=THEME["blue_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 8, "bold"),
-            width=104,
-            height=28,
-            radius=6,
-            parent_bg=THEME["bg_recessed"],
-        )
-        self.btn_pin_rule.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.btn_edit_rule = RoundedButton(
-            pb_btns,
-            text="Edit Rule",
-            command=self.edit_selected_playbook_rule,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 8, "bold"),
-            width=96,
-            height=28,
-            radius=6,
-            parent_bg=THEME["bg_recessed"],
-        )
-        self.btn_edit_rule.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.btn_delete_rule = RoundedButton(
-            pb_btns,
-            text="Delete Rule",
-            command=self.delete_selected_playbook_rule,
-            bg=THEME["red"],
-            hover_bg=THEME["red_hover"],
-            press_bg=THEME["red_press"],
-            border_color=THEME["red_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 8, "bold"),
-            width=104,
-            height=28,
-            radius=6,
-            parent_bg=THEME["bg_recessed"],
-        )
-        self.btn_delete_rule.pack(side=tk.LEFT)
-
-        sk_cols = ("skill_id", "rate", "steps")
-        self.skills_tree = ttk.Treeview(sk_tab, columns=sk_cols, show="headings", height=10, style="Dark.Treeview", selectmode="browse")
-        self.skills_tree.heading("skill_id", text="Skill ID", anchor="w")
-        self.skills_tree.heading("rate", text="Success", anchor="center")
-        self.skills_tree.heading("steps", text="Steps", anchor="w")
-        self.skills_tree.column("skill_id", width=180, stretch=False, anchor="w")
-        self.skills_tree.column("rate", width=72, stretch=False, anchor="center")
-        self.skills_tree.column("steps", width=360, stretch=True, anchor="w")
-        self.skills_tree.pack(fill=tk.BOTH, expand=True)
-
-        self._refresh_playbook_panel_data()
-
-        footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=8)
-        footer.pack(fill=tk.X)
-
-        def _close_playbook(_evt: Any = None) -> None:
-            self._playbook_win = None
-            try:
-                win.destroy()
-            except Exception:
-                pass
-
-        RoundedButton(
-            footer,
-            text="Refresh",
-            command=self._refresh_playbook_panel_data,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 8, "bold"),
-            width=94,
-            height=30,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.LEFT)
-
-        RoundedButton(
-            footer,
-            text="Close",
-            command=_close_playbook,
-            bg=THEME["blue"],
-            hover_bg=THEME["blue_hover"],
-            press_bg=THEME["blue_press"],
-            border_color=THEME["blue_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 8, "bold"),
-            width=90,
-            height=30,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.RIGHT)
-
-        win.protocol("WM_DELETE_WINDOW", _close_playbook)
-        win.bind("<Escape>", _close_playbook)
-
-    def rollback_selected_brain(self, version: str | None = None) -> bool:
-        target = str(version or self.rollback_version_var.get() or "").strip()
-        if not target:
-            versions = list_brain_versions_safe()
-            if not versions:
-                self.append_log("[WARNING] No brain snapshots available in brain_versions/ to roll back.")
-                return False
-            target = versions[0]
-            self.rollback_version_var.set(target)
-        restored = rollback_brain_safe(target)
-        if not isinstance(restored, dict):
-            self.append_log(f"[WARNING] Failed to roll back brain to '{target}'.")
-            return False
-        self._last_brain = restored
-        self._apply_brain_snapshot(restored)
-        self.append_log(f"[UI] Rolled back agent_brain.json to snapshot '{target}'.")
-        return True
-
-    def _refresh_metrics_panel_data(self) -> dict[str, Any]:
-        report = load_daily_metrics_safe(days=7)
-        summary = report.get("summary") or {}
-        daily = report.get("daily") or []
-        regressions = report.get("regressions") or []
-
-        if hasattr(self, "metrics_summary_var"):
-            self.metrics_summary_var.set(
-                f"7d Summary — Idle: {summary.get('builder_idle_pct', 0.0):.1f}%  |  "
-                f"Upgrades/d: {summary.get('upgrades_per_day', 0.0):.2f}  |  "
-                f"Wasted Cap: {summary.get('resources_wasted_at_cap', 0)}  |  "
-                f"Blocked: {summary.get('blocked_rate', 0.0):.1f}%  |  "
-                f"Recoveries/d: {summary.get('recoveries_per_day', 0.0):.2f}  |  "
-                f"Fallback: {summary.get('planner_fallback_rate', 0.0):.1f}%"
-            )
-
-        if hasattr(self, "metrics_warning_var"):
-            if regressions:
-                msgs = "; ".join(str(r.get("message") or r.get("label")) for r in regressions)
-                warn_txt = f"⚠ 3-Day Regression Warning (post-learning update): {msgs}"
-                self.metrics_warning_var.set(warn_txt)
-                if warn_txt != self._last_regression_warn_key:
-                    self._last_regression_warn_key = warn_txt
-                    self.append_log(f"[WARNING] {warn_txt}")
-            else:
-                self.metrics_warning_var.set("No 3-day post-learning regressions detected.")
-
-        tree = getattr(self, "metrics_tree", None)
-        if tree is not None:
-            for iid in tree.get_children():
-                tree.delete(iid)
-            for row in daily:
-                tree.insert(
-                    "",
-                    tk.END,
-                    values=(
-                        str(row.get("date", "")),
-                        f"{float(row.get('builder_idle_pct', 0.0)):.1f}%",
-                        str(row.get("upgrades_per_day", 0)),
-                        str(row.get("resources_wasted_at_cap", 0)),
-                        f"{float(row.get('blocked_rate', 0.0)):.1f}%",
-                        str(row.get("recoveries_per_day", 0)),
-                        f"{float(row.get('planner_fallback_rate', 0.0)):.1f}%",
-                    ),
-                )
-
-        versions = list_brain_versions_safe()
-        rb_combo = getattr(self, "metrics_rollback_combo", None)
-        if rb_combo is not None:
-            rb_combo.configure(values=tuple(versions))
-        if versions and not self.rollback_version_var.get():
-            self.rollback_version_var.set(versions[0])
-        return report
-
-    def open_metrics_panel(self) -> None:
-        """Opens the 7-day SQLite Metrics tab with 3-day worsening warnings & Rollback dropdown."""
-        if self._metrics_win is not None:
-            try:
-                if self._metrics_win.winfo_exists():
-                    self._refresh_metrics_panel_data()
-                    self._metrics_win.lift()
-                    self._metrics_win.focus_force()
-                    return
-            except Exception:
-                self._metrics_win = None
-
-        win = tk.Toplevel(self.root)
-        self._metrics_win = win
-        win.title("IK-Agent — Metrics & Brain Rollback")
-        win.geometry("760x450")
-        win.resizable(False, False)
-        win.configure(bg=THEME["bg_canvas"])
-        win.transient(self.root)
-
-        body = tk.Frame(win, bg=THEME["bg_canvas"], padx=16, pady=14)
-        body.pack(fill=tk.BOTH, expand=True)
-
-        notebook = ttk.Notebook(body, style="Dark.TNotebook")
-        notebook.pack(fill=tk.BOTH, expand=True)
-
-        metrics_tab = tk.Frame(notebook, bg=THEME["bg_recessed"], padx=10, pady=10)
-        notebook.add(metrics_tab, text="Metrics")
-
-        self.metrics_summary_var = tk.StringVar(value="Loading 7-day telemetry metrics...")
-        tk.Label(
-            metrics_tab,
-            textvariable=self.metrics_summary_var,
-            font=(self.mono_font, 8),
-            fg=THEME["text_primary"],
-            bg=THEME["bg_recessed"],
-            anchor="w",
-        ).pack(fill=tk.X, pady=(0, 6))
-
-        self.metrics_warning_var = tk.StringVar(value="")
-        tk.Label(
-            metrics_tab,
-            textvariable=self.metrics_warning_var,
-            font=(self.ui_font, 8, "bold"),
-            fg=THEME["warning"],
-            bg=THEME["bg_recessed"],
-            anchor="w",
-            wraplength=700,
-        ).pack(fill=tk.X, pady=(0, 8))
-
-        cols = ("date", "idle", "upgrades", "wasted", "blocked", "recov", "fallback")
-        self.metrics_tree = ttk.Treeview(metrics_tab, columns=cols, show="headings", height=8, style="Dark.Treeview", selectmode="browse")
-        for col_k, title, w in (
-            ("date", "Day", 104),
-            ("idle", "Idle %", 80),
-            ("upgrades", "Upgrades", 86),
-            ("wasted", "Cap Wasted", 96),
-            ("blocked", "Blocked %", 90),
-            ("recov", "Recoveries", 96),
-            ("fallback", "Fallback %", 92),
-        ):
-            self.metrics_tree.heading(col_k, text=title, anchor="center")
-            self.metrics_tree.column(col_k, width=w, stretch=False, anchor="center")
-        self.metrics_tree.pack(fill=tk.BOTH, expand=True)
-
-        rb_bar = tk.Frame(metrics_tab, bg=THEME["bg_recessed"], pady=8)
-        rb_bar.pack(fill=tk.X)
-        tk.Label(rb_bar, text="Rollback Brain Snapshot:", font=(self.ui_font, 8, "bold"), fg=THEME["text_secondary"], bg=THEME["bg_recessed"]).pack(side=tk.LEFT, padx=(0, 8))
-        versions = list_brain_versions_safe()
-        if versions and not self.rollback_version_var.get():
-            self.rollback_version_var.set(versions[0])
-        self.metrics_rollback_combo = ttk.Combobox(rb_bar, textvariable=self.rollback_version_var, values=tuple(versions), state="readonly", width=34, style="Dark.TCombobox")
-        self.metrics_rollback_combo.pack(side=tk.LEFT, padx=(0, 8))
-        RoundedButton(
-            rb_bar,
-            text="Rollback",
-            command=self.rollback_selected_brain,
-            bg=THEME["red"],
-            hover_bg=THEME["red_hover"],
-            press_bg=THEME["red_press"],
-            border_color=THEME["red_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 8, "bold"),
-            width=96,
-            height=28,
-            radius=6,
-            parent_bg=THEME["bg_recessed"],
-        ).pack(side=tk.LEFT)
-
-        self._refresh_metrics_panel_data()
-
-        footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=8)
-        footer.pack(fill=tk.X)
-
-        def _close_metrics(_evt: Any = None) -> None:
-            self._metrics_win = None
-            try:
-                win.destroy()
-            except Exception:
-                pass
-
-        RoundedButton(
-            footer,
-            text="Refresh",
-            command=self._refresh_metrics_panel_data,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 8, "bold"),
-            width=94,
-            height=30,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.LEFT)
-
-        RoundedButton(
-            footer,
-            text="Export Diagnostics",
-            command=self.export_diagnostics_clicked,
-            bg=THEME["green"],
-            hover_bg=THEME["green_hover"],
-            press_bg=THEME["green_press"],
-            border_color=THEME["green_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 8, "bold"),
-            width=136,
-            height=30,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.LEFT, padx=(8, 0))
-
-        RoundedButton(
-            footer,
-            text="Close",
-            command=_close_metrics,
-            bg=THEME["blue"],
-            hover_bg=THEME["blue_hover"],
-            press_bg=THEME["blue_press"],
-            border_color=THEME["blue_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 8, "bold"),
-            width=90,
-            height=30,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.RIGHT)
-
-        win.protocol("WM_DELETE_WINDOW", _close_metrics)
-        win.bind("<Escape>", _close_metrics)
-
     def open_reliability_panel(self) -> None:
         """Opens the Always-On Reliability, Watchdog, Scheduler, Safety & Alerts modal."""
         if getattr(self, "_reliability_win", None) is not None:
@@ -5559,7 +4512,7 @@ class IKAgentDashboard:
 
         tk.Label(
             body,
-            text="Always-On Reliability, Mode Auto-Switch & Alerts",
+            text="Always-On Reliability, Watchdogs & Alerts",
             font=(self.ui_font, 11, "bold"),
             fg=THEME["text_primary"],
             bg=THEME["bg_canvas"],
@@ -5575,15 +4528,9 @@ class IKAgentDashboard:
             tk.Label(row, text=label, font=(self.ui_font, 8), fg=THEME["text_secondary"], bg=THEME["bg_surface"], anchor="w", width=36).pack(side=tk.LEFT)
             tk.Entry(row, textvariable=var, show="*" if masked else "", width=width, bg=THEME["bg_input"], fg=THEME["text_primary"], insertbackground=THEME["text_primary"], relief=tk.FLAT).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
-        mode_row = tk.Frame(card, bg=THEME["bg_surface"], pady=3)
-        mode_row.pack(fill=tk.X)
-        tk.Label(mode_row, text="Operation Mode ('away' | 'together' | 'watch'):", font=(self.ui_font, 8, "bold"), fg=THEME["text_primary"], bg=THEME["bg_surface"], anchor="w").pack(side=tk.LEFT)
-        ttk.Combobox(mode_row, textvariable=self.mode_var, values=("away", "together", "watch"), state="readonly", width=14, style="Dark.TCombobox").pack(side=tk.RIGHT)
-
         chk_opts = tk.Frame(card, bg=THEME["bg_surface"], pady=4)
         chk_opts.pack(fill=tk.X)
         for text_lbl, var in (
-            ("Auto-switch 'away' <-> 'together' (10m user input/idle)", self.auto_mode_switch_var),
             ("Randomized human-like pre-tap delays + hard no-gems rule", self.human_delay_enabled_var),
             ("Stop on repeated failure (circuit breaker)", self.stop_on_failure_var),
         ):
@@ -5641,8 +4588,8 @@ class IKAgentDashboard:
 
         def save_rel() -> None:
             self._persist_ui_preferences()
-            alert_status_var.set(f"Saved: mode={self.mode_var.get()}, cap={self.hourly_action_cap_var.get()}/h, breaker={self.max_failed_recoveries_var.get()}")
-            self.append_log(f"[UI] Saved always-on reliability settings (mode={self.mode_var.get()}, tz={self.server_tz_var.get()} reset={self.server_reset_hour_var.get()}:00).")
+            alert_status_var.set(f"Saved: cap={self.hourly_action_cap_var.get()}/h, breaker={self.max_failed_recoveries_var.get()}")
+            self.append_log(f"[UI] Saved always-on reliability settings (tz={self.server_tz_var.get()} reset={self.server_reset_hour_var.get()}:00).")
 
         def send_test_alert() -> None:
             self._persist_ui_preferences()
@@ -5738,7 +4685,9 @@ def dispatch_worker_mode(argv: list[str] | None = None) -> bool:
     if mode == "--worker-reset-brain":
         import brain_lock as _brain_lock  # type: ignore
 
+        backup_file = _brain_lock.snapshot_brain_version(label="before-reset")
         _brain_lock.reset_brain()
+        print(backup_file)
         return True
 
     script_map = {

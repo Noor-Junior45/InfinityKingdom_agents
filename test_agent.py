@@ -7,8 +7,15 @@ import time
 import unittest
 from typing import Any
 
-import cv2
-import numpy as np
+try:
+    import cv2
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    cv2 = None  # type: ignore[assignment]
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    np = None  # type: ignore[assignment]
 
 from brain_lock import (
     BUILDING_WHITELIST,

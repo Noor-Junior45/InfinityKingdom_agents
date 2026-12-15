@@ -15,7 +15,6 @@ from brain_lock import (
     BUILDING_WHITELIST,
     DECISION_TYPES,
     get_data_dir,
-    sync_autonomy_from_shadow_stats,
 )
 
 _DEFAULT_DATA_DIR = get_data_dir()
@@ -233,13 +232,6 @@ def _db_connection(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
             raise
         finally:
             conn.close()
-
-
-def init_db(db_path: str | None = None) -> str:
-    resolved = _resolve_db_path(db_path)
-    with _db_connection(resolved):
-        pass
-    return resolved
 
 
 def _prune_conn(conn: sqlite3.Connection, cutoff_ts: float) -> dict[str, int]:
@@ -929,10 +921,6 @@ def record_human_action_and_compare(
             )
             updated_stats = _refresh_decision_type_stat(conn, dtype, ts)
 
-    all_stats = get_decision_type_stats(db_path=db_path) if (sync_brain and is_match is not None and dtype in DECISION_TYPES) else None
-    if all_stats is not None:
-        sync_autonomy_from_shadow_stats(all_stats)
-
     return {
         "human_action_id": human_action_id,
         "prediction_action_id": pred_id,
@@ -1397,7 +1385,7 @@ def record_learned_pattern(
                 prev_label, _ = format_action_for_pattern_log(prev_action)
                 _, next_phrase = format_action_for_pattern_log(clean_action)
                 announcements.append(
-                    f"Learner: after {prev_label} you usually {next_phrase} ({seq_count} times)"
+                    f"[LEARNED] Pattern: after {prev_label} you usually {next_phrase} ({seq_count} times)."
                 )
 
         # 2. Time of day (local hour 0..23)
@@ -1436,7 +1424,7 @@ def record_learned_pattern(
                 _, next_phrase = format_action_for_pattern_log(clean_action)
                 popup_label = used_popup.replace("_", " ")
                 announcements.append(
-                    f"Learner: after a {popup_label} popup you usually {next_phrase} ({popup_count} times)"
+                    f"[LEARNED] Pattern: after a {popup_label} popup you usually {next_phrase} ({popup_count} times)."
                 )
             # Clear pending popup marker without DELETE
             conn.execute(
@@ -1472,7 +1460,7 @@ def record_learned_pattern(
         ):
             _, next_phrase = format_action_for_pattern_log(clean_action)
             announcements.append(
-                f"Learner: after a break you usually {next_phrase} first ({first_after_pause_count} times)"
+                f"[LEARNED] Pattern: after a break you usually {next_phrase} first ({first_after_pause_count} times)."
             )
 
         # Update last human action state (upsert only, never delete)

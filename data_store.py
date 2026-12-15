@@ -40,6 +40,8 @@ def _resolve_data_dir() -> str:
 
 _DIARY_LOCK = threading.Lock()
 _ARCHIVE_LOCK = threading.Lock()
+_LEARNED_DEDUPE_LOCK = threading.Lock()
+_LEARNED_RECENT: dict[str, float] = {}
 
 _logger = logging.getLogger("IKDataStore")
 
@@ -140,13 +142,8 @@ class DailyDebugFileHandler(logging.Handler):
         self._now_fn = now_fn
         self._on_rollover = on_rollover
         self._current_date: str | None = None
-        self._current_path: str | None = None
         self._stream: Any = None
         self._io_lock = threading.RLock()
-
-    @property
-    def current_path(self) -> str | None:
-        return self._current_path
 
     def _current_dt(self) -> datetime.datetime:
         return self._now_fn() if self._now_fn is not None else datetime.datetime.now()
@@ -169,7 +166,6 @@ class DailyDebugFileHandler(logging.Handler):
                 os.makedirs(parent, exist_ok=True)
             self._stream = open(target, "a", encoding=self._encoding)
             self._current_date = today_str
-            self._current_path = target
         return self._stream, prev_date, today_str
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -239,6 +235,85 @@ def diary(
         return True
     except Exception:
         return False
+
+
+def reset_learned_dedupe() -> None:
+    """Clears in-memory 60-second [LEARNED] deduplication state (for tests)."""
+    with _LEARNED_DEDUPE_LOCK:
+        _LEARNED_RECENT.clear()
+
+
+def _timestamp_float(now: datetime.datetime | datetime.date | float | int | None = None) -> float:
+    if now is None:
+        return time.time()
+    if isinstance(now, datetime.datetime):
+        return now.timestamp()
+    if isinstance(now, datetime.date):
+        return datetime.datetime(now.year, now.month, now.day).timestamp()
+    return float(now)
+
+
+def log_learned(
+    message: str,
+    *,
+    logger_obj: logging.Logger | None = None,
+    now: datetime.datetime | datetime.date | float | int | None = None,
+    data_dir: str | None = None,
+    dedupe_seconds: float = 60.0,
+) -> str | None:
+    """
+    Writes one plain-English '[LEARNED] ...' line to both `logger_obj` (shown in Live Logs)
+    and today's daily diary, suppressing exact duplicates within `dedupe_seconds` (default 60s).
+    Returns the emitted line, or None if suppressed/empty. Never raises.
+    """
+    try:
+        clean = _sanitize_diary_message(message)
+        if not clean:
+            return None
+        if clean.upper().startswith("[LEARNED]"):
+            rest = clean[len("[LEARNED]"):].strip()
+            line = f"[LEARNED] {rest}" if rest else "[LEARNED]"
+        else:
+            line = f"[LEARNED] {clean}"
+
+        cur_ts = _timestamp_float(now)
+        window = max(0.0, float(dedupe_seconds))
+        with _LEARNED_DEDUPE_LOCK:
+            prev_ts = _LEARNED_RECENT.get(line)
+            if prev_ts is not None and 0.0 <= (cur_ts - prev_ts) < window:
+                return None
+            _LEARNED_RECENT[line] = cur_ts
+            if len(_LEARNED_RECENT) > 256:
+                cutoff = cur_ts - max(window, 60.0)
+                stale = [k for k, v in _LEARNED_RECENT.items() if v < cutoff]
+                for k in stale:
+                    _LEARNED_RECENT.pop(k, None)
+
+        if logger_obj is not None:
+            try:
+                logger_obj.info(line)
+            except Exception:
+                pass
+        diary(line, now=now, data_dir=data_dir)
+        return line
+    except Exception:
+        return None
+
+
+def _count_learned_diary_lines(target_date: str, data_dir: str | None = None) -> int:
+    """Counts '[LEARNED]' entries written to logs/YYYY-MM-DD.log for target_date."""
+    try:
+        path = os.path.join(get_logs_dir(data_dir), f"{target_date}.log")
+        if not os.path.isfile(path):
+            return 0
+        count = 0
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for ln in fh:
+                if "[LEARNED]" in ln:
+                    count += 1
+        return count
+    except Exception:
+        return 0
 
 
 def _learned_names_for_date(brain: dict[str, Any] | None, target_date: str) -> list[str]:
@@ -348,7 +423,16 @@ def build_diary_summary(
                 recov_count = int(tel.get("vision_recalls", 0) or 0) + int(tel.get("vision_failures", 0) or 0)
 
         learned_today = _learned_names_for_date(brain_data, day_key)
-        learned_text = ", ".join(learned_today[:12]) if learned_today else "none"
+        learned_log_count = _count_learned_diary_lines(day_key, data_dir=data_dir)
+        if learned_log_count > 0:
+            if learned_today:
+                learned_text = f"{learned_log_count} ({', '.join(learned_today[:12])})"
+            else:
+                learned_text = str(learned_log_count)
+        elif learned_today:
+            learned_text = ", ".join(learned_today[:12])
+        else:
+            learned_text = "none"
         clean_reason = _sanitize_diary_message(reason) or "Session summary"
 
         return (

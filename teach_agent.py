@@ -1,4 +1,5 @@
 import collections
+import json
 import logging
 import math
 import os
@@ -30,17 +31,18 @@ try:
         append_diary_summary,
         date_str_for,
         diary,
+        log_learned,
     )
 except Exception:
     append_diary_summary = None  # type: ignore[assignment]
     date_str_for = lambda *_a, **_kw: time.strftime("%Y-%m-%d")  # type: ignore[assignment]
     diary = None  # type: ignore[assignment]
+    log_learned = None  # type: ignore[assignment]
 
 from game_state import (
     SHADOW_PREDICTION_INTERVAL_SECONDS,
     USER_ACTIVITY_PAUSE_SECONDS,
     detect_popup_kind_from_ocr,
-    get_pattern_hint,
     get_user_idle_seconds,
     record_human_action_and_compare,
     record_learned_pattern,
@@ -49,12 +51,19 @@ from game_state import (
 )
 
 GAME_PACKAGE = "com.gtarcade.ioe.global"
-DATA_DIR = get_data_dir()
+_DEFAULT_DATA_DIR = get_data_dir()
+DATA_DIR = _DEFAULT_DATA_DIR
 LOG_FILE = os.path.join(DATA_DIR, "teach_agent.log")
 PID_LOCK_FILE = os.path.join(DATA_DIR, "teach_agent.pid")
 
 FRAME_BUFFER_SIZE = 4
 FRAME_CAPTURE_INTERVAL_SECONDS = 0.7
+FRAME_CAPTURE_ACTIVE_INTERVAL_SECONDS = 0.7
+FRAME_CAPTURE_IDLE_INTERVAL_SECONDS = 3.0
+FRAME_CAPTURE_HUMAN_WINDOW_SECONDS = 60.0
+FRAME_CAPTURE_BOT_COOLDOWN_SECONDS = 10.0
+BOT_TAP_IGNORE_SECONDS = 1.5
+HEARTBEAT_INTERVAL_SECONDS = 5.0
 MAX_TAP_DURATION_SECONDS = 0.35
 MAX_TAP_MOVE_WIDTH_RATIO = 0.03
 FALLBACK_SYN_MIN_INTERVAL_SECONDS = 1.5
@@ -74,6 +83,10 @@ _LAST_TOUCH_ACTIVITY_TS = 0.0
 _CURRENT_DIARY_DATE = date_str_for()
 _ACTIVE_DEVICE_LOCK = threading.Lock()
 _ACTIVE_DEVICE: Any = None
+_HUMAN_ACTIVITY_LOCK = threading.Lock()
+_LAST_HUMAN_TAP_TS = 0.0
+_IGNORED_BOT_TAP_LOCK = threading.Lock()
+_IGNORED_BOT_TAP_COUNT = 0
 
 CANONICAL_TASK_ACTIONS: dict[str, tuple[str, str]] = {
     "Train Troops": ("train", "troops"),
@@ -86,6 +99,167 @@ CANONICAL_TASK_ACTIONS: dict[str, tuple[str, str]] = {
 }
 
 
+def _resolve_runtime_data_dir(data_dir: str | None = None) -> str:
+    if data_dir is not None:
+        return str(data_dir)
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return DATA_DIR
+    return get_data_dir()
+
+
+def get_human_activity_path(data_dir: str | None = None) -> str:
+    return os.path.join(_resolve_runtime_data_dir(data_dir), "human_activity.json")
+
+
+def get_bot_activity_path(data_dir: str | None = None) -> str:
+    return os.path.join(_resolve_runtime_data_dir(data_dir), "bot_activity.json")
+
+
+def read_bot_activity(data_dir: str | None = None) -> float:
+    """Reads last_bot_tap_ts from bot_activity.json, returning 0.0 if missing/unreadable."""
+    path = get_bot_activity_path(data_dir)
+    if not os.path.exists(path):
+        return 0.0
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            val = float(raw.get("last_bot_tap_ts", 0.0) or 0.0)
+            return val if val > 0.0 else 0.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def write_human_activity(
+    *,
+    last_human_tap_ts: float | None = None,
+    heartbeat_ts: float | None = None,
+    data_dir: str | None = None,
+) -> dict[str, float]:
+    """
+    Atomically writes get_data_dir()/human_activity.json with
+    {"last_human_tap_ts": ..., "heartbeat_ts": ...} via temp file + os.replace.
+    """
+    global _LAST_HUMAN_TAP_TS
+    now_val = float(heartbeat_ts if heartbeat_ts is not None else time.time())
+    path = get_human_activity_path(data_dir)
+
+    with _HUMAN_ACTIVITY_LOCK:
+        existing_tap = _LAST_HUMAN_TAP_TS if data_dir is None else 0.0
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    existing_tap = max(existing_tap, float(raw.get("last_human_tap_ts", 0.0) or 0.0))
+            except Exception:
+                pass
+
+        tap_val = existing_tap
+        if last_human_tap_ts is not None:
+            tap_val = max(existing_tap, float(last_human_tap_ts))
+            if data_dir is None:
+                _LAST_HUMAN_TAP_TS = tap_val
+
+        payload = {
+            "last_human_tap_ts": round(tap_val, 3),
+            "heartbeat_ts": round(now_val, 3),
+        }
+        try:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, path)
+        except Exception as exc:
+            logger.debug(f"[ACTIVITY] Failed to write human_activity.json: {exc}")
+        return payload
+
+
+def get_ignored_bot_tap_count() -> int:
+    with _IGNORED_BOT_TAP_LOCK:
+        return _IGNORED_BOT_TAP_COUNT
+
+
+def reset_ignored_bot_tap_count() -> None:
+    global _IGNORED_BOT_TAP_COUNT
+    with _IGNORED_BOT_TAP_LOCK:
+        _IGNORED_BOT_TAP_COUNT = 0
+
+
+def should_ignore_bot_tap(
+    tap_ts: float | None = None,
+    *,
+    last_bot_tap_ts: float | None = None,
+    data_dir: str | None = None,
+    ignore_window: float = BOT_TAP_IGNORE_SECONDS,
+) -> bool:
+    """
+    Returns True if a detected touch occurred within `ignore_window` (default 1.5s)
+    of the bot's last tap in bot_activity.json. Increments the ignored counter and logs at DEBUG.
+    """
+    global _IGNORED_BOT_TAP_COUNT
+    cur_ts = float(tap_ts if tap_ts is not None else time.time())
+    bot_ts = float(last_bot_tap_ts) if last_bot_tap_ts is not None else read_bot_activity(data_dir)
+    if bot_ts > 0.0 and abs(cur_ts - bot_ts) <= float(ignore_window):
+        with _IGNORED_BOT_TAP_LOCK:
+            _IGNORED_BOT_TAP_COUNT += 1
+            cnt = _IGNORED_BOT_TAP_COUNT
+        logger.debug(
+            f"[BOT TAP IGNORED] Ignored touch within {ignore_window:.1f}s of bot tap "
+            f"(delta={cur_ts - bot_ts:.3f}s, ignored_count={cnt})."
+        )
+        return True
+    return False
+
+
+def process_detected_touch(
+    px: int,
+    py: int,
+    tap_ts: float,
+    *,
+    data_dir: str | None = None,
+    last_bot_tap_ts: float | None = None,
+) -> bool:
+    """
+    Filters out bot-originated taps (1.5s ignore window) and records real human taps
+    immediately to human_activity.json. Returns True if the tap is a real human tap.
+    """
+    global _LAST_TOUCH_ACTIVITY_TS
+    if should_ignore_bot_tap(tap_ts, last_bot_tap_ts=last_bot_tap_ts, data_dir=data_dir):
+        return False
+    _LAST_TOUCH_ACTIVITY_TS = float(tap_ts)
+    write_human_activity(last_human_tap_ts=float(tap_ts), heartbeat_ts=time.time(), data_dir=data_dir)
+    return True
+
+
+def compute_frame_capture_interval(
+    *,
+    now: float | None = None,
+    last_human_tap_ts: float | None = None,
+    last_bot_tap_ts: float | None = None,
+    data_dir: str | None = None,
+) -> float:
+    """
+    Adaptive pre-tap screenshot interval:
+      - 3.0s whenever the bot tapped in the last 10 seconds
+      - 0.7s only within 60 seconds after a real human tap
+      - 3.0s otherwise
+    """
+    cur_now = float(now if now is not None else time.time())
+    bot_ts = float(last_bot_tap_ts) if last_bot_tap_ts is not None else read_bot_activity(data_dir)
+    if bot_ts > 0.0 and 0.0 <= (cur_now - bot_ts) < FRAME_CAPTURE_BOT_COOLDOWN_SECONDS:
+        return FRAME_CAPTURE_IDLE_INTERVAL_SECONDS
+
+    human_ts = float(last_human_tap_ts) if last_human_tap_ts is not None else float(_LAST_HUMAN_TAP_TS or _LAST_TOUCH_ACTIVITY_TS)
+    if human_ts > 0.0 and 0.0 <= (cur_now - human_ts) < FRAME_CAPTURE_HUMAN_WINDOW_SECONDS:
+        return FRAME_CAPTURE_ACTIVE_INTERVAL_SECONDS
+    return FRAME_CAPTURE_IDLE_INTERVAL_SECONDS
+
+
 def _emit_diary_or_log(message: str, *, now: float | None = None) -> None:
     """Writes a readable line via daily diary() if available, otherwise logs to teach_agent.log."""
     written = False
@@ -96,6 +270,19 @@ def _emit_diary_or_log(message: str, *, now: float | None = None) -> None:
             written = False
     if not written:
         logger.info(message)
+
+
+def _emit_learned_line(message: str, *, now: float | None = None) -> None:
+    """Writes a deduplicated '[LEARNED] ...' line to Live Logs (teach_agent.log) and daily diary."""
+    if callable(log_learned):
+        try:
+            log_learned(message, logger_obj=logger, now=now)
+            return
+        except Exception:
+            pass
+    line = message if str(message).upper().startswith("[LEARNED]") else f"[LEARNED] {message}"
+    logger.info(line)
+    _emit_diary_or_log(line, now=now)
 
 
 class PreTapFrameBuffer:
@@ -433,7 +620,7 @@ def _record_human_shadow_telemetry(
             db_path=db_path,
         )
         for line in pat_res.get("announcements") or []:
-            _emit_diary_or_log(line, now=tap_ts)
+            _emit_learned_line(line, now=tap_ts)
     except Exception as exc:
         logger.debug(f"[PATTERN] Failed to update learned pattern tables: {exc}")
 
@@ -601,9 +788,12 @@ def analyze_human_tap(
         )
         if is_whitelisted:
             new_score = updated["building_scores"].get(target_name, 0.0)
-            logger.info(f"[LEARNED BUILDING] '{target_name}' -> Priority: {new_score}")
+            _emit_learned_line(
+                f"[LEARNED] You upgraded {target_name}. Priority is now {float(new_score):.1f}.",
+                now=tap_ts,
+            )
         else:
-            logger.info(f"[LEARNED BUILDING] Distinct building '{target_name}' recorded.")
+            _emit_learned_line(f"[LEARNED] You upgraded {target_name}.", now=tap_ts)
         _record_human_shadow_telemetry(
             canonical_action,
             target_name,
@@ -614,7 +804,6 @@ def analyze_human_tap(
             tap_ts=tap_ts,
             db_path=db_path,
         )
-        _emit_diary_or_log(f"Learner learned building from user: {target_name}", now=tap_ts)
         capture_learned_knowledge_async(
             screen,
             label=target_name,
@@ -636,7 +825,10 @@ def analyze_human_tap(
         ],
     )
     new_score = updated["task_scores"].get(target_name, 0.0)
-    logger.info(f"[LEARNED TASK] '{target_name}' at ({px}, {py}) -> Score: {new_score}")
+    _emit_learned_line(
+        f"[LEARNED] You pressed {target_name}. Score is now {float(new_score):.1f}.",
+        now=tap_ts,
+    )
     _record_human_shadow_telemetry(
         canonical_action,
         target_name,
@@ -647,7 +839,6 @@ def analyze_human_tap(
         tap_ts=tap_ts,
         db_path=db_path,
     )
-    _emit_diary_or_log(f"Learner learned task from user: {target_name}", now=tap_ts)
     capture_learned_knowledge_async(
         screen,
         label=target_name,
@@ -664,13 +855,20 @@ def analyze_human_tap(
 
 
 def _frame_buffer_worker() -> None:
-    """Continuously maintains the rolling 4-frame pre-tap buffer while the game is foreground."""
+    """Continuously maintains the rolling 4-frame pre-tap buffer with adaptive 0.7s / 3.0s cadence."""
     while True:
         with _ACTIVE_DEVICE_LOCK:
             dev = _ACTIVE_DEVICE
         if dev is not None:
             _FRAME_BUFFER.capture_once(dev)
-        time.sleep(_FRAME_BUFFER.interval_sec)
+        time.sleep(compute_frame_capture_interval())
+
+
+def _human_activity_heartbeat_worker() -> None:
+    """Updates human_activity.json heartbeat_ts every 5 seconds while the Learner is running."""
+    while True:
+        write_human_activity(heartbeat_ts=time.time())
+        time.sleep(HEARTBEAT_INTERVAL_SECONDS)
 
 
 def _tap_worker() -> None:
@@ -682,15 +880,7 @@ def _tap_worker() -> None:
         else:
             device, px, py, width, height = item[:5]
             tap_ts = time.time()
-        _LAST_TOUCH_ACTIVITY_TS = time.time()
-        try:
-            from reliability import resolve_operation_mode
-
-            m_info = resolve_operation_mode(idle_seconds=0.0)
-            if m_info.get("switched"):
-                logger.info(f"[MODE] Human touch detected -> switched to '{m_info['mode']}'.")
-        except Exception:
-            pass
+        _LAST_TOUCH_ACTIVITY_TS = float(tap_ts)
         try:
             analyze_human_tap(device, px, py, width, height, tap_ts=tap_ts, frame_buffer=_FRAME_BUFFER)
         except Exception as e:
@@ -722,12 +912,14 @@ if __name__ == "__main__":
     check_photos_folder_size_warning(logger)
     _CURRENT_DIARY_DATE = date_str_for()
     _emit_diary_or_log("Learner started")
+    write_human_activity(heartbeat_ts=time.time())
     _get_ocr()
     brain = load_brain()
     logger.info(
         f"Brain loaded ({len(brain.get('building_scores', {}))} buildings, "
         f"{len(brain.get('task_scores', {}))} tasks, {len(brain.get('learned_events', []))} learned events)."
     )
+    threading.Thread(target=_human_activity_heartbeat_worker, daemon=True).start()
     threading.Thread(target=_frame_buffer_worker, daemon=True).start()
     threading.Thread(target=_tap_worker, daemon=True).start()
     threading.Thread(target=_shadow_prediction_worker, daemon=True).start()
@@ -758,6 +950,8 @@ if __name__ == "__main__":
                                 tap_evt = touch_parser.feed_line(line)
                                 if tap_evt is not None:
                                     px, py, tap_ts = tap_evt
+                                    if not process_detected_touch(px, py, tap_ts):
+                                        continue
                                     try:
                                         tap_queue.put_nowait((device, px, py, width, height, tap_ts))
                                     except queue.Full:

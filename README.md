@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/ik_agent.png" alt="Infinity Kingdom Agent Logo" width="88" />
   <h1>Infinity Kingdom Agent (IK-Agent)</h1>
-  <p><strong>v1.1.0 · 1-Click Autonomous Farming, Live Progress Tracker, Shadow Mode &amp; Self-Learning AI Bot for Infinity Kingdom on BlueStacks</strong></p>
+  <p><strong>v1.1.1 · 1-Click Autonomous Farming, Live Progress Tracker &amp; Self-Learning Bot for Infinity Kingdom on BlueStacks</strong></p>
 
   <p>
     <a href="https://github.com/Noor-Junior45/InfinityKingdom_agents/releases/latest/download/IK-Agent-Setup-x64.exe">
@@ -14,7 +14,29 @@
   </p>
 </div>
 
-**Infinity Kingdom Agent (`IK-Agent`)** is a dark-mode desktop control panel and autonomous bot for **Infinity Kingdom** (`com.gtarcade.ioe.global`) running on **BlueStacks**. It combines **OpenCV template matching**, **RapidOCR (ONNX)**, **reinforcement-learning priority scoring (`agent_brain.json`)**, **background imitation learning (`teach_agent.py`)**, and **optional local Ollama Vision ("Eyes")** so your city upgrades, trains troops, heals, researches, and farms automatically—while letting you check every live countdown timer without even opening BlueStacks.
+### What IK-Agent Does (In Plain English)
+
+1. **`▶ Start Bot`** plays Infinity Kingdom on BlueStacks for you when you are away — upgrading buildings, training and healing troops, running Academy research, and farming on the World Map.
+2. **Whenever you tap in the game**, the bot immediately steps aside so you have full control, watches what you tap to learn your priorities, and automatically starts playing again 60 seconds after you stop.
+3. **`👁 Start Learner`** only watches your manual play and saves what it learns — without running the bot.
+4. **`↺ Reset Brain`** automatically saves a full backup of your current brain first (`brain_versions/`), then resets your priorities to clean defaults.
+5. **100% local and safe:** Everything stays on your PC. Nothing is ever uploaded anywhere, and nothing you teach the app is ever deleted automatically. *(Requires **Python 3.10–3.12** if running from source; the Windows `.exe` installer bundles Python automatically.)*
+
+### Where Your Folders Live & How to Open Them
+
+All saved files live in your IK-Agent data folder:
+* **Installed Windows `.exe`:** `%APPDATA%\IK-Agent\` *(press `Win + R`, type `%APPDATA%\IK-Agent`, press Enter)*
+* **Running from source code:** directly inside the `InfinityKingdom_agents` project folder
+
+Inside that folder you will find:
+* **`logs/`** — Plain-English daily diary (`YYYY-MM-DD.log`) and full technical log (`debug-YYYY-MM-DD.log`).
+* **`photos/`** — Automatic local screenshots/crops saved on key learning and error events (`photos/YYYY-MM-DD/`).
+* **`archive/`** — Automatic `.zip` bundles of logs and photos older than 7 days (`archive/YYYY-MM-DD.zip`).
+* **`brain_versions/`** — Unlimited timestamped backups of `agent_brain.json` (including automatic `before-reset` backups).
+
+**Open them anytime:**
+* **In Notepad:** Right-click any `.log` or `.json` file inside `logs/` or `brain_versions/` → **Open with → Notepad** *(or press `Win + R` and run `notepad "%APPDATA%\IK-Agent\logs"`).*
+* **In VS Code:** Open VS Code → **File → Open Folder…** → choose `%APPDATA%\IK-Agent` (or run `code "%APPDATA%\IK-Agent"` in a terminal) to browse `logs/`, `photos/`, `archive/`, and `brain_versions/` side by side.
 
 ---
 
@@ -85,11 +107,11 @@ The badge in the top-right corner always tells you what IK-Agent is doing right 
 
 | Button Photo | Button Name | What It Does & When to Use It |
 | :---: | :--- | :--- |
-| ![Start Bot button](docs/ui/btn_start_bot.png) | **`▶ Start Bot`** | Starts the autonomous farming bot (`bot.py`). It checks claims & Alliance Help, upgrades buildings using RL priorities, collects/trains troops, heals wounded troops, starts Academy research, gathers resources, and hunts Gnomes on a smart-sleep schedule. |
-| ![Stop Bot button](docs/ui/btn_stop_bot.png) | **`■ Stop Bot`** | Safely stops the running farming bot immediately and switches the status badge to **`OFFLINE`**. Enabled whenever the bot is active. |
-| ![Start Learner button](docs/ui/btn_start_learner.png) | **`👁 Start Learner`** | Starts the silent Background Gameplay Learner (`teach_agent.py`). While active, it listens to your manual taps in BlueStacks (`getevent -l`) and boosts the priority of whatever buildings (`+2.5`) and tasks (`+1.0`) you click—teaching the bot your strategy without interrupting gameplay. |
+| ![Start Bot button](docs/ui/btn_start_bot.png) | **`▶ Start Bot`** | Starts the autonomous farming bot (`bot.py`) together with the Background Gameplay Learner (`teach_agent.py`). The bot plays automatically when you are idle, steps aside immediately whenever you tap in the game while learning from your taps, and resumes 60 seconds after you stop playing. |
+| ![Stop Bot button](docs/ui/btn_stop_bot.png) | **`■ Stop Bot`** | Safely stops the running farming bot immediately (and stops the Learner if Start Bot started it) and switches the status badge to **`OFFLINE`**. |
+| ![Start Learner button](docs/ui/btn_start_learner.png) | **`👁 Start Learner`** | Starts the silent Background Gameplay Learner (`teach_agent.py`) on its own without stopping the bot. While active, it listens to your manual taps in BlueStacks (`getevent -l`) and boosts the priority of whatever buildings (`+2.5`) and tasks (`+1.0`) you click—logging every learned item with `[LEARNED]`. |
 | ![Stop Learner button](docs/ui/btn_stop_learner.png) | **`■ Stop Learner`** | Shown in red while the Background Gameplay Learner is running. Click it anytime to stop watching manual taps. |
-| ![Reset Brain button](docs/ui/btn_reset_brain.png) | **`↺ Reset Brain`** | Opens a safety confirmation popup before resetting `agent_brain.json` back to factory defaults (`agent_brain.default.json`) and zeroing all lifetime counters. Use this if you want a clean slate. |
+| ![Reset Brain button](docs/ui/btn_reset_brain.png) | **`↺ Reset Brain`** | Automatically backs up your current brain into `brain_versions/` (`before-reset`) before resetting `agent_brain.json` back to factory defaults (`agent_brain.default.json`) and zeroing all lifetime counters. |
 
 #### Reset Brain Confirmation Dialog
 Clicking **`↺ Reset Brain`** always asks for confirmation first so you never lose learned priorities by accident:
@@ -244,21 +266,16 @@ See [`docs/PROGRESS_LOG_SPEC.md`](docs/PROGRESS_LOG_SPEC.md) for the full techni
 
 ---
 
-### Operation Modes (`away`, `together`, `watch`) & Always-On Reliability (`v1.1.0`)
+### Automatic Play & Step-Aside Guardrails (`v1.1.1`)
 
-Configure modes and guardrails in **Reliability** (`launcher_config.json`):
+One simple rule: when you are **not** playing, the bot plays everything by itself; when you tap in the game, the bot immediately steps aside and the Learner learns from your taps.
 
-| Mode | Behavior | Auto-Switch Rule |
-| :--- | :--- | :--- |
-| **`away`** | Full autonomous farming, planning, daily reset tasks, and recovery | Automatically switches to **`together`** if keyboard/mouse/touch input occurred in the last **10 minutes** |
-| **`together`** | Suggestions only (computes Shadow/Planner recommendations, **zero taps**) | Automatically returns to **`away`** after **10 idle minutes** (if auto-switched from `away`) |
-| **`watch`** | Learn-only (`teach_agent.py` + passive daily reflection, **zero taps**) | Stays in `watch` until changed manually |
-
+* **Instant Takeover & 60s Resume:** Whenever you tap inside Infinity Kingdom, the bot aborts its current cycle (`[PAUSED] You are playing - bot stepped aside.`) and does not tap while you play. After **60 seconds** with no game tap, the bot logs `[RESUME] You stopped playing - bot is playing again.`, returns cleanly to the City view, and resumes farming.
 * **Watchdogs:** Checks if BlueStacks (`HD-Player.exe` via Windows Registry/known folders) is running with retry limit & exponential backoff, auto-reconnects ADB (`HD-Adb.exe connect`), and relaunches Infinity Kingdom (`com.gtarcade.ioe.global`) if not in foreground.
 * **Daily Reset Scheduler:** Configurable server timezone (e.g., `UTC`, `UTC+2`, `America/New_York`) and reset hour (`0–23`) so daily claims trigger cleanly after each server reset.
 * **Safety Guardrails & Circuit Breaker:** Enforces an hourly action cap, randomized human-like delays, a **hard rule that blocks any gem/premium currency spend**, and a **`Stop on repeated failure`** circuit breaker that halts the loop after `N` failed recoveries.
 * **Optional Alerts:** Sends deduplicated notifications via **Telegram Bot** or **Discord Webhook** (preferring `IK_TELEGRAM_BOT_TOKEN` / `IK_DISCORD_WEBHOOK_URL` env vars or masked fields) on: stuck `>30 min`, logged-out screen, low-confidence planner decision, `3` consecutive recoveries, or circuit breaker stop.
-* **Shadow Mode, Ollama Planner, Playbook & 7-Day Metrics:** Includes per-decision-type Shadow agreement gating (`>=80%` over `>=30` samples), optional structured-JSON Ollama Planner (`/api/chat`), Playbook & Skill Library (`memory.py`), 7-day SQLite trend tracking + 3-day regression warnings, and 14-snapshot brain rollback (`brain_versions/`).
+* **Unlimited Brain Backups & Restoring a Backup:** Every snapshot saved to `brain_versions\` (including the automatic `before-reset` backup made whenever you click **Reset Brain**) is kept without automatic deletion. **To restore a backup:** close IK-Agent completely, open your data folder (`%APPDATA%\IK-Agent\` for the installed `.exe` or the project root folder if running from source), and copy the chosen snapshot file from `brain_versions\` over `agent_brain.json`.
 * **Local Data & Export Diagnostics:** Photos and logs stay on your PC in the app's data folder and are never uploaded. **`Export Diagnostics`** creates a clean `.zip` of scrubbed logs, 7-day metrics, and `agent_brain.json` with all tokens and screenshots excluded.
 
 ## 5. Teaching the Bot Your Own Playstyle
@@ -286,12 +303,11 @@ It automatically skips unchanged frames to save CPU/GPU time and writes valid le
 ## 6. Ollama Setup & Hardware Table (8 GB / 16 GB / GPU)
 
 1. Install **[Ollama](https://ollama.com/)** on Windows/macOS/Linux (runs strictly locally on `http://127.0.0.1:11434`).
-2. Pull a Vision model from **Ollama Vision Eyes** inside the app (click **`⬇`**), plus optionally pull `nomic-embed-text` for Playbook semantic retrieval:
+2. Pull a Vision model from **Ollama Vision Eyes** inside the app (click **`⬇`**), or run from a terminal:
    ```powershell
    ollama pull moondream
-   ollama pull nomic-embed-text
    ```
-3. *(Optional)* Enable **Ollama Strategic Planner** in **Setup & Diagnostics** to let local `/api/chat` rank validated legal actions with automatic deterministic fallback if Ollama is offline.
+3. Local Ollama runs strictly offline with automatic deterministic fallback if Ollama is not running.
 
 ### Hardware Recommendations (`8 GB` / `16 GB` / `GPU`)
 
@@ -380,8 +396,8 @@ python3 -m unittest discover -p "test_*.py" -v
 ### 7. Build & Publish a New Windows Desktop Installer Release
 Push a version tag and GitHub Actions (`.github/workflows/release-windows.yml`) automatically runs tests, compiles **`IK-Agent-Setup-x64.exe`**, and updates the direct download link at the top of this README:
 ```powershell
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.1.1
+git push origin v1.1.1
 ```
 *(You can also build locally on Windows using `.\build_desktop_exe.bat`, or trigger manually from GitHub → **Actions → Build & Publish Windows Desktop Release → Run workflow**.)*
 
@@ -404,8 +420,9 @@ taskkill /F /IM python.exe /IM pythonw.exe
 | **Ollama Vision says unavailable / not found** | Ollama isn't installed or the selected model isn't downloaded yet. | Install Ollama from [ollama.com](https://ollama.com/) and click the **`⬇`** button next to your chosen model in **Ollama Vision Eyes**—or simply run without Ollama (OpenCV + RapidOCR still work automatically). |
 | **Bot stopped with `[CIRCUIT BREAKER]`** | `N` consecutive recovery attempts failed on an unfamiliar modal. | Check BlueStacks screen / **`Live Logs`**, dismiss any blocking dialog manually, or export a sanitized bundle via **`Export Diagnostics`** before clicking **`▶ Start Bot`**. |
 | **Game closed or BlueStacks disconnected overnight** | BlueStacks crashed or ADB dropped. | Watchdogs automatically start `HD-Player.exe` (with retry limit + backoff), run `HD-Adb.exe connect`, and relaunch Infinity Kingdom. Ensure your ADB port matches BlueStacks Advanced settings. |
-| **Bot stays in `together` or `watch` mode** | User input occurred in the last 10m (`together`) or manual mode lock (`watch`). | Leave mouse/keyboard idle for 10 minutes to auto-return to **`away`**, or switch modes in **Reliability**. |
-| **Where are my logs and brain saved?** | Installed `.exe` stores writable files outside Program Files. | **Installed `.exe`:** `%APPDATA%\IK-Agent\` (`agent_brain.json`, `logs/`, `photos/`, `archive/`, `teach_agent.log`, `launcher_config.json`). **Source checkout:** directly in the project root folder. |
+| **Bot stays paused while I am not playing** | A tap happened in Infinity Kingdom within the last 60 seconds (or PC input occurred while Learner is stopped). | Wait 60 seconds after your last game tap — the bot automatically logs `[RESUME]` and starts playing again. |
+| **How do I restore a brain backup?** | Every snapshot (including `before-reset`) is kept in `brain_versions\`. | Close IK-Agent completely, then copy any snapshot file from `brain_versions\` over `agent_brain.json` and reopen the app. |
+| **Where are my logs and brain saved?** | Installed `.exe` stores writable files outside Program Files. | **Installed `.exe`:** `%APPDATA%\IK-Agent\` (`agent_brain.json`, `brain_versions/`, `logs/`, `photos/`, `archive/`, `teach_agent.log`, `launcher_config.json`). **Source checkout:** directly in the project root folder. |
 
 ### Daily Logs, Event Photos & 7-Day Archives
 
@@ -447,12 +464,13 @@ InfinityKingdom_agents/
 ├── bot.py                          # Main autonomous RL + OCR + OpenCV + Ollama Vision bot loop
 ├── brain_lock.py                   # Atomic PID lock, delta merger, timers & whitelist normalizer
 ├── data_store.py                   # Daily debug logs, plain-English diary, summaries & 7-day zip archiver
-├── game_state.py                   # SQLite telemetry, Shadow Mode stats & 7-day daily metrics
+├── game_state.py                   # SQLite telemetry, learned patterns & 7-day daily metrics
 ├── planner.py                      # Legal action enumerator, Ollama /api/chat planner & rule guardrails
-├── memory.py                       # Playbook memory (60 rules, decay/pinning), embeddings & Skills library
-├── reliability.py                  # Modes (away/together/watch), watchdogs, scheduler, safety & alerts
+├── memory.py                       # Local strategy memory, embeddings & skills helpers
+├── reliability.py                  # Watchdogs, daily scheduler, safety guardrails & Telegram/Discord alerts
 ├── knowledge_capture.py            # Automatic local event photo & crop capture (photos/YYYY-MM-DD/)
 ├── test_agent.py                   # Non-destructive dry & live diagnostic probe
+├── tool_screen_check.py            # Manual BlueStacks ADB screenshot capture helper
 ├── teach_agent.py                  # Silent background ADB touch-stream imitation learner
 ├── learn_from_video.py             # Offline gameplay video learner via Ollama Vision
 ├── preview.html                    # 1:1 interactive web preview of the Control Panel UI

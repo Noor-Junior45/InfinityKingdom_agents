@@ -7,7 +7,6 @@ import re
 import threading
 import time
 import urllib.request
-from pathlib import Path
 from typing import Any
 
 import cv2
@@ -21,8 +20,6 @@ _DEFAULT_PHOTOS_DIR = PHOTOS_DIR
 
 KNOWLEDGE_DIR = os.path.join(DATA_DIR, "knowledge_base")
 _DEFAULT_KNOWLEDGE_DIR = KNOWLEDGE_DIR
-CROPS_DIR = os.path.join(KNOWLEDGE_DIR, "crops")
-FRAMES_DIR = os.path.join(KNOWLEDGE_DIR, "frames")
 INDEX_FILE = os.path.join(KNOWLEDGE_DIR, "knowledge_index.json")
 _DEFAULT_INDEX_FILE = INDEX_FILE
 SEEN_FILE = os.path.join(KNOWLEDGE_DIR, "seen_entities.json")
@@ -98,16 +95,6 @@ def _get_seen_file() -> str:
     if SEEN_FILE != _DEFAULT_SEEN_FILE:
         return SEEN_FILE
     return os.path.join(_get_knowledge_dir(), "seen_entities.json")
-
-
-def _ensure_dirs(photos_dir: str | None = None) -> None:
-    os.makedirs(_get_knowledge_dir(), exist_ok=True)
-    os.makedirs(photos_dir if photos_dir is not None else get_photos_dir(), exist_ok=True)
-
-
-def _slugify(text: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "_", str(text or "item")).strip("_").lower()
-    return slug[:36] or "item"
 
 
 def slugify_reason(reason: str) -> str:

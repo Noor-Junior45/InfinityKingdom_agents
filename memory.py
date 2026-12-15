@@ -1,4 +1,4 @@
-﻿import difflib
+import difflib
 import json
 import logging
 import math
@@ -253,14 +253,6 @@ def _prune_playbook_conn(
     return deleted
 
 
-def prune_playbook_rules(
-    max_rules: int = MAX_PLAYBOOK_RULES,
-    min_confidence: float = MIN_RULE_CONFIDENCE,
-    db_path: str | None = None,
-) -> int:
-    with _db_connection(db_path) as conn:
-        _ensure_memory_tables(conn)
-        return _prune_playbook_conn(conn, max_rules=max_rules, min_confidence=min_confidence)
 def apply_confidence_decay(
     now: float | None = None,
     decay_rate_per_day: float = CONFIDENCE_DECAY_PER_DAY,
@@ -366,58 +358,6 @@ def add_or_merge_playbook_rule(
             "decision_type": dtype,
             "rule_text": clean_text,
         }
-
-
-def pin_playbook_rule(rule_id: int, pinned: bool = True, db_path: str | None = None) -> bool:
-    with _db_connection(db_path) as conn:
-        _ensure_memory_tables(conn)
-        cur = conn.execute(
-            "UPDATE playbook SET pinned = ? WHERE id = ?",
-            (1 if pinned else 0, int(rule_id)),
-        )
-        return int(cur.rowcount or 0) > 0
-
-
-def edit_playbook_rule(
-    rule_id: int,
-    rule_text: str | None = None,
-    decision_type: str | None = None,
-    confidence: float | None = None,
-    db_path: str | None = None,
-) -> bool:
-    with _db_connection(db_path) as conn:
-        _ensure_memory_tables(conn)
-        row = conn.execute(
-            "SELECT rule_text, decision_type, confidence FROM playbook WHERE id = ?",
-            (int(rule_id),),
-        ).fetchone()
-        if row is None:
-            return False
-        new_text = str(row["rule_text"])
-        if rule_text is not None:
-            cleaned = re.sub(r"\s+", " ", str(rule_text).strip())[:220]
-            if not _is_valid_rule_text(cleaned):
-                return False
-            new_text = cleaned
-        new_type = normalize_decision_type(decision_type) if decision_type is not None else str(row["decision_type"])
-        new_conf = (
-            round(max(0.0, min(1.0, float(confidence))), 4)
-            if confidence is not None
-            else float(row["confidence"])
-        )
-        emb_sql = ", embedding = '[]'" if new_text != str(row["rule_text"]) else ""
-        conn.execute(
-            f"UPDATE playbook SET rule_text = ?, decision_type = ?, confidence = ?{emb_sql} WHERE id = ?",
-            (new_text, new_type, new_conf, int(rule_id)),
-        )
-        return True
-
-
-def delete_playbook_rule(rule_id: int, db_path: str | None = None) -> bool:
-    with _db_connection(db_path) as conn:
-        _ensure_memory_tables(conn)
-        cur = conn.execute("DELETE FROM playbook WHERE id = ?", (int(rule_id),))
-        return int(cur.rowcount or 0) > 0
 
 
 def get_ollama_embedding(

@@ -20,7 +20,26 @@ import sys
 import time
 from contextlib import contextmanager
 from typing import Any
-import psutil
+try:
+    import psutil
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    psutil = None
+
+
+def _pid_exists(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if psutil is not None:
+        return bool(psutil.pid_exists(pid))
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 def get_bundle_dir() -> str:
     """Returns bundled resource root (sys._MEIPASS when frozen, repo root otherwise)."""
@@ -53,7 +72,6 @@ LEARNED_HISTORY_FILE = os.path.join(DATA_DIR, "learned_history.jsonl")
 _DEFAULT_LEARNED_HISTORY_FILE = LEARNED_HISTORY_FILE
 _DEFAULT_VERSIONS_DIR = os.path.join(DATA_DIR, "brain_versions")
 BRAIN_VERSIONS_DIR = _DEFAULT_VERSIONS_DIR
-MAX_BRAIN_VERSIONS = 14
 EPSILON_EXPLORE = 0.1
 
 BUILDING_WHITELIST = [
@@ -162,13 +180,6 @@ DEFAULT_BRAIN = {
     "active_timers": {},
     "learned_events": [],
     "vision_memory": {},
-    "autonomy_level": {
-        "builders": "shadow",
-        "troops": "shadow",
-        "research": "shadow",
-        "world": "shadow",
-    },
-    "autonomy_manual_overrides": {},
     "telemetry": {
         "vision_recalls": 0,
         "vision_failures": 0,
@@ -190,9 +201,6 @@ MAX_LEARNED_EVENTS = 25
 MAX_VISION_MEMORY = 30
 
 DECISION_TYPES = ("builders", "troops", "research", "world")
-AUTONOMY_LEVELS = ("shadow", "suggest", "auto")
-AUTO_PROMOTION_MIN_SAMPLES = 30
-AUTO_PROMOTION_MIN_AGREEMENT = 80.0
 
 
 def enforce_single_instance(pid_file: str) -> None:
@@ -212,7 +220,7 @@ def enforce_single_instance(pid_file: str) -> None:
                 with open(pid_file, "r", encoding="utf-8") as f:
                     old_pid_str = f.read().strip()
                 old_pid = int(old_pid_str)
-                if old_pid != os.getpid() and psutil.pid_exists(old_pid):
+                if old_pid != os.getpid() and _pid_exists(old_pid):
                     sys.exit(0)  # Active instance already running
             except (ValueError, OSError):
                 pass
@@ -546,19 +554,6 @@ def _sanitize_brain_dict(data: dict) -> dict:
         for _, key, item in sanitized_vision[:MAX_VISION_MEMORY]:
             clean["vision_memory"][key] = item
 
-    raw_aut = data.get("autonomy_level", {})
-    clean["autonomy_level"] = {}
-    for dtype in DECISION_TYPES:
-        lvl = str(raw_aut.get(dtype, "shadow") if isinstance(raw_aut, dict) else "shadow").strip().lower()
-        clean["autonomy_level"][dtype] = lvl if lvl in AUTONOMY_LEVELS else "shadow"
-
-    raw_overrides = data.get("autonomy_manual_overrides", {})
-    clean["autonomy_manual_overrides"] = {}
-    if isinstance(raw_overrides, dict):
-        for dtype in DECISION_TYPES:
-            if raw_overrides.get(dtype):
-                clean["autonomy_manual_overrides"][dtype] = True
-
     raw_tel = data.get("telemetry", {})
     if isinstance(raw_tel, dict):
         for k in DEFAULT_BRAIN["telemetry"]:
@@ -597,7 +592,7 @@ def acquire_brain_lock(timeout: float = 10.0):
                 parts = content.split(":")
                 lock_pid = int(parts[0]) if len(parts) >= 1 and parts[0].isdigit() else None
                 lock_ts = float(parts[1]) if len(parts) == 2 else os.path.getmtime(LOCK_FILE)
-                owner_dead = lock_pid is not None and lock_pid != pid and not psutil.pid_exists(lock_pid)
+                owner_dead = lock_pid is not None and lock_pid != pid and not _pid_exists(lock_pid)
                 if owner_dead or (time.time() - lock_ts > 30.0):
                     with open(LOCK_FILE, "r", encoding="utf-8") as f2:
                         if f2.read().strip() == content:
@@ -635,7 +630,15 @@ def _read_brain_unlocked() -> dict:
         _write_default_brain_to_target()
         with open(BRAIN_FILE, "r", encoding="utf-8") as f:
             raw_data = json.load(f)
-    return _sanitize_brain_dict(raw_data)
+    sanitized = _sanitize_brain_dict(raw_data)
+    if isinstance(raw_data, dict) and (
+        "autonomy_level" in raw_data or "autonomy_manual_overrides" in raw_data
+    ):
+        try:
+            _write_brain_unlocked(sanitized)
+        except Exception:
+            pass
+    return sanitized
 
 
 def _write_brain_unlocked(brain: dict) -> dict:
@@ -675,8 +678,6 @@ def save_brain(
     active_timers_update: dict[str, int | float] | None = None,
     learned_events_append: list[dict[str, object]] | None = None,
     vision_memory_update: dict[str, dict[str, object]] | None = None,
-    autonomy_level_update: dict[str, str] | None = None,
-    autonomy_manual_override_update: dict[str, bool] | None = None,
     telemetry_deltas: dict[str, int] | None = None,
     apply_decay: bool = False,
 ) -> dict:
@@ -790,23 +791,6 @@ def save_brain(
                 merged["last_used"] = now_ts
                 v_mem[key] = merged
 
-        if autonomy_level_update:
-            aut_map = current.setdefault("autonomy_level", copy.deepcopy(DEFAULT_BRAIN["autonomy_level"]))
-            for dtype, lvl in autonomy_level_update.items():
-                if dtype in DECISION_TYPES:
-                    norm_lvl = str(lvl or "").strip().lower()
-                    if norm_lvl in AUTONOMY_LEVELS:
-                        aut_map[dtype] = norm_lvl
-
-        if autonomy_manual_override_update is not None:
-            ovr_map = current.setdefault("autonomy_manual_overrides", {})
-            for dtype, flag in autonomy_manual_override_update.items():
-                if dtype in DECISION_TYPES:
-                    if flag:
-                        ovr_map[dtype] = True
-                    else:
-                        ovr_map.pop(dtype, None)
-
         if telemetry_deltas:
             tel = current.setdefault("telemetry", copy.deepcopy(DEFAULT_BRAIN["telemetry"]))
             for t_key, inc in telemetry_deltas.items():
@@ -824,66 +808,6 @@ def save_brain(
             tel["last_decay_cycle"] = int(current["stats"].get("cycles", 0))
 
         return _write_brain_unlocked(current)
-
-
-def can_promote_to_auto(total_samples: int, agreement_pct: float) -> bool:
-    """Returns True only when >=30 samples reach >=80% rolling agreement."""
-    return int(total_samples) >= AUTO_PROMOTION_MIN_SAMPLES and float(agreement_pct) >= AUTO_PROMOTION_MIN_AGREEMENT
-
-
-def compute_autonomy_level(
-    total_samples: int,
-    agreement_pct: float,
-    current_level: str = "shadow",
-    manual_override: bool = False,
-) -> str:
-    """Computes effective autonomy_level ('shadow' | 'suggest' | 'auto') honoring gating & UI overrides."""
-    cur = str(current_level or "shadow").strip().lower()
-    if cur not in AUTONOMY_LEVELS:
-        cur = "shadow"
-    if manual_override:
-        return cur
-    if can_promote_to_auto(total_samples, agreement_pct):
-        return "auto"
-    if cur == "auto":
-        return "suggest" if int(total_samples) >= 10 else "shadow"
-    return cur
-
-
-def set_manual_autonomy_level(decision_type: str, level: str) -> dict:
-    """Persists a manual UI override for a decision_type's autonomy_level atomically."""
-    if decision_type not in DECISION_TYPES:
-        raise ValueError(f"Unsupported decision_type: {decision_type}")
-    norm_lvl = str(level or "").strip().lower()
-    if norm_lvl not in AUTONOMY_LEVELS:
-        raise ValueError(f"Unsupported autonomy level: {level}")
-    return save_brain(
-        autonomy_level_update={decision_type: norm_lvl},
-        autonomy_manual_override_update={decision_type: True},
-    )
-
-
-def sync_autonomy_from_shadow_stats(stats_map: dict[str, dict]) -> dict:
-    """Updates brain autonomy_level for non-manually-overridden decision types from rolling stats."""
-    current = load_brain()
-    aut = current.get("autonomy_level", {})
-    overrides = current.get("autonomy_manual_overrides", {})
-    updates: dict[str, str] = {}
-    for dtype in DECISION_TYPES:
-        row = stats_map.get(dtype) or {}
-        total = int(row.get("total", 0))
-        pct = float(row.get("rolling_agreement_pct", 0.0))
-        target_lvl = compute_autonomy_level(
-            total_samples=total,
-            agreement_pct=pct,
-            current_level=str(aut.get(dtype, "shadow")),
-            manual_override=bool(overrides.get(dtype, False)),
-        )
-        if target_lvl != aut.get(dtype):
-            updates[dtype] = target_lvl
-    if updates:
-        return save_brain(autonomy_level_update=updates)
-    return current
 
 
 def _resolve_versions_dir(versions_dir: str | None = None) -> str:
@@ -915,9 +839,8 @@ def snapshot_brain_version(
     label: str = "nightly",
     now: float | None = None,
     versions_dir: str | None = None,
-    max_versions: int = MAX_BRAIN_VERSIONS,
 ) -> str:
-    """Snapshots agent_brain.json into brain_versions/ keeping the newest 14 versions."""
+    """Snapshots agent_brain.json into brain_versions/, keeping every snapshot."""
     vdir = _resolve_versions_dir(versions_dir)
     os.makedirs(vdir, exist_ok=True)
     cur_now = float(now if now is not None else time.time())
@@ -941,23 +864,6 @@ def snapshot_brain_version(
             os.utime(target, (cur_now, cur_now))
         except OSError:
             pass
-
-        # Prune oldest snapshots beyond max_versions
-        keep_limit = max(1, int(max_versions))
-        all_files = sorted(
-            (
-                os.path.join(vdir, fn)
-                for fn in os.listdir(vdir)
-                if fn.lower().endswith(".json") and os.path.isfile(os.path.join(vdir, fn))
-            ),
-            key=lambda p: (os.path.getmtime(p), os.path.basename(p)),
-        )
-        while len(all_files) > keep_limit:
-            victim = all_files.pop(0)
-            try:
-                os.remove(victim)
-            except OSError:
-                pass
     return fname
 
 

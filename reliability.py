@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 import json
 import logging
+import ntpath
 import os
 import random
 import re
@@ -22,18 +23,13 @@ from brain_lock import get_data_dir
 
 _DEFAULT_DATA_DIR = get_data_dir()
 DATA_DIR = _DEFAULT_DATA_DIR
-_DEFAULT_CONFIG_FILE = os.path.join(_DEFAULT_DATA_DIR, "launcher_config.json")
-_DEFAULT_DAILY_STATE_FILE = os.path.join(_DEFAULT_DATA_DIR, "daily_schedule_state.json")
 
 _logger = logging.getLogger("IKAgent")
 
-OPERATION_MODES: tuple[str, ...] = ("away", "together", "watch")
-USER_ACTIVITY_SWITCH_SECONDS = 600.0
 DEFAULT_HOURLY_ACTION_CAP = 60
 DEFAULT_MAX_FAILED_RECOVERIES = 5
 DEFAULT_SERVER_RESET_HOUR = 0
 DEFAULT_SERVER_TIMEZONE = "UTC"
-DEFAULT_STUCK_ALERT_SECONDS = 1800.0
 DEFAULT_PLANNER_LOW_CONF_THRESHOLD = 0.65
 DEFAULT_HUMAN_DELAY_MIN = 0.35
 DEFAULT_HUMAN_DELAY_MAX = 1.15
@@ -47,10 +43,9 @@ DEFAULT_DAILY_TASKS: tuple[str, ...] = (
     "harbor_and_mail_gifts",
 )
 
+_REMOVED_MODE_KEYS: tuple[str, ...] = ("mode", "auto_restore_mode", "auto_mode_switch")
+
 DEFAULT_RELIABILITY_CONFIG: dict[str, Any] = {
-    "mode": "away",
-    "auto_restore_mode": "",
-    "auto_mode_switch": True,
     "bluestacks_path": "",
     "server_timezone": DEFAULT_SERVER_TIMEZONE,
     "server_reset_hour": DEFAULT_SERVER_RESET_HOUR,
@@ -113,13 +108,6 @@ def _resolve_daily_state_path(state_path: str | None = None) -> str:
     return os.path.join(get_data_dir(), "daily_schedule_state.json")
 
 
-def sanitize_operation_mode(raw: Any, default: str = "away") -> str:
-    cleaned = str(raw or "").strip().lower()
-    if cleaned in OPERATION_MODES:
-        return cleaned
-    return default if default in OPERATION_MODES else "away"
-
-
 def sanitize_reset_hour(raw: Any, default: int = 0) -> int:
     try:
         hour = int(raw)
@@ -172,14 +160,19 @@ def read_reliability_config(config_path: str | None = None) -> dict[str, Any]:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 raw = loaded
+                if any(k in raw for k in _REMOVED_MODE_KEYS):
+                    cleaned_disk = {k: v for k, v in raw.items() if k not in _REMOVED_MODE_KEYS}
+                    try:
+                        tmp = f"{path}.{os.getpid()}.tmp"
+                        with open(tmp, "w", encoding="utf-8") as wf:
+                            json.dump(cleaned_disk, wf, indent=2)
+                        os.replace(tmp, path)
+                    except Exception:
+                        pass
         except Exception:
             raw = {}
 
-    cfg["mode"] = sanitize_operation_mode(raw.get("mode", cfg["mode"]))
-    auto_restore = str(raw.get("auto_restore_mode") or "").strip().lower()
-    cfg["auto_restore_mode"] = auto_restore if auto_restore in OPERATION_MODES else ""
-    cfg["auto_mode_switch"] = bool(raw.get("auto_mode_switch", raw.get("pause_on_user_active", True)))
-    cfg["pause_on_user_active"] = bool(raw.get("pause_on_user_active", cfg["auto_mode_switch"]))
+    cfg["pause_on_user_active"] = bool(raw.get("pause_on_user_active", True))
     cfg["bluestacks_path"] = str(raw.get("bluestacks_path") or "").strip()
     cfg["server_timezone"] = sanitize_server_timezone(raw.get("server_timezone", cfg["server_timezone"]))
     cfg["server_reset_hour"] = sanitize_reset_hour(raw.get("server_reset_hour", cfg["server_reset_hour"]))
@@ -245,6 +238,8 @@ def update_reliability_config(updates: dict[str, Any], config_path: str | None =
 
     merged = dict(existing)
     merged.update(updates or {})
+    for old_key in _REMOVED_MODE_KEYS:
+        merged.pop(old_key, None)
     try:
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
@@ -258,65 +253,7 @@ def update_reliability_config(updates: dict[str, Any], config_path: str | None =
         return False
 
 
-# --- 1. Operation Modes & Automatic 'away' <-> 'together' Switching ---
-
-
-def resolve_operation_mode(
-    config_path: str | None = None,
-    idle_seconds: float | None = None,
-    paused_for_activity: bool | None = None,
-    persist: bool = True,
-    threshold_seconds: float = USER_ACTIVITY_SWITCH_SECONDS,
-) -> dict[str, Any]:
-    """
-    Resolves active mode ('away' | 'together' | 'watch') and automatically switches
-    between 'away' and 'together' on 10-minute user activity/idle boundaries.
-    """
-    cfg = read_reliability_config(config_path)
-    configured_mode = sanitize_operation_mode(cfg.get("mode"), default="away")
-    auto_restore = str(cfg.get("auto_restore_mode") or "").strip().lower()
-    auto_switch = bool(cfg.get("auto_mode_switch", True)) and bool(cfg.get("pause_on_user_active", True))
-
-    if paused_for_activity is not None:
-        user_active = bool(paused_for_activity)
-    elif idle_seconds is not None and auto_switch:
-        user_active = float(idle_seconds) < float(threshold_seconds)
-    else:
-        user_active = False
-
-    effective_mode = configured_mode
-    switched = False
-    reason = "configured"
-    updates: dict[str, Any] = {}
-
-    if auto_switch:
-        if configured_mode == "away" and user_active:
-            effective_mode = "together"
-            switched = True
-            reason = "user_active_auto_together"
-            updates = {"mode": "together", "auto_restore_mode": "away"}
-        elif configured_mode == "together" and auto_restore == "away" and not user_active:
-            effective_mode = "away"
-            switched = True
-            reason = "user_idle_restored_away"
-            updates = {"mode": "away", "auto_restore_mode": ""}
-
-    if switched and persist:
-        update_reliability_config(updates, config_path=config_path)
-
-    return {
-        "mode": effective_mode,
-        "previous_mode": configured_mode,
-        "switched": switched,
-        "reason": reason,
-        "user_active": user_active,
-        "allow_taps": effective_mode == "away",
-        "suggest_only": effective_mode == "together",
-        "learn_only": effective_mode == "watch",
-    }
-
-
-# --- 2. Watchdogs: BlueStacks Install Discovery, Process, ADB & Game Foreground ---
+# --- 1. Watchdogs: BlueStacks Install Discovery, Process, ADB & Game Foreground ---
 
 
 def _default_registry_reader(key_path: str, value_name: str) -> str | None:
@@ -367,7 +304,7 @@ def find_bluestacks_exe(
                 root_dir = None
             if root_dir:
                 for exe_name in ("HD-Player.exe", "BlueStacks.exe"):
-                    candidate = os.path.join(str(root_dir), exe_name)
+                    candidate = ntpath.join(str(root_dir), exe_name)
                     if path_exists(candidate):
                         return candidate
 
@@ -396,9 +333,10 @@ def find_bluestacks_adb_exe(
     """Resolves BlueStacks HD-Adb.exe (or adb fallback) using Registry or known folders."""
     active_os = os.name if os_name is None else os_name
     if custom_bs_path:
-        parent = os.path.dirname(str(custom_bs_path).strip())
+        path_mod = ntpath if active_os == "nt" else os.path
+        parent = path_mod.dirname(str(custom_bs_path).strip())
         for name in ("HD-Adb.exe", "adb.exe"):
-            cand = os.path.join(parent, name)
+            cand = path_mod.join(parent, name)
             if path_exists(cand):
                 return cand
 
@@ -410,7 +348,7 @@ def find_bluestacks_adb_exe(
             except Exception:
                 inst = None
             if inst:
-                cand = os.path.join(str(inst), "HD-Adb.exe")
+                cand = ntpath.join(str(inst), "HD-Adb.exe")
                 if path_exists(cand):
                     return cand
 
@@ -713,18 +651,6 @@ class DailyScheduler:
             "due_tasks": due_tasks,
             "completed_tasks": sorted(done_today),
         }
-
-    def mark_task_completed(self, task_name: str, now: float | None = None) -> str:
-        key = current_server_reset_key(now=now, server_tz=self.server_tz, reset_hour=self.reset_hour)
-        state = self._load_state()
-        completed = state.setdefault("completed_by_day", {})
-        day_list = list(completed.get(key) or [])
-        if task_name not in day_list:
-            day_list.append(task_name)
-        completed[key] = day_list
-        state["last_reset_key"] = key
-        self._save_state(state)
-        return key
 
     def mark_all_completed(self, now: float | None = None) -> str:
         key = current_server_reset_key(now=now, server_tz=self.server_tz, reset_hour=self.reset_hour)

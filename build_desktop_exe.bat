@@ -42,7 +42,8 @@ copy /Y brain_lock.py "dist\IK-Agent\" >nul
 copy /Y teach_agent.py "dist\IK-Agent\" >nul
 copy /Y learn_from_video.py "dist\IK-Agent\" >nul
 copy /Y knowledge_capture.py "dist\IK-Agent\" >nul
-copy /Y game_state.py "dist\IK-Agent\" >nul
+copy /Y game_state.py "dist\IK-Agent\" >nul
+copy /Y data_store.py "dist\IK-Agent\" >nul
 copy /Y planner.py "dist\IK-Agent\" >nul
 copy /Y memory.py "dist\IK-Agent\" >nul
 copy /Y reliability.py "dist\IK-Agent\" >nul
@@ -78,7 +79,7 @@ if not "%ISCC_EXE%"=="" (
 
 echo.
 echo To publish automatically on GitHub Releases:
-echo   git tag v1.1.0
-echo   git push origin v1.1.0
+echo   git tag v1.1.1
+echo   git push origin v1.1.1
 echo.
 pause

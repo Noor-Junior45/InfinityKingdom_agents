@@ -38,12 +38,5 @@
         "resources_farmed": 0,
         "gnomes_hunted": 0,
         "cycles": 0
-    },
-    "autonomy_level": {
-        "builders": "shadow",
-        "troops": "shadow",
-        "research": "shadow",
-        "world": "shadow"
-    },
-    "autonomy_manual_overrides": {}
+    }
 }
