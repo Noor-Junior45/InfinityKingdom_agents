@@ -1715,7 +1715,7 @@ def export_diagnostics_zip(
             "exported_at": stamp,
             "python_version": ".".join(str(x) for x in sys.version_info[:3]),
             "platform": sys.platform,
-            "excluded": ["tokens", "webhooks", "screenshots", "debug_captures", "knowledge_base"],
+            "excluded": ["tokens", "webhooks", "screenshots", "debug_captures", "knowledge_base", "photos"],
         }
 
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -3889,6 +3889,16 @@ class IKAgentDashboard:
                 )
                 if not bool(self.privacy_acknowledged_var.get()):
                     self._safe_after(120, lambda: self.open_privacy_panel(first_run=True))
+                try:
+                    import knowledge_capture as _kc  # type: ignore
+
+                    size_warn = _kc.check_photos_folder_size_warning()
+                    if size_warn:
+                        self._safe_after(
+                            0, lambda msg=size_warn: self.append_log(f"[WARNING] {msg}")
+                        )
+                except Exception:
+                    pass
                 self._refresh_ollama_vision_status(auto_select=True)
             except Exception as e:
                 err_text = str(e)

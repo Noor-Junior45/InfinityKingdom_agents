@@ -436,7 +436,7 @@ InfinityKingdom_agents/
 ├── planner.py                      # Legal action enumerator, Ollama /api/chat planner & rule guardrails
 ├── memory.py                       # Playbook memory (60 rules, decay/pinning), embeddings & Skills library
 ├── reliability.py                  # Modes (away/together/watch), watchdogs, scheduler, safety & alerts
-├── knowledge_capture.py            # Opt-in (default OFF) local crop capture
+├── knowledge_capture.py            # Automatic local event photo & crop capture (photos/YYYY-MM-DD/)
 ├── test_agent.py                   # Non-destructive dry & live diagnostic probe
 ├── teach_agent.py                  # Silent background ADB touch-stream imitation learner
 ├── learn_from_video.py             # Offline gameplay video learner via Ollama Vision

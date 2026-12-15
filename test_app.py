@@ -1286,19 +1286,19 @@ class TestPureHelpers(unittest.TestCase):
         with mock.patch.dict(sys.modules, extra_mods):
             import knowledge_capture as kc
 
+            kc.reset_capture_state()
             frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
 
             with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
+                pdir = os.path.join(tmpdir, "photos")
                 kdir = os.path.join(tmpdir, "knowledge_base")
-                cdir = os.path.join(kdir, "crops")
-                fdir = os.path.join(kdir, "frames")
                 idx_file = os.path.join(kdir, "knowledge_index.json")
-                with mock.patch.object(kc, "KNOWLEDGE_DIR", kdir), mock.patch.object(
-                    kc, "CROPS_DIR", cdir
-                ), mock.patch.object(kc, "FRAMES_DIR", fdir), mock.patch.object(
+                with mock.patch.object(kc, "DATA_DIR", tmpdir), mock.patch.object(
+                    kc, "PHOTOS_DIR", pdir
+                ), mock.patch.object(kc, "KNOWLEDGE_DIR", kdir), mock.patch.object(
                     kc, "INDEX_FILE", idx_file
                 ):
-                    # 1. Capture crop using Ollama Vision crop suggestion
+                    # 1. Capture crop + compressed screenshot into photos/YYYY-MM-DD/
                     fake_ollama = {"crop_box": (1400, 340, 1620, 460), "summary": "Castle Upgrade button"}
                     with mock.patch.object(kc, "ask_ollama_knowledge_crop", return_value=fake_ollama):
                         entry = kc.capture_learned_knowledge(
@@ -1311,24 +1311,21 @@ class TestPureHelpers(unittest.TestCase):
                         )
                     self.assertIsNotNone(entry)
                     self.assertEqual(entry["vision_summary"], "Castle Upgrade button")
-                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["crop_file"])))
-                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["frame_file"])))
-                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["meta_file"])))
+                    self.assertEqual(entry["reason"], "learned-building")
+                    self.assertTrue(os.path.exists(entry["photo_path"]))
+                    self.assertTrue(os.path.exists(entry["crop_path"]))
+                    self.assertRegex(
+                        os.path.basename(entry["photo_path"]),
+                        r"^\d{2}-\d{2}-\d{2}_learned-building\.jpg$",
+                    )
+                    self.assertRegex(
+                        os.path.basename(entry["crop_path"]),
+                        r"^\d{2}-\d{2}-\d{2}_learned-building-crop\.jpg$",
+                    )
                     self.assertNotIn("synced_to_github", entry)
                     self.assertEqual(kc.get_knowledge_stats(), {"total": 1})
 
-                    # 2. Rapid duplicate (same label+note within 60s) is deduplicated
-                    entry_dup = kc.capture_learned_knowledge(
-                        frame,
-                        label="Castle",
-                        kind="building",
-                        note="Upgrade verified (+1.5)",
-                        use_vision=False,
-                    )
-                    self.assertEqual(entry_dup["id"], entry["id"])
-                    self.assertEqual(kc.get_knowledge_stats()["total"], 1)
-
-                    # 3. Legacy sync fields on old index entries are ignored on load
+                    # 2. Legacy sync fields on old index entries are ignored on load
                     with open(idx_file, "w", encoding="utf-8") as fh:
                         json.dump(
                             [
@@ -1348,33 +1345,35 @@ class TestPureHelpers(unittest.TestCase):
                     for old_field in ("synced_to_github", "github_repo", "github_branch"):
                         self.assertNotIn(old_field, loaded[0])
 
-        self.assertEqual(app.classify_log_line("[KNOWLEDGE] Saved crop castle.png"), "success")
+        self.assertEqual(app.classify_log_line("[KNOWLEDGE] Saved photo 2026-12-14/12-00-00_learned-building.jpg"), "success")
 
     def test_local_crop_capture_works_without_github_settings(self):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import knowledge_capture as kc
 
+            kc.reset_capture_state()
             frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
 
             with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
                 cfg_path = os.path.join(tmpdir, "launcher_config.json")
                 with open(cfg_path, "w", encoding="utf-8") as fh:
-                    json.dump({"knowledge_capture": True}, fh)
+                    json.dump({"knowledge_capture": False}, fh)
 
+                pdir = os.path.join(tmpdir, "photos")
                 kdir = os.path.join(tmpdir, "knowledge_base")
-                cdir = os.path.join(kdir, "crops")
-                fdir = os.path.join(kdir, "frames")
                 idx_file = os.path.join(kdir, "knowledge_index.json")
                 with mock.patch.object(kc, "DATA_DIR", tmpdir), mock.patch.object(
-                    kc, "KNOWLEDGE_DIR", kdir
-                ), mock.patch.object(kc, "CROPS_DIR", cdir), mock.patch.object(
-                    kc, "FRAMES_DIR", fdir
-                ), mock.patch.object(
+                    kc, "PHOTOS_DIR", pdir
+                ), mock.patch.object(kc, "KNOWLEDGE_DIR", kdir), mock.patch.object(
                     kc, "INDEX_FILE", idx_file
+                ), mock.patch(
+                    "urllib.request.urlopen",
+                    side_effect=AssertionError("Network call must not happen during local photo capture"),
                 ):
                     prefs = kc.read_knowledge_prefs()
-                    self.assertEqual(prefs, {"knowledge_capture": True})
+                    self.assertEqual(prefs, {"knowledge_capture": False})
+                    # Capture STILL works when legacy knowledge_capture setting is OFF
                     entry = kc.capture_learned_knowledge(
                         frame,
                         label="Academy",
@@ -1382,12 +1381,11 @@ class TestPureHelpers(unittest.TestCase):
                         note="Local crop only",
                         source="bot",
                         tap_point=(500, 260),
-                        use_vision=False,
                     )
                     self.assertIsNotNone(entry)
-                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["crop_file"])))
-                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["frame_file"])))
-                    self.assertTrue(os.path.exists(os.path.join(kdir, entry["meta_file"])))
+                    self.assertTrue(os.path.exists(entry["photo_path"]))
+                    self.assertTrue(os.path.exists(entry["crop_path"]))
+                    self.assertTrue(entry["photo_path"].startswith(pdir))
                     self.assertEqual(kc.get_knowledge_stats(), {"total": 1})
                     indexed = kc.load_knowledge_index()
                     self.assertEqual(len(indexed), 1)
@@ -1445,13 +1443,16 @@ class TestPureHelpers(unittest.TestCase):
             mock_run_path.assert_called_once_with(app.TEST_AGENT_SCRIPT, run_name="__main__")
 
 
-    def test_knowledge_capture_false_skips_capture_and_prefs(self):
+    def test_auto_photo_capture_works_when_old_setting_is_off(self):
+        """Capture is always ON in bot.py and teach_agent.py even when knowledge_capture=False."""
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import bot
             import brain_lock
             import knowledge_capture as kc
+            import teach_agent
 
+            kc.reset_capture_state()
             frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
             with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
                 cfg_path = os.path.join(tmpdir, "launcher_config.json")
@@ -1459,8 +1460,7 @@ class TestPureHelpers(unittest.TestCase):
                     json.dump({"knowledge_capture": False}, f)
 
                 with mock.patch.object(kc, "DATA_DIR", tmpdir):
-                    prefs = kc.read_knowledge_prefs()
-                    self.assertEqual(prefs, {"knowledge_capture": False})
+                    self.assertEqual(kc.read_knowledge_prefs(), {"knowledge_capture": False})
 
                 agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
                 agent.screen_w = 1920
@@ -1505,15 +1505,393 @@ class TestPureHelpers(unittest.TestCase):
                 ), mock.patch.object(
                     agent, "ask_ollama_vision", return_value=vision_reply
                 ), mock.patch.object(
-                    agent, "tap_text_ocr", return_value=True
+                    agent, "tap_text_ocr", side_effect=lambda _ocr, words, *_a: "Dismiss" in words
+                ), mock.patch.object(
+                    bot, "capture_event_photo_async"
+                ) as mock_event_cap, mock.patch.object(
+                    bot, "capture_learned_knowledge_async"
+                ) as mock_learned_cap, mock.patch("time.sleep"):
+                    agent.recover_to_city()
+                    mock_event_cap.assert_called()
+                    self.assertEqual(mock_event_cap.call_args.kwargs.get("reason"), "unknown-screen")
+                    mock_learned_cap.assert_called()
+                    self.assertEqual(mock_learned_cap.call_args.kwargs.get("reason"), "learned-button")
+                    self.assertFalse(mock_learned_cap.call_args.kwargs.get("use_vision"))
+
+                # First-seen screen & building capture fires ONLY once per unique name
+                seen_file = os.path.join(tmpdir, "knowledge_base", "seen_entities.json")
+                with mock.patch.object(kc, "SEEN_FILE", seen_file), mock.patch.object(
+                    bot, "capture_event_photo_async"
+                ) as mock_evt_seen, mock.patch.object(
+                    bot, "capture_learned_knowledge_async"
+                ) as mock_bld_seen:
+                    self.assertTrue(agent._capture_first_seen_screen(frame, "city", ocr_items))
+                    self.assertFalse(agent._capture_first_seen_screen(frame, "city", ocr_items))
+                    self.assertEqual(mock_evt_seen.call_count, 1)
+                    self.assertEqual(mock_evt_seen.call_args.kwargs.get("reason"), "new-screen")
+
+                    self.assertTrue(agent._capture_first_seen_building(frame, "Castle", (500, 400), ocr_items))
+                    self.assertFalse(agent._capture_first_seen_building(frame, "Castle", (500, 400), ocr_items))
+                    self.assertEqual(mock_bld_seen.call_count, 1)
+                    self.assertEqual(mock_bld_seen.call_args.kwargs.get("reason"), "learned-building")
+                    self.assertTrue(mock_bld_seen.call_args.kwargs.get("save_crop"))
+
+                # teach_agent.analyze_human_tap captures crop + full screenshot even with knowledge_capture=False
+                class _FakeDev:
+                    def shell(self, _cmd):
+                        return teach_agent.GAME_PACKAGE
+
+                    def screencap(self):
+                        return b"fake_png"
+
+                ocr_building = [
+                    ([[150, 380], [320, 380], [320, 420], [150, 420]], "Castle", 0.96),
+                    ([[1500, 380], [1640, 380], [1640, 420], [1500, 420]], "Upgrade", 0.96),
+                ]
+                ocr_task = [
+                    ([[800, 500], [980, 500], [980, 540], [800, 540]], "Train Troops", 0.95),
+                ]
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    teach_agent.np, "frombuffer", lambda b, dt: b, create=True
+                ), mock.patch.object(
+                    teach_agent.np, "uint8", int, create=True
+                ), mock.patch.object(
+                    teach_agent.cv2, "imdecode", lambda _a, _m: frame, create=True
+                ), mock.patch.object(
+                    teach_agent.cv2, "IMREAD_COLOR", 1, create=True
+                ), mock.patch.object(
+                    teach_agent, "_record_human_shadow_telemetry"
+                ), mock.patch.object(
+                    teach_agent, "capture_learned_knowledge_async"
+                ) as mock_ta_cap:
+                    with mock.patch.object(teach_agent, "_get_ocr", return_value=lambda _s: (ocr_building, None)):
+                        teach_agent.analyze_human_tap(_FakeDev(), 1570, 400, 1920, 1080)
+                    self.assertEqual(mock_ta_cap.call_count, 1)
+                    self.assertEqual(mock_ta_cap.call_args.kwargs.get("reason"), "learned-building")
+                    self.assertTrue(mock_ta_cap.call_args.kwargs.get("save_crop"))
+                    self.assertFalse(mock_ta_cap.call_args.kwargs.get("use_vision"))
+
+                    with mock.patch.object(teach_agent, "_get_ocr", return_value=lambda _s: (ocr_task, None)):
+                        teach_agent.analyze_human_tap(_FakeDev(), 890, 520, 1920, 1080)
+                    self.assertEqual(mock_ta_cap.call_count, 2)
+                    self.assertEqual(mock_ta_cap.call_args.kwargs.get("reason"), "learned-button")
+                    self.assertTrue(mock_ta_cap.call_args.kwargs.get("save_crop"))
+                    self.assertFalse(mock_ta_cap.call_args.kwargs.get("use_vision"))
+
+    def test_auto_photos_naming_format_50_day_cap_dup_guard_no_delete_and_size_warn(self):
+        """Tests folder creation, HH-MM-SS_<reason>.jpg naming, 960x540 q70, 50/day cap, 60s aHash dedup, zero deletions, 5GB warning, and error resilience."""
+        import logging
+        import shutil
+
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import knowledge_capture as kc
+
+            kc.reset_capture_state()
+
+            class _PatternFrame:
+                def __init__(self, pattern_id: int, shape=(1080, 1920, 3)):
+                    self.shape = shape
+                    self.size = shape[0] * shape[1] * shape[2]
+                    self.pattern_id = pattern_id
+                    # Build an 8x8 deterministic pixel grid with genuinely distinct aHash per pattern_id
+                    self.pixels = [
+                        [
+                            (240, 240, 240) if (((r * 8 + c + pattern_id * 7) ^ (pattern_id * 13)) & (1 << ((r + pattern_id) % 5))) else (20, 20, 20)
+                            for c in range(8)
+                        ]
+                        for r in range(8)
+                    ]
+
+                def __getitem__(self, key):
+                    return _PatternFrame(self.pattern_id, (180, 260, 3))
+
+                def copy(self):
+                    return _PatternFrame(self.pattern_id, self.shape)
+
+            written_calls: list[tuple[str, tuple[int, ...], list[int] | None]] = []
+            resize_calls: list[tuple[int, int]] = []
+
+            def _rec_resize(img, sz):
+                resize_calls.append((int(sz[0]), int(sz[1])))
+                out = _PatternFrame(getattr(img, "pattern_id", 0), (int(sz[1]), int(sz[0]), 3))
+                out.pixels = getattr(img, "pixels", out.pixels)
+                return out
+
+            def _rec_imwrite(path, img, params=None):
+                written_calls.append((path, getattr(img, "shape", ()), list(params) if params else None))
+                with open(path, "wb") as fh:
+                    fh.write(b"\xff\xd8\xff\xe0FAKEJPEG" + b"0" * 64)
+                return True
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                pdir = os.path.join(tmpdir, "photos")
+                kdir = os.path.join(tmpdir, "knowledge_base")
+                idx_file = os.path.join(kdir, "knowledge_index.json")
+
+                with mock.patch.object(kc, "DATA_DIR", tmpdir), mock.patch.object(
+                    kc, "PHOTOS_DIR", pdir
+                ), mock.patch.object(kc, "KNOWLEDGE_DIR", kdir), mock.patch.object(
+                    kc, "INDEX_FILE", idx_file
+                ), mock.patch.object(
+                    kc.cv2, "resize", _rec_resize, create=True
+                ), mock.patch.object(
+                    kc.cv2, "imwrite", _rec_imwrite, create=True
+                ), mock.patch.object(
+                    kc.cv2, "IMWRITE_JPEG_QUALITY", 1, create=True
+                ), mock.patch(
+                    "urllib.request.urlopen",
+                    side_effect=AssertionError("No network or GitHub calls allowed"),
+                ), mock.patch(
+                    "os.remove",
+                    side_effect=AssertionError("Must NEVER delete any photo"),
+                ), mock.patch(
+                    "os.unlink",
+                    side_effect=AssertionError("Must NEVER unlink any photo"),
+                ), mock.patch(
+                    "shutil.rmtree",
+                    side_effect=AssertionError("Must NEVER rmtree photos"),
+                ):
+                    # 1. File naming, daily YYYY-MM-DD folder creation, 960x540 resize, JPEG q70
+                    day1_ts = time.mktime((2026, 12, 14, 10, 15, 30, 0, 0, -1))
+                    e1 = kc.capture_event_photo(
+                        _PatternFrame(1),
+                        reason="upgrade-failed",
+                        label="Castle",
+                        kind="building",
+                        note="Upgrade no_effect",
+                        tap_point=(500, 400),
+                        save_crop=True,
+                        now=day1_ts,
+                    )
+                    self.assertIsNotNone(e1)
+                    expected_day1 = os.path.join(pdir, "2026-12-14")
+                    self.assertTrue(os.path.isdir(expected_day1))
+                    self.assertEqual(os.path.dirname(e1["photo_path"]), expected_day1)
+                    self.assertEqual(os.path.basename(e1["photo_path"]), "10-15-30_upgrade-failed.jpg")
+                    self.assertEqual(os.path.basename(e1["crop_path"]), "10-15-30_upgrade-failed-crop.jpg")
+                    self.assertIn((960, 540), resize_calls)
+                    self.assertEqual(written_calls[0][2], [1, 70])
+                    self.assertEqual(written_calls[1][2], [1, 70])
+
+                    # 2. Duplicate guard: identical / near-identical image within 60s is skipped
+                    dup_same = kc.capture_event_photo(
+                        _PatternFrame(1),
+                        reason="unknown-screen",
+                        now=day1_ts + 25.0,
+                    )
+                    self.assertIsNone(dup_same)
+
+                    near_same = _PatternFrame(1)
+                    near_same.pixels[0][0] = (235, 235, 235)  # Tiny change -> same aHash
+                    self.assertIsNone(
+                        kc.capture_event_photo(near_same, reason="unknown-screen", now=day1_ts + 45.0)
+                    )
+
+                    # Distinct image within 60s IS saved
+                    distinct_frame = _PatternFrame(2)
+                    # Invert pattern 1 so Hamming distance is maximized (64 bits!)
+                    distinct_frame.pixels = [
+                        [(20, 20, 20) if px[0] > 128 else (240, 240, 240) for px in row]
+                        for row in _PatternFrame(1).pixels
+                    ]
+                    e2 = kc.capture_event_photo(
+                        distinct_frame,
+                        reason="prerequisite-popup",
+                        now=day1_ts + 50.0,
+                    )
+                    self.assertIsNotNone(e2)
+                    self.assertEqual(os.path.basename(e2["photo_path"]), "10-16-20_prerequisite-popup.jpg")
+
+                    # Same image AFTER 60s window IS saved again
+                    e3 = kc.capture_event_photo(
+                        distinct_frame,
+                        reason="new-screen",
+                        now=day1_ts + 115.0,
+                    )
+                    self.assertIsNotNone(e3)
+                    self.assertEqual(os.path.basename(e3["photo_path"]), "10-17-25_new-screen.jpg")
+
+                    # 3. 50 photos/day cap: fill up to 50 files in today's folder; 51st is skipped
+                    already = kc.count_photos_in_dir(expected_day1)
+                    self.assertEqual(already, 4)  # e1 full + e1 crop + e2 + e3
+                    t_cursor = day1_ts + 200.0
+                    for i in range(50 - already):
+                        t_cursor += 65.0  # outside 60s dedup window
+                        res = kc.capture_event_photo(
+                            _PatternFrame(i + 10),
+                            reason="unknown-screen",
+                            now=t_cursor,
+                        )
+                        self.assertIsNotNone(res)
+                    self.assertEqual(kc.count_photos_in_dir(expected_day1), 50)
+
+                    # 51st photo on same day MUST be skipped
+                    over_cap = kc.capture_event_photo(
+                        _PatternFrame(999),
+                        reason="new-screen",
+                        now=t_cursor + 120.0,
+                    )
+                    self.assertIsNone(over_cap)
+                    self.assertEqual(kc.count_photos_in_dir(expected_day1), 50)
+
+                    # Next day rolls over cleanly into a new YYYY-MM-DD folder
+                    day2_ts = day1_ts + 86400.0
+                    e_day2 = kc.capture_event_photo(
+                        _PatternFrame(777),
+                        reason="learned-button",
+                        now=day2_ts,
+                    )
+                    self.assertIsNotNone(e_day2)
+                    self.assertEqual(os.path.dirname(e_day2["photo_path"]), os.path.join(pdir, "2026-12-15"))
+
+                    # 4. Startup >5 GB folder warning logs ONE WARNING line without deleting anything
+                    warn_records: list[str] = []
+
+                    class _CapHandler(logging.Handler):
+                        def emit(self, record):
+                            if record.levelno == logging.WARNING:
+                                warn_records.append(record.getMessage())
+
+                    test_log = logging.getLogger("IKPhotosWarnTest")
+                    test_log.setLevel(logging.DEBUG)
+                    test_log.propagate = False
+                    handler = _CapHandler()
+                    test_log.addHandler(handler)
+                    try:
+                        # Under limit -> no warning
+                        total_sz = kc.get_photos_folder_size_bytes(pdir)
+                        self.assertGreater(total_sz, 0)
+                        self.assertIsNone(
+                            kc.check_photos_folder_size_warning(test_log, photos_dir=pdir, limit_bytes=total_sz + 1024)
+                        )
+                        self.assertEqual(len(warn_records), 0)
+
+                        # Over limit -> exactly ONE warning, zero deletions
+                        msg = kc.check_photos_folder_size_warning(test_log, photos_dir=pdir, limit_bytes=total_sz - 1)
+                        self.assertIsNotNone(msg)
+                        self.assertEqual(len(warn_records), 1)
+                        self.assertIn("never auto-deleted", warn_records[0])
+                        self.assertEqual(kc.count_photos_in_dir(expected_day1), 50)
+                    finally:
+                        test_log.removeHandler(handler)
+
+                    # 5. Failure resilience: imwrite crash is swallowed & logged at DEBUG
+                    with mock.patch.object(kc.cv2, "imwrite", side_effect=OSError("disk full"), create=True):
+                        self.assertIsNone(
+                            kc.capture_event_photo(_PatternFrame(888), reason="unknown-screen", now=day2_ts + 120.0)
+                        )
+
+    def test_bot_check_buildings_captures_upgrade_failed_and_prerequisite_popup(self):
+        """Verifies bot.check_buildings triggers upgrade-failed on no_effect and prerequisite-popup on blocked_popup."""
+        extra_mods = self._missing_runtime_module_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+            import knowledge_capture as kc
+
+            kc.reset_capture_state()
+            frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
+
+            with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                seen_file = os.path.join(tmpdir, "knowledge_base", "seen_entities.json")
+
+                agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                agent.screen_w = 1920
+                agent.screen_h = 1080
+                agent.vision_model = "moondream"
+                agent.use_vision = False
+                agent.debug = False
+                agent.template_cache = {}
+                agent.brain = {
+                    "building_scores": {"Castle": 10.0, "Wall": 8.0},
+                    "task_scores": {},
+                    "prerequisites": {},
+                    "cooldowns": {},
+                    "active_timers": {},
+                    "learned_events": [],
+                    "vision_memory": {},
+                }
+
+                # Case A: blocked_popup -> prerequisite-popup capture (even if OCR finds 0 prereq names)
+                ocr_castle = [("Castle", "Castle", 260, 400)]
+                ocr_popup = [("Upgrade Condition", "Upgrade Condition", 960, 260)]
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    kc, "SEEN_FILE", seen_file
+                ), mock.patch.object(
+                    agent, "find_and_tap", side_effect=[True, False, False, False]
+                ), mock.patch.object(
+                    agent, "capture_state", return_value=(frame, ocr_castle)
+                ), mock.patch.object(
+                    agent, "find_all_matches", side_effect=[[(1600, 400)], [], [], [], []]
+                ), mock.patch.object(
+                    agent, "extract_row_timers", return_value=({}, set())
+                ), mock.patch.object(
+                    agent, "extract_active_screen_timers", return_value=[]
+                ), mock.patch.object(
+                    agent, "tap_point"
+                ), mock.patch.object(
+                    agent, "_telemetry_log_action", return_value=1
+                ), mock.patch.object(
+                    agent, "_telemetry_log_outcome"
+                ), mock.patch.object(
+                    agent, "_evaluate_upgrade_tap", return_value=("blocked_popup", frame, ocr_popup)
+                ), mock.patch.object(
+                    agent, "swipe_down_list"
                 ), mock.patch.object(
                     bot, "capture_learned_knowledge_async"
-                ) as mock_async_cap, mock.patch.object(
-                    kc, "capture_learned_knowledge"
-                ) as mock_sync_cap, mock.patch("time.sleep"):
-                    agent.recover_to_city()
-                    mock_async_cap.assert_not_called()
-                    mock_sync_cap.assert_not_called()
+                ) as mock_learned, mock.patch.object(
+                    bot, "capture_event_photo_async"
+                ) as mock_event, mock.patch("time.sleep"):
+                    agent.check_buildings(frame)
+                    reasons_learned = [c.kwargs.get("reason") for c in mock_learned.call_args_list]
+                    self.assertIn("prerequisite-popup", reasons_learned)
+                    self.assertIn("learned-building", reasons_learned)
+                    reasons_event = [c.kwargs.get("reason") for c in mock_event.call_args_list]
+                    self.assertIn("new-screen", reasons_event)
+
+                # Case B: no_effect -> upgrade-failed capture
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    kc, "SEEN_FILE", seen_file
+                ), mock.patch.object(
+                    agent, "find_and_tap", side_effect=[True, False, False]
+                ), mock.patch.object(
+                    agent, "capture_state", return_value=(frame, [("Wall", "Wall", 260, 400)])
+                ), mock.patch.object(
+                    agent, "find_all_matches", side_effect=[[(1600, 400)], [], [], [], []]
+                ), mock.patch.object(
+                    agent, "extract_row_timers", return_value=({}, set())
+                ), mock.patch.object(
+                    agent, "extract_active_screen_timers", return_value=[]
+                ), mock.patch.object(
+                    agent, "tap_point"
+                ), mock.patch.object(
+                    agent, "_telemetry_log_action", return_value=2
+                ), mock.patch.object(
+                    agent, "_telemetry_log_outcome"
+                ), mock.patch.object(
+                    agent, "_evaluate_upgrade_tap", return_value=("no_effect", frame, [("Wall", "Wall", 260, 400)])
+                ), mock.patch.object(
+                    agent, "swipe_down_list"
+                ), mock.patch.object(
+                    bot, "capture_event_photo_async"
+                ) as mock_event2, mock.patch.object(
+                    bot, "capture_learned_knowledge_async"
+                ), mock.patch("time.sleep"):
+                    agent.check_buildings(frame)
+                    reasons_event2 = [c.kwargs.get("reason") for c in mock_event2.call_args_list]
+                    self.assertIn("upgrade-failed", reasons_event2)
+                    # builder_menu was already seen in Case A -> NOT re-captured!
+                    self.assertNotIn("new-screen", reasons_event2)
 
     def test_evaluate_upgrade_tap_prioritizes_verified_and_popup_region(self):
         extra_mods = self._missing_runtime_module_stubs()

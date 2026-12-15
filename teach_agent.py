@@ -20,7 +20,7 @@ from brain_lock import (
 )
 from knowledge_capture import (
     capture_learned_knowledge_async,
-    read_knowledge_prefs,
+    check_photos_folder_size_warning,
 )
 from game_state import (
     SHADOW_PREDICTION_INTERVAL_SECONDS,
@@ -247,18 +247,18 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
             else:
                 logger.info(f"[LEARNED BUILDING] Distinct building '{building_name}' recorded.")
             _record_human_shadow_telemetry(f"upgrade:{building_name}", building_name, "builders", px, py)
-            kc_prefs = read_knowledge_prefs()
-            if kc_prefs.get("knowledge_capture", False):
-                capture_learned_knowledge_async(
-                    screen,
-                    label=building_name,
-                    kind="building",
-                    note="Learned from your play (+2.5)",
-                    source="teach_agent",
-                    tap_point=(px, py),
-                    ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
-                    use_vision=True,
-                )
+            capture_learned_knowledge_async(
+                screen,
+                label=building_name,
+                kind="building",
+                reason="learned-building",
+                note="Learned from your play (+2.5)",
+                source="teach_agent",
+                tap_point=(px, py),
+                ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
+                save_crop=True,
+                use_vision=False,
+            )
             return
 
     nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
@@ -281,18 +281,18 @@ def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None
                 act_name, dtype = CANONICAL_TASK_ACTIONS.get(canonical_task, (canonical_task.lower().replace(" ", "_"), ""))
                 tgt_name = canonical_task
             _record_human_shadow_telemetry(act_name, tgt_name, dtype, px, py)
-            kc_prefs = read_knowledge_prefs()
-            if kc_prefs.get("knowledge_capture", False):
-                capture_learned_knowledge_async(
-                    screen,
-                    label=canonical_task,
-                    kind="task",
-                    note="Learned from your play (+1.0)",
-                    source="teach_agent",
-                    tap_point=(px, py),
-                    ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
-                    use_vision=True,
-                )
+            capture_learned_knowledge_async(
+                screen,
+                label=canonical_task,
+                kind="task",
+                reason="learned-button",
+                note="Learned from your play (+1.0)",
+                source="teach_agent",
+                tap_point=(px, py),
+                ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
+                save_crop=True,
+                use_vision=False,
+            )
 
 
 def _tap_worker() -> None:
@@ -327,6 +327,7 @@ def _shadow_prediction_worker() -> None:
 
 if __name__ == "__main__":
     enforce_single_instance(PID_LOCK_FILE)
+    check_photos_folder_size_warning(logger)
     _get_ocr()
     brain = load_brain()
     logger.info(

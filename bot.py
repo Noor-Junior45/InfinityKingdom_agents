@@ -29,8 +29,10 @@ from brain_lock import (
     select_epsilon_greedy,
 )
 from knowledge_capture import (
+    capture_event_photo_async,
     capture_learned_knowledge_async,
-    read_knowledge_prefs,
+    check_photos_folder_size_warning,
+    mark_first_seen,
 )
 from planner import (
     enumerate_legal_actions,
@@ -565,6 +567,10 @@ class IKAutomationAgent:
         self._stopped_by_circuit_breaker: bool = False
         self._daily_resource_idx: int = 0
         self._sync_reliability_settings()
+        try:
+            check_photos_folder_size_warning(logger)
+        except Exception as exc:
+            logger.debug(f"[PHOTOS] Startup size check skipped: {exc}")
 
         client = AdbClient(host=host, port=port)
         devices = client.devices()
@@ -1693,6 +1699,63 @@ class IKAutomationAgent:
             self.brain = save_brain(vision_memory_update={sig: entry})
             logger.info(f"[VISION LEARNED] Stored recovery for '{sig}' in agent_brain.json.")
 
+    def _capture_first_seen_screen(
+        self,
+        screen: np.ndarray,
+        screen_name: str,
+        ocr_items: list[tuple[str, str, int, int]] | None = None,
+    ) -> bool:
+        """Saves a compressed screenshot the first time a screen name/type is seen."""
+        try:
+            clean = str(screen_name or "").strip().lower()
+            if not clean or clean == "unknown":
+                return False
+            if mark_first_seen("screen", clean):
+                capture_event_photo_async(
+                    screen,
+                    reason="new-screen",
+                    label=clean,
+                    kind="screen",
+                    note=f"First time seeing screen '{clean}'",
+                    source="bot",
+                    ocr_items=ocr_items,
+                    save_crop=False,
+                )
+                return True
+        except Exception as exc:
+            logger.debug(f"[PHOTOS] First-seen screen capture skipped: {exc}")
+        return False
+
+    def _capture_first_seen_building(
+        self,
+        screen: np.ndarray,
+        building_name: str,
+        tap_point: tuple[int, int] | None = None,
+        ocr_items: list[tuple[str, str, int, int]] | None = None,
+    ) -> bool:
+        """Saves a compressed screenshot + crop the first time a building name is seen."""
+        try:
+            clean = str(building_name or "").strip()
+            if not clean:
+                return False
+            if mark_first_seen("building", clean):
+                capture_learned_knowledge_async(
+                    screen,
+                    label=clean,
+                    kind="building",
+                    reason="learned-building",
+                    note=f"First time seeing building '{clean}'",
+                    source="bot",
+                    tap_point=tap_point,
+                    ocr_items=ocr_items,
+                    save_crop=True,
+                    use_vision=False,
+                )
+                return True
+        except Exception as exc:
+            logger.debug(f"[PHOTOS] First-seen building capture skipped: {exc}")
+        return False
+
     def recover_to_city(self) -> bool:
         logger.warning("Running 'return to city' recovery (with Brain Memory + Ollama Vision fallback)...")
         self._telemetry_log_action("recover", target="city")
@@ -1723,6 +1786,16 @@ class IKAutomationAgent:
                         "[DEBUG TEMPLATES] "
                         + ", ".join(f"{n}={c:.2f}" for n, c, _, _ in top_tpls)
                     )
+                capture_event_photo_async(
+                    screen,
+                    reason="unknown-screen",
+                    label="recover_to_city",
+                    kind="recovery",
+                    note="Unknown screen during recovery",
+                    source="bot",
+                    ocr_items=ocr_items,
+                    save_crop=False,
+                )
                 if getattr(self, "debug", False):
                     self.save_debug_snapshot(screen, ocr_items, reason="recover_to_city")
 
@@ -1755,18 +1828,18 @@ class IKAutomationAgent:
                 btn_txt = vision.get("button_text")
                 if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
                     self._remember_vision_recovery(ocr_items, vision)
-                    if read_knowledge_prefs().get("knowledge_capture", False):
-                        capture_learned_knowledge_async(
-                            screen,
-                            label=str(vision.get("screen_state") or btn_txt),
-                            kind="vision_recovery",
-                            note=f"Dismiss via '{btn_txt}'",
-                            source="bot_vision",
-                            tap_point=(vision.get("scaled_x"), vision.get("scaled_y")) if "scaled_x" in vision else None,
-                            ocr_items=ocr_items,
-                            vision_model=self.vision_model,
-                            use_vision=self.use_vision,
-                        )
+                    capture_learned_knowledge_async(
+                        screen,
+                        label=str(vision.get("screen_state") or btn_txt),
+                        kind="vision_recovery",
+                        reason="learned-button",
+                        note=f"Dismiss via '{btn_txt}'",
+                        source="bot_vision",
+                        tap_point=(vision.get("scaled_x"), vision.get("scaled_y")) if "scaled_x" in vision else None,
+                        ocr_items=ocr_items,
+                        save_crop=True,
+                        use_vision=False,
+                    )
                     time.sleep(1.2)
                     continue
                 if vision.get("action") == "tap" and "scaled_x" in vision and "scaled_y" in vision:
@@ -1774,18 +1847,18 @@ class IKAutomationAgent:
                     if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
                         self.tap_point(sx, sy)
                         self._remember_vision_recovery(ocr_items, vision)
-                        if read_knowledge_prefs().get("knowledge_capture", False):
-                            capture_learned_knowledge_async(
-                                screen,
-                                label=str(vision.get("screen_state") or "Popup"),
-                                kind="vision_recovery",
-                                note=f"Dismiss tap ({sx}, {sy})",
-                                source="bot_vision",
-                                tap_point=(sx, sy),
-                                ocr_items=ocr_items,
-                                vision_model=self.vision_model,
-                                use_vision=self.use_vision,
-                            )
+                        capture_learned_knowledge_async(
+                            screen,
+                            label=str(vision.get("screen_state") or "Popup"),
+                            kind="vision_recovery",
+                            reason="learned-button",
+                            note=f"Dismiss tap ({sx}, {sy})",
+                            source="bot_vision",
+                            tap_point=(sx, sy),
+                            ocr_items=ocr_items,
+                            save_crop=True,
+                            use_vision=False,
+                        )
                         logger.info(f"[VISION TAP] Tapped ({sx}, {sy}) suggested by {self.vision_model}.")
                         recovered = True
                         time.sleep(1.2)
@@ -2080,6 +2153,8 @@ class IKAutomationAgent:
 
             while True:
                 screen, ocr_items = self.capture_state()
+                if page == 0 and not attempted_on_page:
+                    self._capture_first_seen_screen(screen, "builder_menu", ocr_items)
                 upgrade_buttons = self.find_all_matches(screen, "templates/upgrade_btn.png")
 
                 # Only capture active upgrading timers shown on a green progress line
@@ -2109,6 +2184,9 @@ class IKAutomationAgent:
                     b_name = self.identify_building_for_button(ocr_items, uy)
                     if not b_name or b_name in attempted_on_page:
                         continue
+                    self._capture_first_seen_building(
+                        screen, b_name, tap_point=(ux, uy), ocr_items=ocr_items
+                    )
 
                     cd_until = cooldowns.get(b_name, 0.0)
                     if now < cd_until:
@@ -2215,19 +2293,9 @@ class IKAutomationAgent:
                         )
                     new_score = self.brain["building_scores"].get(b_name, score)
                     logger.info(f"[REWARD] Verified upgrade for '{b_name}' ({verified_reward:+.2f})! New score: {new_score}")
-                    kc_prefs = read_knowledge_prefs()
-                    if kc_prefs.get("knowledge_capture", False):
-                        capture_learned_knowledge_async(
-                            after_screen,
-                            label=b_name,
-                            kind="building",
-                            note=reward_note,
-                            source="bot",
-                            tap_point=(ux, uy),
-                            ocr_items=after_ocr,
-                            vision_model=self.vision_model,
-                            use_vision=self.use_vision,
-                        )
+                    self._capture_first_seen_building(
+                        after_screen, b_name, tap_point=(ux, uy), ocr_items=after_ocr
+                    )
                     time.sleep(0.8)
                     help_screen, help_ocr = self.capture_state()
                     help_btns = self.find_all_matches(help_screen, "templates/upgrade_btn.png")
@@ -2259,19 +2327,19 @@ class IKAutomationAgent:
                     logger.info(
                         f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m (score unchanged: {score})."
                     )
-                    if learned_prereqs:
-                        kc_prefs = read_knowledge_prefs()
-                        if kc_prefs.get("knowledge_capture", False):
-                            capture_learned_knowledge_async(
-                                after_screen,
-                                label=learned_prereqs[0]["name"],
-                                kind="building",
-                                note=learned_prereqs[0]["note"],
-                                source="bot_prereq",
-                                ocr_items=after_ocr,
-                                vision_model=self.vision_model,
-                                use_vision=self.use_vision,
-                            )
+                    prereq_label = learned_prereqs[0]["name"] if learned_prereqs else b_name
+                    prereq_note = learned_prereqs[0]["note"] if learned_prereqs else f"{b_name} prerequisite popup"
+                    capture_learned_knowledge_async(
+                        after_screen,
+                        label=prereq_label,
+                        kind="popup",
+                        reason="prerequisite-popup",
+                        note=prereq_note,
+                        source="bot_prereq",
+                        ocr_items=after_ocr,
+                        save_crop=True,
+                        use_vision=False,
+                    )
                     self.find_and_tap(after_screen, "templates/close_btn.png")
                     time.sleep(1.0)
 
@@ -2288,6 +2356,17 @@ class IKAutomationAgent:
 
                 else:
                     self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, "no_effect")
+                    capture_event_photo_async(
+                        after_screen,
+                        reason="upgrade-failed",
+                        label=b_name,
+                        kind="building",
+                        note=f"Upgrade {outcome}",
+                        source="bot",
+                        tap_point=(ux, uy),
+                        ocr_items=after_ocr,
+                        save_crop=True,
+                    )
                     if getattr(self, "debug", False):
                         self.save_debug_snapshot(
                             after_screen,
@@ -2345,7 +2424,8 @@ class IKAutomationAgent:
             return None
 
         time.sleep(1.5)
-        screen, _ = self.capture_state()
+        screen, mil_ocr = self.capture_state()
+        self._capture_first_seen_screen(screen, "military_menu", mil_ocr)
         self.find_and_tap(screen, "templates/train_tab.png")
         time.sleep(1.0)
 
@@ -2550,6 +2630,16 @@ class IKAutomationAgent:
                     logger.info(
                         f"[RESEARCH] '{cname}' requires prerequisite/resources; closing and checking other open boxes."
                     )
+                    capture_event_photo_async(
+                        modal_screen,
+                        reason="prerequisite-popup",
+                        label=cname,
+                        kind="popup",
+                        note="Research prerequisite popup",
+                        source="bot",
+                        ocr_items=modal_ocr,
+                        save_crop=True,
+                    )
                     self.find_and_tap(modal_screen, "templates/close_btn.png")
                     time.sleep(0.6)
                     continue
@@ -2569,6 +2659,16 @@ class IKAutomationAgent:
                     if any(p in after_joined for p in ("insufficient", "not enough", "upgrade academy", "prerequisite")):
                         logger.info(
                             f"[RESEARCH] Cannot start '{cname}' (insufficient resources or unmet prerequisite); closing."
+                        )
+                        capture_event_photo_async(
+                            after_screen,
+                            reason="prerequisite-popup",
+                            label=cname,
+                            kind="popup",
+                            note="Research prerequisite popup",
+                            source="bot",
+                            ocr_items=after_ocr,
+                            save_crop=True,
                         )
                         self.find_and_tap(after_screen, "templates/close_btn.png")
                         time.sleep(0.6)
@@ -2620,6 +2720,7 @@ class IKAutomationAgent:
 
         time.sleep(1.4)
         screen, ocr_items = self.capture_state()
+        self._capture_first_seen_screen(screen, "research_menu", ocr_items)
 
         # 1. Claim finished research or tap existing Help handshake bubble immediately
         if self.tap_text_ocr(ocr_items, ["Complete", "Claim", "Collect"]):
@@ -2840,6 +2941,7 @@ class IKAutomationAgent:
 
         time.sleep(2.5)
         world_screen, world_ocr = self.capture_state()
+        self._capture_first_seen_screen(world_screen, "world_map", world_ocr)
         march_timers = self._extract_march_return_timers(world_ocr)
         if self.find_and_tap(world_screen, "templates/free_claim_btn.png"):
             time.sleep(0.6)
@@ -3025,6 +3127,21 @@ class IKAutomationAgent:
                 )
                 self.last_game_state = game_state
                 self.current_state_id = self._telemetry_log_state(game_state)
+                if getattr(game_state, "screen_type", "unknown") == "unknown":
+                    capture_event_photo_async(
+                        city_screen,
+                        reason="unknown-screen",
+                        label="unknown",
+                        kind="screen",
+                        note="Unknown screen detected",
+                        source="bot",
+                        ocr_items=city_ocr,
+                        save_crop=False,
+                    )
+                else:
+                    self._capture_first_seen_screen(
+                        city_screen, str(game_state.screen_type), city_ocr
+                    )
 
                 next_builder_timer: int | None = None
                 queue_candidates: list[int] = []
