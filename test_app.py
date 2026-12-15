@@ -38,6 +38,9 @@ class _FakeWidget:
         self.parent = parent
         self.config = dict(kwargs)
         self.bindings = {}
+        self.children = []
+        if parent is not None and hasattr(parent, "children"):
+            parent.children.append(self)
 
     def configure(self, **kwargs):
         self.config.update(kwargs)
@@ -1347,18 +1350,18 @@ class TestPureHelpers(unittest.TestCase):
 
         self.assertEqual(app.classify_log_line("[KNOWLEDGE] Saved photo 2026-12-14/12-00-00_learned-building.jpg"), "success")
 
-    def test_local_crop_capture_works_without_github_settings(self):
+    def test_local_crop_capture_works_with_no_settings(self):
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import knowledge_capture as kc
 
+            self.assertFalse(hasattr(kc, "read_knowledge_prefs"))
             kc.reset_capture_state()
             frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
 
             with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
-                cfg_path = os.path.join(tmpdir, "launcher_config.json")
-                with open(cfg_path, "w", encoding="utf-8") as fh:
-                    json.dump({"knowledge_capture": False}, fh)
+                # Deliberately create NO launcher_config.json at all
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "launcher_config.json")))
 
                 pdir = os.path.join(tmpdir, "photos")
                 kdir = os.path.join(tmpdir, "knowledge_base")
@@ -1371,9 +1374,11 @@ class TestPureHelpers(unittest.TestCase):
                     "urllib.request.urlopen",
                     side_effect=AssertionError("Network call must not happen during local photo capture"),
                 ):
-                    prefs = kc.read_knowledge_prefs()
-                    self.assertEqual(prefs, {"knowledge_capture": False})
-                    # Capture STILL works when legacy knowledge_capture setting is OFF
+                    evt_entry = kc.capture_event_photo(frame, reason="new-screen", label="City")
+                    self.assertIsNotNone(evt_entry)
+                    self.assertTrue(os.path.exists(evt_entry["photo_path"]))
+                    self.assertTrue(evt_entry["photo_path"].startswith(pdir))
+
                     entry = kc.capture_learned_knowledge(
                         frame,
                         label="Academy",
@@ -1386,10 +1391,11 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertTrue(os.path.exists(entry["photo_path"]))
                     self.assertTrue(os.path.exists(entry["crop_path"]))
                     self.assertTrue(entry["photo_path"].startswith(pdir))
-                    self.assertEqual(kc.get_knowledge_stats(), {"total": 1})
+                    self.assertEqual(kc.get_knowledge_stats(), {"total": 2})
                     indexed = kc.load_knowledge_index()
-                    self.assertEqual(len(indexed), 1)
+                    self.assertEqual(len(indexed), 2)
                     self.assertNotIn("synced_to_github", indexed[0])
+                    self.assertNotIn("synced_to_github", indexed[1])
 
 
     def test_test_agent_audits_and_live_probe(self):
@@ -1443,8 +1449,8 @@ class TestPureHelpers(unittest.TestCase):
             mock_run_path.assert_called_once_with(app.TEST_AGENT_SCRIPT, run_name="__main__")
 
 
-    def test_auto_photo_capture_works_when_old_setting_is_off(self):
-        """Capture is always ON in bot.py and teach_agent.py even when knowledge_capture=False."""
+    def test_auto_photo_capture_works_with_no_settings(self):
+        """Capture is always ON in bot.py and teach_agent.py with no launcher_config.json at all."""
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import bot
@@ -1452,15 +1458,11 @@ class TestPureHelpers(unittest.TestCase):
             import knowledge_capture as kc
             import teach_agent
 
+            self.assertFalse(hasattr(kc, "read_knowledge_prefs"))
             kc.reset_capture_state()
             frame, cv_ctx = self._make_test_frame_and_cv2_patch(kc)
             with cv_ctx, tempfile.TemporaryDirectory() as tmpdir:
-                cfg_path = os.path.join(tmpdir, "launcher_config.json")
-                with open(cfg_path, "w", encoding="utf-8") as f:
-                    json.dump({"knowledge_capture": False}, f)
-
-                with mock.patch.object(kc, "DATA_DIR", tmpdir):
-                    self.assertEqual(kc.read_knowledge_prefs(), {"knowledge_capture": False})
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "launcher_config.json")))
 
                 agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
                 agent.screen_w = 1920
@@ -1536,7 +1538,7 @@ class TestPureHelpers(unittest.TestCase):
                     self.assertEqual(mock_bld_seen.call_args.kwargs.get("reason"), "learned-building")
                     self.assertTrue(mock_bld_seen.call_args.kwargs.get("save_crop"))
 
-                # teach_agent.analyze_human_tap captures crop + full screenshot even with knowledge_capture=False
+                # teach_agent.analyze_human_tap captures crop + full screenshot with no settings file
                 class _FakeDev:
                     def shell(self, _cmd):
                         return teach_agent.GAME_PACKAGE
@@ -3487,8 +3489,15 @@ class TestPureHelpers(unittest.TestCase):
             self.assertIn(f'"{staged}"', wf_txt)
         self.assertIn("1.1.0", wf_txt)
 
-    def test_legacy_sync_keys_removed_from_launcher_config_on_load_and_save(self):
-        removed_keys = ("github_sync_enabled", "github_repo", "github_branch", "github_token")
+    def test_legacy_removed_keys_stripped_from_launcher_config_on_load_and_save(self):
+        removed_keys = (
+            "github_sync_enabled",
+            "github_repo",
+            "github_branch",
+            "github_token",
+            "knowledge_capture",
+            "privacy_acknowledged",
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = os.path.join(tmpdir, "launcher_config.json")
             with open(cfg_path, "w", encoding="utf-8") as fh:
@@ -3496,6 +3505,7 @@ class TestPureHelpers(unittest.TestCase):
                     {
                         "adb_port": "5555",
                         "knowledge_capture": True,
+                        "privacy_acknowledged": True,
                         "github_sync_enabled": True,
                         "github_repo": "owner/private-repo",
                         "github_branch": "knowledge",
@@ -3505,7 +3515,7 @@ class TestPureHelpers(unittest.TestCase):
                 )
 
             loaded = app.load_launcher_config(cfg_path)
-            self.assertTrue(loaded["knowledge_capture"])
+            self.assertEqual(loaded["adb_port"], "5555")
             for k in removed_keys:
                 self.assertNotIn(k, loaded)
 
@@ -3519,6 +3529,8 @@ class TestPureHelpers(unittest.TestCase):
                 app.save_launcher_config(
                     {
                         "adb_port": "5565",
+                        "knowledge_capture": True,
+                        "privacy_acknowledged": True,
                         "github_sync_enabled": True,
                         "github_repo": "owner/private-repo",
                         "github_branch": "knowledge",
@@ -3533,30 +3545,34 @@ class TestPureHelpers(unittest.TestCase):
             for k in removed_keys:
                 self.assertNotIn(k, on_disk_after_save)
 
-    def test_first_run_privacy_defaults_off_and_export_diagnostics_redacted(self):
+    def test_launcher_defaults_and_export_diagnostics_redacted(self):
         import zipfile
         extra_mods = self._missing_runtime_module_stubs()
         with mock.patch.dict(sys.modules, extra_mods):
             import knowledge_capture as kc
             import game_state as gs
 
+            self.assertFalse(hasattr(kc, "read_knowledge_prefs"))
             with tempfile.TemporaryDirectory() as tmpdir:
                 missing_cfg = os.path.join(tmpdir, "nonexistent_config.json")
                 defaults = app.load_launcher_config(missing_cfg)
-                self.assertFalse(defaults["knowledge_capture"])
-                self.assertFalse(defaults["privacy_acknowledged"])
-                for old_k in ("github_sync_enabled", "github_repo", "github_branch", "github_token"):
+                for old_k in (
+                    "github_sync_enabled",
+                    "github_repo",
+                    "github_branch",
+                    "github_token",
+                    "knowledge_capture",
+                    "privacy_acknowledged",
+                ):
                     self.assertNotIn(old_k, defaults)
-
-                with mock.patch.object(kc, "DATA_DIR", tmpdir):
-                    prefs = kc.read_knowledge_prefs()
-                    self.assertEqual(prefs, {"knowledge_capture": False})
 
                 cfg_path = os.path.join(tmpdir, "launcher_config.json")
                 app.save_launcher_config(
                     {
                         "github_sync_enabled": True,
                         "github_token": "ghp_supersecretoldtoken123456",
+                        "knowledge_capture": True,
+                        "privacy_acknowledged": True,
                         "telegram_enabled": True,
                         "telegram_bot_token": "123456:ABC-DEF_secret_bot_token",
                         "telegram_chat_id": "999888",
@@ -3565,21 +3581,32 @@ class TestPureHelpers(unittest.TestCase):
                     },
                     cfg_path,
                 )
-                with open(os.path.join(tmpdir, "ik_agent.log"), "w", encoding="utf-8") as f:
+                import data_store as _ds
+
+                today_debug = _ds.get_debug_log_path(data_dir=tmpdir)
+                today_diary = _ds.get_diary_log_path(data_dir=tmpdir)
+                os.makedirs(os.path.dirname(today_debug), exist_ok=True)
+                with open(today_debug, "w", encoding="utf-8") as f:
                     f.write("2026-12-14 18:10:00 [INFO] Testing ghp_inlineTokenSecret12345678\n")
                     f.write("2026-12-14 18:10:01 [INFO] POST https://discord.com/api/webhooks/555/mysecret\n")
+                with open(today_diary, "w", encoding="utf-8") as f:
+                    f.write("18:10 Bot started\n")
                 with open(os.path.join(tmpdir, "teach_agent.log"), "w", encoding="utf-8") as f:
                     f.write("2026-12-14 18:10:02 [INFO] Learner Authorization: Bearer supersecretbearer\n")
 
-                # Add screenshot files that MUST be excluded from diagnostics zip
+                # Add screenshot & archive files that MUST be excluded from diagnostics zip
                 dbg_dir = os.path.join(tmpdir, "debug_captures")
                 kb_dir = os.path.join(tmpdir, "knowledge_base")
+                arch_dir = os.path.join(tmpdir, "archive")
                 os.makedirs(dbg_dir, exist_ok=True)
                 os.makedirs(kb_dir, exist_ok=True)
+                os.makedirs(arch_dir, exist_ok=True)
                 with open(os.path.join(dbg_dir, "secret_screen.png"), "wb") as f:
                     f.write(b"PNG_FAKE")
                 with open(os.path.join(kb_dir, "crop.png"), "wb") as f:
                     f.write(b"PNG_FAKE")
+                with open(os.path.join(arch_dir, "2026-01-01.zip"), "wb") as f:
+                    f.write(b"PK_FAKE")
 
                 db_path = os.path.join(tmpdir, "game_state.db")
                 gs.log_state(gs.GameState(screen_type='city'), db_path=db_path)
@@ -3594,28 +3621,39 @@ class TestPureHelpers(unittest.TestCase):
                 self.assertTrue(ok, res_path)
                 self.assertTrue(os.path.exists(out_zip))
 
+                today_debug_arc = f"logs/{os.path.basename(today_debug)}"
+                today_diary_arc = f"logs/{os.path.basename(today_diary)}"
                 with zipfile.ZipFile(out_zip, "r") as zf:
                     names = zf.namelist()
                     self.assertIn("manifest.json", names)
                     self.assertIn("config/launcher_config_redacted.json", names)
                     self.assertIn("metrics/metrics_7d.json", names)
                     self.assertIn("brain/agent_brain.json", names)
-                    self.assertIn("logs/ik_agent.log", names)
+                    self.assertIn(today_debug_arc, names)
+                    self.assertIn(today_diary_arc, names)
                     self.assertIn("logs/teach_agent.log", names)
                     self.assertFalse(any(n.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")) for n in names))
-                    self.assertFalse(any("debug_captures" in n or "knowledge_base" in n for n in names))
+                    self.assertFalse(any("debug_captures" in n or "knowledge_base" in n or "archive" in n for n in names))
 
                     manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
                     self.assertEqual(manifest["app_version"], "1.1.0")
+                    self.assertIn("archive", manifest["excluded"])
 
                     red_cfg = json.loads(zf.read("config/launcher_config_redacted.json").decode("utf-8"))
-                    for old_k in ("github_sync_enabled", "github_repo", "github_branch", "github_token"):
+                    for old_k in (
+                        "github_sync_enabled",
+                        "github_repo",
+                        "github_branch",
+                        "github_token",
+                        "knowledge_capture",
+                        "privacy_acknowledged",
+                    ):
                         self.assertNotIn(old_k, red_cfg)
                     self.assertEqual(red_cfg["telegram_bot_token"], "[REDACTED]")
                     self.assertEqual(red_cfg["telegram_chat_id"], "[REDACTED]")
                     self.assertEqual(red_cfg["discord_webhook_url"], "[REDACTED]")
 
-                    ik_log_txt = zf.read("logs/ik_agent.log").decode("utf-8")
+                    ik_log_txt = zf.read(today_debug_arc).decode("utf-8")
                     self.assertNotIn("ghp_inlineTokenSecret12345678", ik_log_txt)
                     self.assertNotIn("555/mysecret", ik_log_txt)
                     self.assertIn("[REDACTED", ik_log_txt)
@@ -4018,14 +4056,21 @@ class TestDashboardJourneys(unittest.TestCase):
         dash.open_reliability_panel()
         self.assertIsNotNone(dash._reliability_win)
 
-        # 7e. Verify First-Run Privacy panel & Export Diagnostics action
-        dash.open_privacy_panel(first_run=True)
-        self.assertIsNotNone(dash._privacy_win)
-        self.assertFalse(dash.knowledge_capture_var.get())
-        for removed_var in ("github_sync_var", "github_repo_var", "github_branch_var", "github_token_var"):
-            self.assertFalse(hasattr(dash, removed_var))
-        dash.accept_privacy_preferences(capture_enabled=False)
-        self.assertTrue(dash.privacy_acknowledged_var.get())
+        # 7e. Verify removed Privacy controls stay absent & Export Diagnostics works
+        for removed_attr in (
+            "btn_privacy",
+            "_privacy_win",
+            "open_privacy_panel",
+            "accept_privacy_preferences",
+            "_build_header_info_button",
+            "privacy_acknowledged_var",
+            "knowledge_capture_var",
+            "github_sync_var",
+            "github_repo_var",
+            "github_branch_var",
+            "github_token_var",
+        ):
+            self.assertFalse(hasattr(dash, removed_attr), f"Removed attribute still present: {removed_attr}")
         with tempfile.TemporaryDirectory() as zdir:
             zout = os.path.join(zdir, "diag_test.zip")
             ok_z, path_z, info_z = dash.export_diagnostics_clicked(output_path=zout)
@@ -4134,31 +4179,72 @@ class TestDashboardJourneys(unittest.TestCase):
         self.assertIn("100%", ollama_lines[0])
         self.assertNotIn("\n", ollama_lines[0])
 
-    def test_header_privacy_info_button_and_narrower_horizontal_geometry(self):
-        root = _FakeRoot()
-        dash = app.IKAgentDashboard(root)
-        time.sleep(0.1)
+    def test_header_without_privacy_button_no_first_launch_popup_and_geometry(self):
+        opened_popups = []
+        orig_toplevel = app.tk.Toplevel
 
-        # Header 'i' privacy button exists and opens the Privacy modal
-        self.assertTrue(hasattr(dash, "btn_privacy"))
-        dash.privacy_acknowledged_var.set(True)
-        dash.knowledge_capture_var.set(False)
+        def _spy_toplevel(*args, **kwargs):
+            win = orig_toplevel(*args, **kwargs)
+            opened_popups.append(win)
+            return win
 
-        dash.btn_privacy.invoke()
-        self.assertIsNotNone(dash._privacy_win)
-        # Dismissing via Escape/Close does not alter saved preferences
-        dash._privacy_win.bindings["<Escape>"]()
-        self.assertIsNone(dash._privacy_win)
-        self.assertFalse(dash.knowledge_capture_var.get())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_cfg = os.path.join(tmpdir, "launcher_config.json")
+            with mock.patch.object(app, "LAUNCHER_CONFIG", missing_cfg), mock.patch.object(
+                app.tk, "Toplevel", side_effect=_spy_toplevel
+            ), mock.patch.object(
+                app, "ensure_environment_ready", return_value=None
+            ) as mock_env, mock.patch.object(
+                app, "try_auto_connect_adb", return_value="Connected to 127.0.0.1:5555"
+            ):
+                root = _FakeRoot()
+                dash = app.IKAgentDashboard(root)
+                deadline = time.time() + 2.0
+                while not dash._env_ready and time.time() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.05)
 
-        # Slightly narrower default horizontal opening width (<= 760px at 100% DPI)
-        root.winfo_reqwidth = lambda: 680
-        dash._apply_medium_window_geometry()
-        geom = root.config.get("geometry", "")
-        width_str = geom.split("x")[0]
-        self.assertTrue(width_str.isdigit(), f"Unexpected geometry: {geom}")
-        self.assertLessEqual(int(width_str), 760)
-        self.assertGreaterEqual(int(width_str), 680)
+                mock_env.assert_called_once()
+                # (b) Header builds cleanly without btn_privacy and keeps balanced badge
+                self.assertFalse(hasattr(dash, "btn_privacy"))
+                self.assertFalse(hasattr(dash, "_build_header_info_button"))
+                self.assertFalse(hasattr(dash, "open_privacy_panel"))
+                self.assertTrue(hasattr(dash, "status_badge"))
+                # (c) No popup opens on first launch after environment check completes
+                self.assertEqual(opened_popups, [], "No popup should open on first launch")
+
+                # Setup/Diagnostics window omits Photo Crop toggle & Privacy row, keeps others intact
+                with mock.patch.object(app, "check_ollama_status", return_value=(True, "Ollama online")):
+                    dash.open_setup_modal()
+                self.assertIsNotNone(dash._setup_win)
+
+                def _collect_texts(widget):
+                    out = []
+                    txt = getattr(widget, "config", {}).get("text")
+                    if isinstance(txt, str):
+                        out.append(txt)
+                    tv = getattr(widget, "config", {}).get("textvariable")
+                    if tv is not None and hasattr(tv, "get"):
+                        out.append(str(tv.get()))
+                    for ch in getattr(widget, "children", []):
+                        out.extend(_collect_texts(ch))
+                    return out
+
+                setup_texts = "\n".join(_collect_texts(dash._setup_win))
+                self.assertNotIn("Photo Crop", setup_texts)
+                self.assertNotIn("Review Privacy", setup_texts)
+                self.assertNotIn("Privacy", setup_texts)
+                self.assertIn("Python Virtual Environment", setup_texts)
+                self.assertIn("Always-On Mode, Watchdogs & Alerts", setup_texts)
+
+                # Slightly narrower default horizontal opening width (<= 760px at 100% DPI)
+                root.winfo_reqwidth = lambda: 680
+                dash._apply_medium_window_geometry()
+                geom = root.config.get("geometry", "")
+                width_str = geom.split("x")[0]
+                self.assertTrue(width_str.isdigit(), f"Unexpected geometry: {geom}")
+                self.assertLessEqual(int(width_str), 760)
+                self.assertGreaterEqual(int(width_str), 680)
 
     def test_merged_tools_hub_replaces_four_toolbar_buttons(self):
         root = _FakeRoot()
@@ -4671,6 +4757,788 @@ class TestNewFeaturesAndTemplates(unittest.TestCase):
             with mock.patch.object(bot.time, "sleep"):
                 self.assertTrue(agent._locate_and_tap_world_target(["Farm"], "Gather"))
             self.assertIn("templates/gather_confirm_btn.png", confirmed)
+
+
+class TestDailyLogsDiaryAndArchiving(unittest.TestCase):
+    def test_daily_debug_handler_creates_per_day_files_and_rolls_over_at_midnight(self):
+        import datetime
+        import logging
+        from pathlib import Path
+        import data_store
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            legacy = Path(tmpdir) / "ik_agent.log"
+            legacy.write_text("legacy line untouched\n", encoding="utf-8")
+
+            clock = {"now": datetime.datetime(2026, 4, 10, 23, 59, 50)}
+            rollovers: list[tuple[str, str]] = []
+            handler = data_store.DailyDebugFileHandler(
+                data_dir=tmpdir,
+                now_fn=lambda: clock["now"],
+                on_rollover=lambda prev_d, new_d: rollovers.append((prev_d, new_d)),
+            )
+            handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+            test_logger = logging.getLogger("TestDailyRolloverLogger")
+            test_logger.setLevel(logging.INFO)
+            test_logger.propagate = False
+            test_logger.handlers.clear()
+            test_logger.addHandler(handler)
+
+            try:
+                test_logger.info("Before midnight message")
+                clock["now"] = datetime.datetime(2026, 4, 11, 0, 0, 5)
+                test_logger.info("After midnight message")
+            finally:
+                test_logger.removeHandler(handler)
+                handler.close()
+
+            day1 = Path(tmpdir) / "logs" / "debug-2026-04-10.log"
+            day2 = Path(tmpdir) / "logs" / "debug-2026-04-11.log"
+            self.assertTrue(day1.is_file())
+            self.assertTrue(day2.is_file())
+            self.assertIn("[INFO] Before midnight message", day1.read_text(encoding="utf-8"))
+            self.assertIn("[INFO] After midnight message", day2.read_text(encoding="utf-8"))
+            self.assertEqual(rollovers, [("2026-04-10", "2026-04-11")])
+            self.assertEqual(legacy.read_text(encoding="utf-8"), "legacy line untouched\n")
+
+    def test_app_log_viewer_reads_new_debug_file_across_midnight_rollover(self):
+        import collections
+        import datetime
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logs_dir = os.path.join(tmpdir, "logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            day1_path = os.path.join(logs_dir, "debug-2026-04-10.log")
+            day2_path = os.path.join(logs_dir, "debug-2026-04-11.log")
+            with open(day1_path, "w", encoding="utf-8") as fh:
+                fh.write("2026-04-10 23:59:00 [INFO] Day 1 first line\n")
+
+            clock = {"now": datetime.datetime(2026, 4, 10, 23, 59, 30)}
+            dash = app.IKAgentDashboard.__new__(app.IKAgentDashboard)
+            dash._closing = False
+            dash._poll_tick = 0
+            dash._env_ready = False
+            dash.bot_proc = None
+            dash.teach_proc = None
+            dash._log_data_dir = tmpdir
+            dash._now_fn = lambda: clock["now"]
+            dash._current_debug_log_path = dash._resolve_debug_log_path()
+            dash.log_pos = 0
+            dash.teach_log_pos = 0
+            dash._log_buffers = {
+                "all": collections.deque(maxlen=200),
+                "bot": collections.deque(maxlen=200),
+                "learner": collections.deque(maxlen=200),
+            }
+            seen: list[tuple[str, str]] = []
+            dash.append_log = lambda text, source="bot": seen.append((source, text))
+            dash._has_active_cooldowns = lambda: False
+            dash._safe_after = lambda *_a, **_kw: None
+
+            with mock.patch.object(app, "TEACH_LOG", os.path.join(tmpdir, "teach_agent.log")):
+                dash._poll_status_and_logs()
+                self.assertEqual(len(seen), 1)
+                self.assertIn("Day 1 first line", seen[0][1])
+
+                # Write one trailing line right before midnight AND roll clock to Day 2
+                with open(day1_path, "a", encoding="utf-8") as fh:
+                    fh.write("2026-04-10 23:59:59 [INFO] Day 1 final line\n")
+                with open(day2_path, "w", encoding="utf-8") as fh:
+                    fh.write("2026-04-11 00:00:02 [INFO] Day 2 first line\n")
+
+                clock["now"] = datetime.datetime(2026, 4, 11, 0, 0, 5)
+                dash._poll_status_and_logs()
+
+            combined = "\n".join(msg for _, msg in seen)
+            self.assertIn("Day 1 first line", combined)
+            self.assertIn("Day 1 final line", combined)
+            self.assertIn("Day 2 first line", combined)
+            self.assertEqual(dash._current_debug_log_path, day2_path)
+
+    def test_diary_writes_plain_english_scrubs_secrets_and_never_raises(self):
+        import datetime
+        from pathlib import Path
+        import data_store
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ts = datetime.datetime(2026, 4, 12, 21, 26, 15)
+            ok = data_store.diary("Upgrade started: Castle (verified)", now=ts, data_dir=tmpdir)
+            self.assertTrue(ok)
+            ok2 = data_store.diary(
+                "Webhook https://discord.com/api/webhooks/123/secret_abc token=ghp_1234567890abcdef password=mysecret\nnext",
+                now=ts,
+                data_dir=tmpdir,
+            )
+            self.assertTrue(ok2)
+
+            diary_path = Path(tmpdir) / "logs" / "2026-04-12.log"
+            self.assertTrue(diary_path.is_file())
+            lines = diary_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "21:26 Upgrade started: Castle (verified)")
+            self.assertNotIn("secret_abc", lines[1])
+            self.assertNotIn("ghp_1234567890abcdef", lines[1])
+            self.assertNotIn("mysecret", lines[1])
+            self.assertIn("[REDACTED", lines[1])
+
+            # Must NEVER raise even when filesystem write fails
+            with mock.patch("builtins.open", side_effect=OSError("disk full")):
+                res = data_store.diary("Should not raise", now=ts, data_dir=tmpdir)
+                self.assertFalse(res)
+
+    def test_diary_summary_generation_includes_stats_metrics_and_learned_today(self):
+        import datetime
+        from pathlib import Path
+        import data_store
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ts_today = datetime.datetime(2026, 4, 12, 14, 0, 0).timestamp()
+            ts_yesterday = datetime.datetime(2026, 4, 11, 14, 0, 0).timestamp()
+            fake_brain = {
+                "stats": {
+                    "upgrades_started": 5,
+                    "troops_trained": 3,
+                    "research_started": 2,
+                    "healing_cycles": 4,
+                    "resources_farmed": 7,
+                    "gnomes_hunted": 6,
+                },
+                "learned_events": [
+                    {"name": "Tower of Knowledge", "kind": "building", "note": "manual tap", "ts": ts_today},
+                    {"name": "Old Building", "kind": "building", "note": "yesterday", "ts": ts_yesterday},
+                ],
+            }
+            fake_metrics = {
+                "days": [
+                    {
+                        "date": "2026-04-12",
+                        "builder_idle_pct": 12.5,
+                        "blocked_rate": 8.0,
+                        "recoveries_per_day": 2,
+                    }
+                ]
+            }
+            ok = data_store.append_diary_summary(
+                date_str="2026-04-12",
+                reason="Bot stopped",
+                brain=fake_brain,
+                daily_metrics=fake_metrics,
+                data_dir=tmpdir,
+            )
+            self.assertTrue(ok)
+            diary_path = Path(tmpdir) / "logs" / "2026-04-12.log"
+            content = diary_path.read_text(encoding="utf-8")
+            self.assertIn("Daily Summary (2026-04-12 | Bot stopped)", content)
+            self.assertIn("Upgrades: 5 | Troops: 3 | Research: 2 | Heals: 4 | Gathers: 7 | Gnome hunts: 6", content)
+            self.assertIn("Idle builder: 12.5% | Blocked: 8.0% | Recoveries: 2", content)
+            self.assertIn("Learned today: Tower of Knowledge", content)
+            self.assertNotIn("Old Building", content)
+
+    def test_archive_old_days_verifies_zips_and_protects_today_and_last_7_days(self):
+        import datetime
+        from pathlib import Path
+        import zipfile
+        import data_store
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ref_today = datetime.date(2026, 4, 15)
+            logs_dir = Path(tmpdir) / "logs"
+            photos_dir = Path(tmpdir) / "photos"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            photos_dir.mkdir(parents=True, exist_ok=True)
+
+            # Legacy unrelated file must never be touched
+            legacy = Path(tmpdir) / "ik_agent.log"
+            legacy.write_text("legacy", encoding="utf-8")
+
+            # Create files for age 0..7 (MUST remain untouched) + age 8 and 10 (MUST be archived)
+            for age in (0, 1, 6, 7, 8, 10):
+                d_str = (ref_today - datetime.timedelta(days=age)).isoformat()
+                diary_p = logs_dir / f"{d_str}.log"
+                debug_p = logs_dir / f"debug-{d_str}.log"
+                day_photo_dir = photos_dir / d_str
+                day_photo_dir.mkdir(parents=True, exist_ok=True)
+                photo_p = day_photo_dir / "10-00-00_unknown-screen.jpg"
+                diary_p.write_text(f"diary {d_str}\n", encoding="utf-8")
+                debug_p.write_text(f"debug {d_str}\n", encoding="utf-8")
+                photo_p.write_bytes(b"\xff\xd8\xff\xd9" + d_str.encode("ascii"))
+
+                # Set artificially ancient mtime (30 days old) on age=7 files to prove mtime is ignored!
+                if age == 7:
+                    old_epoch = time.time() - 30 * 86400
+                    os.utime(diary_p, (old_epoch, old_epoch))
+                    os.utime(debug_p, (old_epoch, old_epoch))
+                    os.utime(photo_p, (old_epoch, old_epoch))
+
+            res = data_store.archive_old_days(days_old=7, data_dir=tmpdir, today=ref_today)
+            archived_dates = [item["date"] for item in res["archived"]]
+            self.assertEqual(archived_dates, ["2026-04-05", "2026-04-07"])
+            self.assertEqual(res["failed"], [])
+
+            # Today and last 7 days (age 0, 1, 6, 7) MUST be untouched
+            for age in (0, 1, 6, 7):
+                d_str = (ref_today - datetime.timedelta(days=age)).isoformat()
+                self.assertTrue((logs_dir / f"{d_str}.log").is_file())
+                self.assertTrue((logs_dir / f"debug-{d_str}.log").is_file())
+                self.assertTrue((photos_dir / d_str / "10-00-00_unknown-screen.jpg").is_file())
+                self.assertFalse((Path(tmpdir) / "archive" / f"{d_str}.zip").exists())
+
+            # Archived days (age 8 and 10) MUST have verified zips and removed originals
+            for d_str in ("2026-04-05", "2026-04-07"):
+                zpath = Path(tmpdir) / "archive" / f"{d_str}.zip"
+                self.assertTrue(zpath.is_file())
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    self.assertIsNone(zf.testzip())
+                    self.assertEqual(
+                        sorted(zf.namelist()),
+                        sorted([
+                            f"logs/{d_str}.log",
+                            f"logs/debug-{d_str}.log",
+                            f"photos/{d_str}/10-00-00_unknown-screen.jpg",
+                        ]),
+                    )
+                self.assertFalse((logs_dir / f"{d_str}.log").exists())
+                self.assertFalse((logs_dir / f"debug-{d_str}.log").exists())
+                self.assertFalse((photos_dir / d_str).exists())
+
+            self.assertTrue(legacy.is_file())
+
+    def test_archive_old_days_failure_leaves_originals_intact_and_cleans_partial(self):
+        import datetime
+        from pathlib import Path
+        import zipfile
+        import data_store
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ref_today = datetime.date(2026, 4, 15)
+            d_str = "2026-04-01"
+            logs_dir = Path(tmpdir) / "logs"
+            photos_dir = Path(tmpdir) / "photos" / d_str
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            photos_dir.mkdir(parents=True, exist_ok=True)
+            diary_p = logs_dir / f"{d_str}.log"
+            photo_p = photos_dir / "09-00-00_new-screen.jpg"
+            diary_p.write_text("keep me safe\n", encoding="utf-8")
+            photo_p.write_bytes(b"\xff\xd8\xff\xd9")
+
+            with mock.patch.object(zipfile.ZipFile, "testzip", return_value="logs/2026-04-01.log"):
+                res = data_store.archive_old_days(days_old=7, data_dir=tmpdir, today=ref_today)
+
+            self.assertEqual(res["archived"], [])
+            self.assertEqual(len(res["failed"]), 1)
+            self.assertTrue(diary_p.is_file())
+            self.assertTrue(photo_p.is_file())
+            arch_dir = Path(tmpdir) / "archive"
+            self.assertEqual(list(arch_dir.iterdir()), [])
+
+    def test_archive_old_days_never_overwrites_existing_zip(self):
+        import datetime
+        from pathlib import Path
+        import data_store
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ref_today = datetime.date(2026, 4, 15)
+            d_str = "2026-04-01"
+            logs_dir = Path(tmpdir) / "logs"
+            arch_dir = Path(tmpdir) / "archive"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            arch_dir.mkdir(parents=True, exist_ok=True)
+
+            existing_zip = arch_dir / f"{d_str}.zip"
+            existing_zip.write_bytes(b"EXISTING_ARCHIVE_SENTINEL")
+
+            (logs_dir / f"{d_str}.log").write_text("second batch\n", encoding="utf-8")
+            res1 = data_store.archive_old_days(days_old=7, data_dir=tmpdir, today=ref_today)
+            self.assertEqual(len(res1["archived"]), 1)
+            self.assertEqual(res1["archived"][0]["zip_path"], str(arch_dir / f"{d_str}-2.zip"))
+            self.assertEqual(existing_zip.read_bytes(), b"EXISTING_ARCHIVE_SENTINEL")
+
+            (logs_dir / f"{d_str}.log").write_text("third batch\n", encoding="utf-8")
+            res2 = data_store.archive_old_days(days_old=7, data_dir=tmpdir, today=ref_today)
+            self.assertEqual(len(res2["archived"]), 1)
+            self.assertEqual(res2["archived"][0]["zip_path"], str(arch_dir / f"{d_str}-3.zip"))
+            self.assertEqual(existing_zip.read_bytes(), b"EXISTING_ARCHIVE_SENTINEL")
+
+
+class TestLearnerAccuracyPatternsAndMutualExclusion(unittest.TestCase):
+    @staticmethod
+    def _runtime_stubs():
+        import types
+
+        stubs: dict[str, Any] = {}
+        for mod_name in ("psutil", "cv2", "numpy", "ppadb", "ppadb.client", "rapidocr_onnxruntime"):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = types.SimpleNamespace()
+        if "psutil" in stubs:
+            stubs["psutil"].pid_exists = lambda _pid: False
+        if "cv2" in stubs:
+            stubs["cv2"].IMREAD_COLOR = 1
+            stubs["cv2"].imdecode = lambda arr, _flag: arr
+        if "numpy" in stubs:
+            stubs["numpy"].uint8 = int
+            stubs["numpy"].ndarray = object
+            stubs["numpy"].frombuffer = lambda raw, _dt: raw
+        if "ppadb.client" in stubs:
+            stubs["ppadb.client"].Client = object
+        if "rapidocr_onnxruntime" in stubs:
+            stubs["rapidocr_onnxruntime"].RapidOCR = object
+        return stubs
+
+    def test_pre_tap_frame_buffer_chooses_newest_before_tap_and_falls_back_when_none(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import teach_agent as ta
+
+            buf = ta.PreTapFrameBuffer(maxlen=4, interval_sec=0.7)
+            buf.push_frame("frame_100_0", timestamp=100.0)
+            buf.push_frame("frame_100_7", timestamp=100.7)
+            buf.push_frame("frame_101_4", timestamp=101.4)
+            buf.push_frame("frame_102_1", timestamp=102.1)
+            self.assertEqual(len(buf), 4)
+
+            # Tap at 101.5 -> must pick 101.4 (newest strictly before tap), NOT 102.1
+            self.assertEqual(buf.get_frame_before(101.5), "frame_101_4")
+            # Tap at 100.0 -> no frame strictly before 100.0 -> None
+            self.assertIsNone(buf.get_frame_before(100.0))
+
+            # Pushing a 5th frame evicts the oldest (maxlen=4)
+            buf.push_frame("frame_102_8", timestamp=102.8)
+            self.assertEqual(len(buf), 4)
+            self.assertIsNone(buf.get_frame_before(100.5))
+            self.assertEqual(buf.get_frame_before(103.0), "frame_102_8")
+
+            # Verify _select_screen_for_tap uses buffered frame without calling device.screencap()
+            screencap_calls = []
+
+            class _FakeDev:
+                def shell(self, _cmd):
+                    return "mCurrentFocus=com.gtarcade.ioe.global"
+
+                def screencap(self):
+                    screencap_calls.append("live")
+                    return b"live_frame_bytes"
+
+            dev = _FakeDev()
+            picked = ta._select_screen_for_tap(dev, tap_ts=101.5, frame_buffer=buf)
+            self.assertEqual(picked, "frame_101_4")
+            self.assertEqual(screencap_calls, [])
+
+            # Fallback when no earlier frame exists -> calls device.screencap()
+            picked_fb = ta._select_screen_for_tap(dev, tap_ts=99.0, frame_buffer=buf)
+            self.assertEqual(picked_fb, b"live_frame_bytes")
+            self.assertEqual(screencap_calls, ["live"])
+
+            # Non-overlapping capture guard: if _capture_lock is already held, capture_once returns False immediately
+            self.assertTrue(buf._capture_lock.acquire(blocking=False))
+            try:
+                self.assertFalse(buf.capture_once(dev))
+            finally:
+                buf._capture_lock.release()
+
+    def test_touch_stream_parser_tap_vs_swipe_long_press_and_syn_report_fallback(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import teach_agent as ta
+
+            # 1920x1080 with max_x=1920, max_y=1080 for direct hex pixel coordinates
+            # 3% of 1920 = 57.6 px
+            parser = ta.TouchStreamParser(width=1920, height=1080, max_x=1920, max_y=1080)
+
+            # 1. Real tap (< 0.35s and < 57.6px) with both ABS_MT_TRACKING_ID and BTN_TOUCH -> emitted ONCE
+            self.assertIsNone(parser.feed_line("EV_ABS ABS_MT_TRACKING_ID 00000001", timestamp=10.00))
+            self.assertIsNone(parser.feed_line("EV_KEY BTN_TOUCH DOWN", timestamp=10.00))
+            self.assertIsNone(parser.feed_line(f"EV_ABS ABS_MT_POSITION_X {900:08x}", timestamp=10.01))
+            self.assertIsNone(parser.feed_line(f"EV_ABS ABS_MT_POSITION_Y {500:08x}", timestamp=10.01))
+            self.assertIsNone(parser.feed_line(f"EV_ABS ABS_MT_POSITION_X {908:08x}", timestamp=10.05))
+            evt = parser.feed_line("EV_ABS ABS_MT_TRACKING_ID ffffffff", timestamp=10.12)
+            self.assertEqual(evt, (908, 500, 10.00))
+            # Trailing BTN_TOUCH UP must NOT double-fire
+            self.assertIsNone(parser.feed_line("EV_KEY BTN_TOUCH UP", timestamp=10.12))
+
+            # 2. Swipe (200px >= 57.6px in 0.15s) -> ignored
+            self.assertIsNone(parser.feed_line("EV_KEY BTN_TOUCH DOWN", timestamp=20.00))
+            self.assertIsNone(parser.feed_line(f"EV_ABS ABS_MT_POSITION_X {400:08x}", timestamp=20.01))
+            self.assertIsNone(parser.feed_line(f"EV_ABS ABS_MT_POSITION_Y {500:08x}", timestamp=20.01))
+            self.assertIsNone(parser.feed_line(f"EV_ABS ABS_MT_POSITION_X {600:08x}", timestamp=20.08))
+            self.assertIsNone(parser.feed_line("EV_KEY BTN_TOUCH UP", timestamp=20.15))
+
+            # 3. Long press (0.50s >= 0.35s, 0px move) -> ignored
+            self.assertIsNone(parser.feed_line("EV_KEY BTN_TOUCH DOWN", timestamp=30.00))
+            self.assertIsNone(parser.feed_line(f"EV_ABS ABS_MT_POSITION_X {500:08x}", timestamp=30.01))
+            self.assertIsNone(parser.feed_line(f"EV_ABS ABS_MT_POSITION_Y {500:08x}", timestamp=30.01))
+            self.assertIsNone(parser.feed_line("EV_KEY BTN_TOUCH UP", timestamp=30.50))
+
+            # 4. Fallback SYN_REPORT mode when NO tracking events are ever seen
+            fb_parser = ta.TouchStreamParser(width=1920, height=1080, max_x=1920, max_y=1080)
+            self.assertIsNone(fb_parser.feed_line(f"EV_ABS ABS_MT_POSITION_X {700:08x}", timestamp=50.0))
+            self.assertIsNone(fb_parser.feed_line(f"EV_ABS ABS_MT_POSITION_Y {400:08x}", timestamp=50.0))
+            self.assertEqual(fb_parser.feed_line("EV_SYN SYN_REPORT 00000000", timestamp=50.0), (700, 400, 50.0))
+            # Throttled within 1.5s
+            fb_parser.feed_line(f"EV_ABS ABS_MT_POSITION_X {710:08x}", timestamp=50.5)
+            fb_parser.feed_line(f"EV_ABS ABS_MT_POSITION_Y {410:08x}", timestamp=50.5)
+            self.assertIsNone(fb_parser.feed_line("EV_SYN SYN_REPORT 00000000", timestamp=50.5))
+
+    def test_analyze_human_tap_equals_classify_human_tap_action_for_upgrade_task_and_nomatch(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import brain_lock
+            import teach_agent as ta
+
+            def _box(cx, cy):
+                return [[cx - 20, cy - 10], [cx + 20, cy - 10], [cx + 20, cy + 10], [cx - 20, cy + 10]]
+
+            cases = [
+                # (label, ocr_items, px, py, expected_4tuple)
+                (
+                    "whitelisted_upgrade",
+                    [("Castle Lv.12", 280, 400), ("Upgrade", 1500, 400)],
+                    1500,
+                    400,
+                    ("upgrade:Castle", "Castle", "builders", True),
+                ),
+                (
+                    "extra_building_upgrade",
+                    [("Gate Wall", 260, 420), ("Upgrade", 1500, 420)],
+                    1500,
+                    420,
+                    ("upgrade:Gate Wall", "Gate Wall", "builders", False),
+                ),
+                (
+                    "task_tap",
+                    [("Train", 900, 520)],
+                    905,
+                    522,
+                    ("train", "Train Troops", "troops", True),
+                ),
+                (
+                    "no_match",
+                    [("Random Unrelated Label", 300, 200)],
+                    900,
+                    520,
+                    None,
+                ),
+            ]
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                db_path = os.path.join(tmpdir, "game_state.db")
+
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    ta, "capture_learned_knowledge_async"
+                ), mock.patch.object(ta, "_emit_diary_or_log"):
+                    for name, items, px, py, expected in cases:
+                        direct = ta.classify_human_tap_action(
+                            items, px, py, 1920, 1080, include_whitelist_flag=True
+                        )
+                        self.assertEqual(direct, expected, f"classify mismatch for {name}")
+                        fake_ocr_result = [(_box(cx, cy), txt, 0.99) for txt, cx, cy in items]
+                        with mock.patch.object(ta, "_get_ocr", return_value=lambda _scr: (fake_ocr_result, None)):
+                            analyzed = ta.analyze_human_tap(
+                                None,
+                                px,
+                                py,
+                                1920,
+                                1080,
+                                pre_tap_frame="synthetic_frame",
+                                db_path=db_path,
+                            )
+                        self.assertEqual(analyzed, direct, f"analyze vs classify mismatch for {name}")
+
+    def test_pattern_tables_announcements_hint_ordering_and_never_deleted(self):
+        import datetime
+        import sqlite3
+
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import game_state as gs
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                base_dt = datetime.datetime(2026, 4, 10, 14, 0, 0)
+                t0 = base_dt.timestamp()
+
+                # Sequence: Castle -> Barracks 3 times (<10 min apart) -> announces ONCE on 3rd time
+                all_announcements: list[str] = []
+                for idx in range(4):
+                    step_t = t0 + idx * 1000.0  # >10 min between pairs so Barracks -> Castle isn't linked
+                    r1 = gs.record_learned_pattern("upgrade:Castle", target="Castle", timestamp=step_t, db_path=db_path)
+                    all_announcements.extend(r1["announcements"])
+                    r2 = gs.record_learned_pattern(
+                        "upgrade:Barracks", target="Barracks", timestamp=step_t + 120.0, db_path=db_path
+                    )
+                    all_announcements.extend(r2["announcements"])
+
+                # Only ONE announcement for Castle -> Barracks on the same day!
+                castle_barracks_msgs = [m for m in all_announcements if "after Castle you usually upgrade Barracks" in m]
+                self.assertEqual(len(castle_barracks_msgs), 1)
+                self.assertIn("(3 times)", castle_barracks_msgs[0])
+
+                # Add another transition Castle -> Academy (5 times) and Castle -> Wall (2 times)
+                t_seq = t0 + 10000.0
+                for idx in range(5):
+                    st = t_seq + idx * 1000.0
+                    gs.record_learned_pattern("upgrade:Castle", target="Castle", timestamp=st, db_path=db_path)
+                    gs.record_learned_pattern("upgrade:Academy", target="Academy", timestamp=st + 60.0, db_path=db_path)
+                t_seq2 = t_seq + 10000.0
+                for idx in range(2):
+                    st = t_seq2 + idx * 1000.0
+                    gs.record_learned_pattern("upgrade:Castle", target="Castle", timestamp=st, db_path=db_path)
+                    gs.record_learned_pattern("upgrade:Wall", target="Wall", timestamp=st + 60.0, db_path=db_path)
+
+                # Popup pattern: pre-tap OCR with Upgrade Condition -> upgrade:Wall
+                t_pop = t_seq2 + 5000.0
+                pop_res = gs.record_learned_pattern(
+                    "upgrade:Wall",
+                    target="Wall",
+                    ocr_items=[("Upgrade Condition", 960, 260), ("Requires Wall Lv.9", 960, 420)],
+                    timestamp=t_pop,
+                    db_path=db_path,
+                )
+                self.assertEqual(pop_res["popup_kind"], "upgrade_condition")
+                self.assertEqual(pop_res["popup_count"], 1)
+
+                # Pause >= 30 minutes (1800s) -> increments first_after_pause_count
+                t_after_pause = t_pop + 2400.0
+                pause_res = gs.record_learned_pattern(
+                    "train",
+                    target="Train Troops",
+                    timestamp=t_after_pause,
+                    db_path=db_path,
+                )
+                self.assertTrue(pause_res["first_after_pause"])
+                self.assertEqual(pause_res["first_after_pause_count"], 1)
+
+                # Verify get_pattern_hint ordering (count DESC)
+                hints = gs.get_pattern_hint("upgrade:Castle", db_path=db_path)
+                self.assertEqual([h["action"] for h in hints], ["upgrade:Academy", "upgrade:Barracks", "upgrade:Wall"])
+                self.assertEqual([h["count"] for h in hints], [5, 4, 2])
+
+                # Also record an old human action + shadow comparison (>120 days old) + old bot action
+                old_ts = t0 - 130 * 86400.0
+                gs.record_human_action_and_compare(
+                    "upgrade:Castle", target="Castle", decision_type="builders", timestamp=old_ts, db_path=db_path, sync_brain=False
+                )
+                gs.log_action("upgrade", target="Farm", timestamp=old_ts, db_path=db_path)
+
+                # Run aggressive pruning -> human actions & ALL pattern rows MUST survive untouched!
+                gs.prune_old_rows(retention_days=90, now=t0, db_path=db_path)
+
+                conn = sqlite3.connect(db_path)
+                try:
+                    human_cnt = conn.execute("SELECT COUNT(*) FROM actions WHERE source = 'human'").fetchone()[0]
+                    bot_cnt = conn.execute("SELECT COUNT(*) FROM actions WHERE source = 'bot'").fetchone()[0]
+                    seq_cnt = conn.execute("SELECT COUNT(*) FROM patterns_sequence").fetchone()[0]
+                    time_cnt = conn.execute("SELECT COUNT(*) FROM patterns_time").fetchone()[0]
+                    popup_cnt = conn.execute("SELECT COUNT(*) FROM patterns_popup").fetchone()[0]
+                    fav_cnt = conn.execute("SELECT COUNT(*) FROM patterns_favorites").fetchone()[0]
+                    train_pause = conn.execute(
+                        "SELECT first_after_pause_count FROM patterns_favorites WHERE action = 'train'"
+                    ).fetchone()[0]
+                finally:
+                    conn.close()
+
+                self.assertEqual(human_cnt, 1)
+                self.assertEqual(bot_cnt, 0)
+                self.assertEqual(seq_cnt, 3)
+                self.assertGreaterEqual(time_cnt, 1)
+                self.assertEqual(popup_cnt, 1)
+                self.assertGreaterEqual(fav_cnt, 5)
+                self.assertEqual(train_pause, 1)
+
+    def test_learned_events_overflow_appends_to_learned_history_jsonl(self):
+        from pathlib import Path
+
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import brain_lock
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                hist_path = Path(tmpdir) / "learned_history.jsonl"
+
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    # Append 30 distinct (building, note) events -> 25 kept in brain, 5 overflow to learned_history.jsonl
+                    events = [
+                        {"name": "Castle", "kind": "building", "note": f"Learned step #{i}", "ts": 1000.0 + i}
+                        for i in range(30)
+                    ]
+                    snap = brain_lock.save_brain(learned_events_append=events)
+                    self.assertEqual(len(snap["learned_events"]), brain_lock.MAX_LEARNED_EVENTS)
+                    self.assertTrue(hist_path.is_file())
+                    lines = hist_path.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(lines), 5)
+                    parsed = [json.loads(ln) for ln in lines]
+                    self.assertEqual([p["note"] for p in parsed], [f"Learned step #{i}" for i in range(5)])
+
+                    # Append 2 more events -> 2 more overflow lines appended (total 7 in append-only file)
+                    brain_lock.save_brain(
+                        learned_events_append=[
+                            {"name": "Wall", "kind": "building", "note": "Overflow extra 1", "ts": 2001.0},
+                            {"name": "Wall", "kind": "building", "note": "Overflow extra 2", "ts": 2002.0},
+                        ]
+                    )
+                    lines2 = hist_path.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(lines2), 7)
+
+    def test_bot_pattern_tiebreaker_stays_at_or_below_half_and_never_breaks(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+            import game_state as gs
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "game_state.db")
+                # Even with a huge count (500), bonus MUST stay strictly <= 0.5
+                with mock.patch.object(
+                    bot,
+                    "get_pattern_hint",
+                    return_value=[
+                        {"action": "upgrade:Barracks", "count": 500, "last_seen": 100.0},
+                        {"action": "upgrade:Wall", "count": 2, "last_seen": 90.0},
+                    ],
+                ):
+                    b_high = bot.compute_pattern_tiebreaker_bonus("upgrade:Castle", "upgrade:Barracks", db_path=db_path)
+                    b_low = bot.compute_pattern_tiebreaker_bonus("upgrade:Castle", "upgrade:Wall", db_path=db_path)
+                    b_none = bot.compute_pattern_tiebreaker_bonus("upgrade:Castle", "upgrade:Farm", db_path=db_path)
+                    self.assertGreater(b_high, 0.0)
+                    self.assertLessEqual(b_high, 0.5)
+                    self.assertGreater(b_high, b_low)
+                    self.assertLessEqual(b_low, 0.5)
+                    self.assertEqual(b_none, 0.0)
+
+                # Exception safety: never breaks bot if DB fails
+                with mock.patch.object(bot, "get_pattern_hint", side_effect=RuntimeError("db locked")):
+                    self.assertEqual(
+                        bot.compute_pattern_tiebreaker_bonus("upgrade:Castle", "upgrade:Barracks", db_path=db_path),
+                        0.0,
+                    )
+
+                # Real DB tie-break test: breaks tie between equal task scores without overriding >0.5 gap
+                t0 = 1_750_000_000.0
+                for i in range(4):
+                    gs.record_learned_pattern("upgrade:Castle", target="Castle", timestamp=t0 + i * 1000.0, db_path=db_path)
+                    gs.record_learned_pattern("research", target="Academy Research", timestamp=t0 + i * 1000.0 + 30.0, db_path=db_path)
+
+                agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                agent._last_completed_action = "upgrade:Castle"
+                agent.brain = {
+                    "building_scores": {"Castle": 5.0},
+                    "task_scores": {
+                        "Alliance Help": 10.0,
+                        "Collect Troops": 8.5,
+                        "Train Troops": 8.5,
+                        "Heal Wounded": 8.5,
+                        "Academy Research": 8.5,  # Tied with military at 8.5 -> tie-breaker lifts research above military!
+                        "Resource Gathering": 7.0,
+                        "Gnome Hunting": 7.0,
+                    },
+                }
+                with mock.patch.object(gs, "DB_FILE", db_path):
+                    plan = agent.get_task_execution_plan(rng_value=0.5)
+                self.assertLess(plan.index("research"), plan.index("military"))
+
+    def test_bot_and_learner_mutual_exclusion_both_directions(self):
+        class _FakeProc:
+            def __init__(self):
+                self.alive = True
+                self.terminated = False
+
+            def poll(self):
+                return None if self.alive else 0
+
+            def terminate(self):
+                self.terminated = True
+                self.alive = False
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.alive = False
+
+        class _FakeBtn:
+            def __init__(self):
+                self.text = ""
+                self.palette = None
+
+            def configure(self, **kw):
+                if "text" in kw:
+                    self.text = kw["text"]
+
+            def set_palette(self, *args):
+                self.palette = args
+
+        class _FakeVar:
+            def __init__(self, val):
+                self._v = val
+
+            def get(self):
+                return self._v
+
+            def set(self, v):
+                self._v = v
+
+        def _make_dash():
+            dash = app.IKAgentDashboard.__new__(app.IKAgentDashboard)
+            dash._closing = False
+            dash._starting_bot = False
+            dash._bot_start_gen = 0
+            dash.bot_proc = None
+            dash.teach_proc = None
+            dash.btn_start_bot = _FakeBtn()
+            dash.btn_learner = _FakeBtn()
+            dash.adb_port_var = _FakeVar("5555")
+            dash.vision_model_var = _FakeVar("moondream")
+            dash.debug_mode_var = _FakeVar(False)
+            dash._logs = []
+            dash.append_log = lambda msg, source="bot": dash._logs.append(msg)
+            dash._set_button_enabled = lambda *_a, **_kw: None
+            dash._set_badge = lambda *_a, **_kw: None
+            dash._apply_adb_feedback = lambda *_a, **_kw: None
+            dash._safe_after = lambda _ms, fn: fn()
+            dash._record_stop_diary_summary = lambda _lbl: None
+            return dash
+
+        # Direction 1: Bot running -> Start Learner stops Bot first & logs exact message
+        dash1 = _make_dash()
+        running_bot = _FakeProc()
+        new_learner = _FakeProc()
+        dash1.bot_proc = running_bot
+        with mock.patch.object(app.subprocess, "Popen", return_value=new_learner):
+            dash1.toggle_learner()
+
+        self.assertTrue(running_bot.terminated)
+        self.assertIsNone(dash1.bot_proc)
+        self.assertIs(dash1.teach_proc, new_learner)
+        self.assertIn("[UI] Bot stopped because the Learner started.", dash1._logs)
+        self.assertIn("Stop Learner", dash1.btn_learner.text)
+
+        # Direction 2: Learner running -> Start Bot stops Learner first, resets button & logs exact message
+        dash2 = _make_dash()
+        running_learner = _FakeProc()
+        new_bot = _FakeProc()
+        dash2.teach_proc = running_learner
+        dash2.btn_learner.text = "■  Stop Learner"
+
+        def _sync_thread(target, daemon=True):
+            class _T:
+                def start(self):
+                    target()
+
+            return _T()
+
+        with mock.patch.object(app.threading, "Thread", side_effect=_sync_thread), mock.patch.object(
+            app, "try_auto_connect_adb", return_value="Connected to 127.0.0.1:5555"
+        ), mock.patch.object(app.subprocess, "Popen", return_value=new_bot):
+            dash2.start_bot()
+
+        self.assertTrue(running_learner.terminated)
+        self.assertIsNone(dash2.teach_proc)
+        self.assertIs(dash2.bot_proc, new_bot)
+        self.assertEqual(dash2.btn_learner.text, "👁  Start Learner")
+        self.assertEqual(dash2.btn_learner.palette[0], app.THEME["sky"])
+        self.assertIn("[UI] Learner stopped because the Bot started.", dash2._logs)
 
 
 if __name__ == "__main__":

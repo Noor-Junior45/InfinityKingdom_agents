@@ -49,6 +49,8 @@ DEFAULT_BRAIN_FILE = os.path.join(BUNDLE_DIR, "agent_brain.default.json")
 _DEFAULT_DATA_DIR = DATA_DIR
 _DEFAULT_BRAIN_FILE = BRAIN_FILE
 LOCK_FILE = os.path.join(DATA_DIR, "agent_brain.json.lock")
+LEARNED_HISTORY_FILE = os.path.join(DATA_DIR, "learned_history.jsonl")
+_DEFAULT_LEARNED_HISTORY_FILE = LEARNED_HISTORY_FILE
 _DEFAULT_VERSIONS_DIR = os.path.join(DATA_DIR, "brain_versions")
 BRAIN_VERSIONS_DIR = _DEFAULT_VERSIONS_DIR
 MAX_BRAIN_VERSIONS = 14
@@ -346,8 +348,47 @@ def assign_unique_learned_name(base_name: str, used_names_lower: set[str]) -> st
     return unique_name
 
 
-def _merge_unique_learned_events(raw_events: list[dict], base_used: set[str] | None = None) -> list[dict]:
-    """Deduplicates identical (base, note) events in place and assigns guaranteed unique names (-2, -3, ...)."""
+def get_learned_history_path() -> str:
+    """Returns the append-only learned_history.jsonl path alongside BRAIN_FILE or get_data_dir()."""
+    if LEARNED_HISTORY_FILE != _DEFAULT_LEARNED_HISTORY_FILE:
+        return LEARNED_HISTORY_FILE
+    if BRAIN_FILE != _DEFAULT_BRAIN_FILE:
+        return os.path.join(os.path.dirname(os.path.abspath(BRAIN_FILE)), "learned_history.jsonl")
+    return os.path.join(get_data_dir(), "learned_history.jsonl")
+
+
+def _append_learned_history_overflow(overflow_events: list[dict]) -> int:
+    """Appends overflow learned_events to get_data_dir()/learned_history.jsonl (append-only, never drops)."""
+    if not overflow_events:
+        return 0
+    hist_path = get_learned_history_path()
+    written = 0
+    try:
+        parent = os.path.dirname(os.path.abspath(hist_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(hist_path, "a", encoding="utf-8") as fh:
+            for ev in overflow_events:
+                if not isinstance(ev, dict):
+                    continue
+                fh.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
+                written += 1
+    except OSError:
+        pass
+    return written
+
+
+def _merge_unique_learned_events(
+    raw_events: list[dict],
+    base_used: set[str] | None = None,
+    *,
+    persist_overflow: bool = False,
+) -> list[dict]:
+    """
+    Deduplicates identical (base, note) events in place and assigns guaranteed unique names (-2, -3, ...).
+    If the list exceeds MAX_LEARNED_EVENTS and persist_overflow=True, appends overflow items to
+    get_data_dir()/learned_history.jsonl instead of dropping them.
+    """
     used_lower: set[str] = (
         set(base_used)
         if base_used is not None
@@ -383,7 +424,12 @@ def _merge_unique_learned_events(raw_events: list[dict], base_used: set[str] | N
         dedup_index[dedup_key] = len(out)
         out.append({"name": unique_name, "kind": kind, "note": note, "ts": ev_ts})
 
-    return out[-MAX_LEARNED_EVENTS:]
+    if len(out) > MAX_LEARNED_EVENTS:
+        overflow = out[:-MAX_LEARNED_EVENTS]
+        if persist_overflow:
+            _append_learned_history_overflow(overflow)
+        return out[-MAX_LEARNED_EVENTS:]
+    return out
 
 
 def _write_default_brain_to_target() -> None:
@@ -465,7 +511,7 @@ def _sanitize_brain_dict(data: dict) -> dict:
 
     raw_events = data.get("learned_events", [])
     if isinstance(raw_events, list):
-        clean["learned_events"] = _merge_unique_learned_events(raw_events[-MAX_LEARNED_EVENTS * 2 :])
+        clean["learned_events"] = _merge_unique_learned_events(raw_events, persist_overflow=False)
 
     raw_vision = data.get("vision_memory", {})
     if isinstance(raw_vision, dict):
@@ -715,7 +761,7 @@ def save_brain(
                 ev_copy = dict(ev)
                 ev_copy.setdefault("ts", now_ts)
                 combined.append(ev_copy)
-            current["learned_events"] = _merge_unique_learned_events(combined)
+            current["learned_events"] = _merge_unique_learned_events(combined, persist_overflow=True)
 
         if vision_memory_update:
             v_mem = current.setdefault("vision_memory", {})

@@ -14,6 +14,7 @@ datas = [
     ("learn_from_video.py", "."),
     ("knowledge_capture.py", "."),
     ("game_state.py", "."),
+    ("data_store.py", "."),
     ("planner.py", "."),
     ("memory.py", "."),
     ("reliability.py", "."),

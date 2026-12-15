@@ -30,7 +30,7 @@
 8. [Manual Terminal Commands (Power Users & Developers)](#8-manual-terminal-commands-power-users--developers)
 9. [Troubleshooting Common Issues](#9-troubleshooting-common-issues)
 10. [Project Structure](#10-project-structure)
-11. [Code Signing Policy, Privacy & License](#11-code-signing-policy-privacy--license)
+11. [Code Signing Policy, Local Data & License](#11-code-signing-policy-local-data--license)
 
 ---
 
@@ -259,7 +259,7 @@ Configure modes and guardrails in **Reliability** (`launcher_config.json`):
 * **Safety Guardrails & Circuit Breaker:** Enforces an hourly action cap, randomized human-like delays, a **hard rule that blocks any gem/premium currency spend**, and a **`Stop on repeated failure`** circuit breaker that halts the loop after `N` failed recoveries.
 * **Optional Alerts:** Sends deduplicated notifications via **Telegram Bot** or **Discord Webhook** (preferring `IK_TELEGRAM_BOT_TOKEN` / `IK_DISCORD_WEBHOOK_URL` env vars or masked fields) on: stuck `>30 min`, logged-out screen, low-confidence planner decision, `3` consecutive recoveries, or circuit breaker stop.
 * **Shadow Mode, Ollama Planner, Playbook & 7-Day Metrics:** Includes per-decision-type Shadow agreement gating (`>=80%` over `>=30` samples), optional structured-JSON Ollama Planner (`/api/chat`), Playbook & Skill Library (`memory.py`), 7-day SQLite trend tracking + 3-day regression warnings, and 14-snapshot brain rollback (`brain_versions/`).
-* **Privacy & Export Diagnostics:** Local Screenshot Knowledge Capture defaults **OFF** on first run (explained in the First-Run Privacy Panel). **`Export Diagnostics`** creates a clean `.zip` of scrubbed logs, 7-day metrics, and `agent_brain.json` with all tokens and screenshots excluded.
+* **Local Data & Export Diagnostics:** Photos and logs stay on your PC in the app's data folder and are never uploaded. **`Export Diagnostics`** creates a clean `.zip` of scrubbed logs, 7-day metrics, and `agent_brain.json` with all tokens and screenshots excluded.
 
 ## 5. Teaching the Bot Your Own Playstyle
 
@@ -405,7 +405,21 @@ taskkill /F /IM python.exe /IM pythonw.exe
 | **Bot stopped with `[CIRCUIT BREAKER]`** | `N` consecutive recovery attempts failed on an unfamiliar modal. | Check BlueStacks screen / **`Live Logs`**, dismiss any blocking dialog manually, or export a sanitized bundle via **`Export Diagnostics`** before clicking **`▶ Start Bot`**. |
 | **Game closed or BlueStacks disconnected overnight** | BlueStacks crashed or ADB dropped. | Watchdogs automatically start `HD-Player.exe` (with retry limit + backoff), run `HD-Adb.exe connect`, and relaunch Infinity Kingdom. Ensure your ADB port matches BlueStacks Advanced settings. |
 | **Bot stays in `together` or `watch` mode** | User input occurred in the last 10m (`together`) or manual mode lock (`watch`). | Leave mouse/keyboard idle for 10 minutes to auto-return to **`away`**, or switch modes in **Reliability**. |
-| **Where are my logs and brain saved?** | Installed `.exe` stores writable files outside Program Files. | **Installed `.exe`:** `%APPDATA%\IK-Agent\` (`agent_brain.json`, `ik_agent.log`, `teach_agent.log`, `launcher_config.json`). **Source checkout:** directly in the project root folder. |
+| **Where are my logs and brain saved?** | Installed `.exe` stores writable files outside Program Files. | **Installed `.exe`:** `%APPDATA%\IK-Agent\` (`agent_brain.json`, `logs/`, `photos/`, `archive/`, `teach_agent.log`, `launcher_config.json`). **Source checkout:** directly in the project root folder. |
+
+### Daily Logs, Event Photos & 7-Day Archives
+
+IK-Agent stores all daily records inside its writable data folder (`%APPDATA%\IK-Agent\` when using the installed Windows `.exe`, `~/.ik-agent/` for frozen macOS/Linux builds, or the project folder when running from source):
+
+* **`logs/YYYY-MM-DD.log`** — Plain-English daily diary (e.g. `21:26 Upgrade started: Castle (verified)`) plus end-of-day and stop summary blocks.
+* **`logs/debug-YYYY-MM-DD.log`** — Full technical log that rolls over automatically at midnight and feeds the **Live Logs** panel. (Any older `ik_agent.log` from previous versions is left untouched.)
+* **`photos/YYYY-MM-DD/`** — Automatic local screenshots and crops saved only on key events (learned taps, unknown screens, upgrade failures, prerequisite popups, and new screens).
+* **`archive/YYYY-MM-DD.zip`** — Automatic verified zip archives of `logs/` and `photos/` strictly older than **7 days**. Today and the last 7 days are never zipped, and existing `.zip` files are never overwritten.
+
+**How to open your logs & archives:**
+* **Notepad (Windows):** Press `Win + R`, paste `%APPDATA%\IK-Agent\logs` (or open your project's `logs` folder if running from source), then double-click or right-click any `YYYY-MM-DD.log` or `debug-YYYY-MM-DD.log` → **Open with → Notepad**. From Command Prompt you can also run `notepad "%APPDATA%\IK-Agent\logs\2026-04-15.log"`.
+* **VS Code:** Open VS Code → **File → Open Folder...** → select `%APPDATA%\IK-Agent` (or run `code "%APPDATA%\IK-Agent"` in a terminal) to browse `logs/`, `photos/`, and `archive/` together with live file reload and search.
+* **Zip Archives:** Open the `archive/` folder in Windows File Explorer and double-click any `YYYY-MM-DD.zip` to view or extract that day's logs and photos.
 
 ---
 
@@ -432,6 +446,7 @@ InfinityKingdom_agents/
 ├── app.py                          # 1-click Tkinter desktop Control Panel & frozen worker runner
 ├── bot.py                          # Main autonomous RL + OCR + OpenCV + Ollama Vision bot loop
 ├── brain_lock.py                   # Atomic PID lock, delta merger, timers & whitelist normalizer
+├── data_store.py                   # Daily debug logs, plain-English diary, summaries & 7-day zip archiver
 ├── game_state.py                   # SQLite telemetry, Shadow Mode stats & 7-day daily metrics
 ├── planner.py                      # Legal action enumerator, Ollama /api/chat planner & rule guardrails
 ├── memory.py                       # Playbook memory (60 rules, decay/pinning), embeddings & Skills library
@@ -456,9 +471,9 @@ InfinityKingdom_agents/
 
 ---
 
-## 11. Code Signing Policy, Privacy & License
+## 11. Code Signing Policy, Local Data & License
 
 * **Code Signing:** Free code signing for official Windows release installers is provided by [SignPath.io](https://signpath.io/), with certificates by [SignPath Foundation](https://signpath.org/). Release binaries are built exclusively from this public GitHub repository via GitHub Actions (`.github/workflows/release-windows.yml`) and approved by repository maintainers (`@Noor-Junior45`).
-* **Privacy (`v1.1.0`):** IK-Agent runs 100% locally on your machine (`OpenCV`, `RapidOCR`, SQLite telemetry, and optional Ollama on `127.0.0.1:11434`). **Screenshot Knowledge Capture** defaults **OFF** on first run with a plain-language consent panel, and **`Export Diagnostics`** automatically strips all API tokens, webhooks, and screenshots.
+* **Local Data:** IK-Agent runs 100% locally on your machine (`OpenCV`, `RapidOCR`, SQLite telemetry, and optional Ollama on `127.0.0.1:11434`). Photos and logs stay on your PC in the app's data folder and are never uploaded, and **`Export Diagnostics`** automatically strips all API tokens, webhooks, and screenshots.
 * **License:** Released under the [MIT License](LICENSE).
 * **Disclaimer:** This project is created for educational purposes in computer vision, OCR, and reinforcement learning automation. Use responsibly and in accordance with the game's Terms of Service.

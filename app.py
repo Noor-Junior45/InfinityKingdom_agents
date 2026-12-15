@@ -82,12 +82,25 @@ BOT_SCRIPT = os.path.join(BASE_DIR, "bot.py")
 TEACH_SCRIPT = os.path.join(BASE_DIR, "teach_agent.py")
 LEARN_VIDEO_SCRIPT = os.path.join(BASE_DIR, "learn_from_video.py")
 TEST_AGENT_SCRIPT = os.path.join(BASE_DIR, "test_agent.py")
-IK_LOG = os.path.join(DATA_DIR, "ik_agent.log")
+def get_current_debug_log_path(data_dir: str | None = None, now: Any = None) -> str:
+    """Returns today's technical debug log path (get_data_dir()/logs/debug-YYYY-MM-DD.log)."""
+    base = data_dir if data_dir is not None else DATA_DIR
+    try:
+        import data_store as _ds  # type: ignore
+
+        return _ds.get_debug_log_path(now=now, data_dir=base)
+    except Exception:
+        stamp = time.strftime("%Y-%m-%d")
+        return os.path.join(base, "logs", f"debug-{stamp}.log")
+
+
+IK_LOG = get_current_debug_log_path(DATA_DIR)
 TEACH_LOG = os.path.join(DATA_DIR, "teach_agent.log")
 BRAIN_FILE_PATH = os.path.join(DATA_DIR, "agent_brain.json")
 
 MAX_LOG_LINES = 2000
 POLL_INTERVAL_MS = 1500
+ARCHIVE_INTERVAL_MS = 24 * 60 * 60 * 1000
 BRAIN_POLL_EVERY_TICKS = 2  # Refresh brain via lock every ~3s (or immediately on mtime change)
 
 # Refined dark obsidian palette aligned with IK-Agent control panel
@@ -1353,10 +1366,15 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         "telegram_chat_id": "",
         "discord_enabled": False,
         "discord_webhook_url": "",
-        "knowledge_capture": False,
-        "privacy_acknowledged": False,
     }
-    legacy_sync_keys = ("github_sync_enabled", "github_repo", "github_branch", "github_token")
+    legacy_removed_keys = (
+        "github_sync_enabled",
+        "github_repo",
+        "github_branch",
+        "github_token",
+        "knowledge_capture",
+        "privacy_acknowledged",
+    )
     try:
         path = Path(config_path)
         if not path.exists():
@@ -1364,7 +1382,7 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return defaults
-        had_legacy_keys = any(k in raw for k in legacy_sync_keys)
+        had_legacy_keys = any(k in raw for k in legacy_removed_keys)
         port, _ = sanitize_adb_port(str(raw.get("adb_port", "5555")))
         auto_restore = str(raw.get("auto_restore_mode") or "").strip().lower()
         d_min = _clamp_float_cfg(raw.get("human_delay_min", 0.35), 0.35, 0.0, 5.0)
@@ -1397,8 +1415,6 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
             "telegram_chat_id": str(raw.get("telegram_chat_id") or "").strip(),
             "discord_enabled": bool(raw.get("discord_enabled", False)),
             "discord_webhook_url": str(raw.get("discord_webhook_url") or "").strip(),
-            "knowledge_capture": bool(raw.get("knowledge_capture", False)),
-            "privacy_acknowledged": bool(raw.get("privacy_acknowledged", False)),
         }
         if had_legacy_keys:
             try:
@@ -1418,7 +1434,14 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
         base = load_launcher_config(config_path) if Path(config_path).exists() else load_launcher_config(config_path)
         merged = dict(base)
         merged.update(prefs or {})
-        for old_key in ("github_sync_enabled", "github_repo", "github_branch", "github_token"):
+        for old_key in (
+            "github_sync_enabled",
+            "github_repo",
+            "github_branch",
+            "github_token",
+            "knowledge_capture",
+            "privacy_acknowledged",
+        ):
             merged.pop(old_key, None)
         port, _ = sanitize_adb_port(str(merged.get("adb_port", "5555")))
         auto_restore = str(merged.get("auto_restore_mode") or "").strip().lower()
@@ -1452,8 +1475,6 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
             "telegram_chat_id": str(merged.get("telegram_chat_id") or "").strip(),
             "discord_enabled": bool(merged.get("discord_enabled", False)),
             "discord_webhook_url": str(merged.get("discord_webhook_url") or "").strip(),
-            "knowledge_capture": bool(merged.get("knowledge_capture", False)),
-            "privacy_acknowledged": bool(merged.get("privacy_acknowledged", False)),
         }
         cfg_parent = Path(config_path).parent
         cfg_parent.mkdir(parents=True, exist_ok=True)
@@ -1649,6 +1670,8 @@ _REMOVED_CONFIG_KEYS = (
     "github_repo",
     "github_branch",
     "github_token",
+    "knowledge_capture",
+    "privacy_acknowledged",
 )
 
 
@@ -1715,7 +1738,7 @@ def export_diagnostics_zip(
             "exported_at": stamp,
             "python_version": ".".join(str(x) for x in sys.version_info[:3]),
             "platform": sys.platform,
-            "excluded": ["tokens", "webhooks", "screenshots", "debug_captures", "knowledge_base", "photos"],
+            "excluded": ["tokens", "webhooks", "screenshots", "debug_captures", "knowledge_base", "photos", "archive"],
         }
 
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1736,12 +1759,20 @@ def export_diagnostics_zip(
             zf.writestr("brain/agent_brain.json", json.dumps(brain_snap, indent=2))
             included_files.append("brain/agent_brain.json")
 
-            for log_name in ("ik_agent.log", "teach_agent.log"):
-                log_p = Path(target_dir) / log_name
+            today_debug_path = Path(get_current_debug_log_path(data_dir=target_dir))
+            today_diary_path = today_debug_path.with_name(
+                today_debug_path.name.removeprefix("debug-")
+            )
+            log_sources = [
+                (today_debug_path, f"logs/{today_debug_path.name}"),
+                (today_diary_path, f"logs/{today_diary_path.name}"),
+                (Path(target_dir) / "teach_agent.log", "logs/teach_agent.log"),
+            ]
+            for log_p, arc_name in log_sources:
                 if log_p.exists():
                     raw_log = log_p.read_text(encoding="utf-8", errors="replace")
-                    zf.writestr(f"logs/{log_name}", scrub_secrets_from_text(raw_log))
-                    included_files.append(f"logs/{log_name}")
+                    zf.writestr(arc_name, scrub_secrets_from_text(raw_log))
+                    included_files.append(arc_name)
 
         return True, zip_path, {"files": included_files, "count": len(included_files)}
     except Exception as exc:
@@ -2291,6 +2322,9 @@ class IKAgentDashboard:
         self._last_brain_sync_str = "Never"
 
         # Log tailing state (unified live feed + per-source buffers)
+        self._log_data_dir: str | None = None
+        self._now_fn: Callable[[], Any] | None = None
+        self._current_debug_log_path = self._resolve_debug_log_path()
         self.log_pos = 0
         self.teach_log_pos = 0
         self._log_buffers: dict[str, collections.deque[tuple[str, str]]] = {
@@ -2319,7 +2353,6 @@ class IKAgentDashboard:
         self._last_regression_warn_key: str = ""
         self.rollback_version_var = tk.StringVar(value="")
         self._reliability_win: Any = None
-        self._privacy_win: Any = None
         self.mode_var = tk.StringVar(value=prefs.get("mode", "away"))
         self.auto_mode_switch_var = tk.BooleanVar(value=prefs.get("auto_mode_switch", True))
         self.bluestacks_path_var = tk.StringVar(value=str(prefs.get("bluestacks_path") or ""))
@@ -2363,8 +2396,6 @@ class IKAgentDashboard:
         self.autoscroll_var = tk.BooleanVar(value=prefs["autoscroll"])
         self.debug_mode_var = tk.BooleanVar(value=prefs.get("debug_mode", False))
         self.pause_on_user_active_var = tk.BooleanVar(value=prefs.get("pause_on_user_active", True))
-        self.privacy_acknowledged_var = tk.BooleanVar(value=prefs.get("privacy_acknowledged", False))
-        self.knowledge_capture_var = tk.BooleanVar(value=prefs.get("knowledge_capture", False))
         self.stat_vars: dict[str, Any] = {
             key: tk.StringVar(value="0") for key, _ in STAT_DEFINITIONS
         }
@@ -2378,6 +2409,7 @@ class IKAgentDashboard:
         self._bind_keyboard_shortcuts()
         self._bootstrap_async()
         self._poll_status_and_logs()
+        self._safe_after(ARCHIVE_INTERVAL_MS, self._run_scheduled_archive)
 
     def _s(self, px: float) -> int:
         """Scales logical pixel spacing proportionally to the active OS DPI."""
@@ -2455,8 +2487,6 @@ class IKAgentDashboard:
                 "telegram_chat_id": self.telegram_chat_id_var.get().strip(),
                 "discord_enabled": self.discord_enabled_var.get(),
                 "discord_webhook_url": self.discord_webhook_var.get().strip(),
-                "privacy_acknowledged": self.privacy_acknowledged_var.get(),
-                "knowledge_capture": self.knowledge_capture_var.get(),
             }
         )
 
@@ -2658,12 +2688,6 @@ class IKAgentDashboard:
             bg=THEME["bg_header"],
         ).pack(side=tk.LEFT)
 
-        self.btn_privacy = self._build_header_info_button(
-            brand,
-            command=lambda: self.open_privacy_panel(first_run=False),
-        )
-        self.btn_privacy.pack(side=tk.LEFT, padx=(self._s(7), 0), pady=(self._s(1), 0))
-
         right = tk.Frame(header, bg=THEME["bg_header"])
         right.pack(side=tk.RIGHT)
 
@@ -2677,51 +2701,6 @@ class IKAgentDashboard:
             pady=self._s(3),
         )
         self.status_badge.pack(side=tk.RIGHT)
-
-    def _build_header_info_button(self, parent: Any, command: Any) -> Any:
-        """Creates a crisp circular 'i' Privacy & Data Controls button next to the app name."""
-        size = self._s(22)
-        canvas = tk.Canvas(
-            parent,
-            width=size,
-            height=size,
-            bg=THEME["bg_header"],
-            highlightthickness=0,
-            bd=0,
-            cursor="hand2",
-        )
-        state = {"hovered": False}
-
-        def _draw() -> None:
-            canvas.delete("all")
-            pad = max(1, self._s(2))
-            fill_bg = "#1E3A5F" if state["hovered"] else "#182235"
-            ring = "#60A5FA" if state["hovered"] else "#64748B"
-            fg = "#E0F2FE" if state["hovered"] else "#CBD5E1"
-            canvas.create_oval(pad, pad, size - pad, size - pad, fill=fill_bg, outline=ring, width=1.4)
-            cx = size / 2.0
-            dot_r = max(1.1, size * 0.068)
-            dot_y = size * 0.30
-            canvas.create_oval(cx - dot_r, dot_y - dot_r, cx + dot_r, dot_y + dot_r, fill=fg, outline=fg)
-            canvas.create_line(cx, size * 0.44, cx, size * 0.72, fill=fg, width=max(1.5, size * 0.085))
-
-        def _on_enter(_e: Any = None) -> None:
-            state["hovered"] = True
-            _draw()
-
-        def _on_leave(_e: Any = None) -> None:
-            state["hovered"] = False
-            _draw()
-
-        def _on_click(_e: Any = None) -> None:
-            command()
-
-        _draw()
-        canvas.bind("<Enter>", _on_enter)
-        canvas.bind("<Leave>", _on_leave)
-        canvas.bind("<Button-1>", _on_click)
-        canvas.invoke = _on_click  # type: ignore[attr-defined]
-        return canvas
 
     def _compute_left_cluster_metrics(self) -> tuple[int, int, int]:
         btn_font = (self.ui_font, 9, "bold")
@@ -3887,8 +3866,12 @@ class IKAgentDashboard:
                     0,
                     lambda: self._set_badge("READY", THEME["success"], THEME["success_soft"]),
                 )
-                if not bool(self.privacy_acknowledged_var.get()):
-                    self._safe_after(120, lambda: self.open_privacy_panel(first_run=True))
+                try:
+                    import data_store as _ds  # type: ignore
+
+                    _ds.archive_old_days(days_old=7)
+                except Exception:
+                    pass
                 try:
                     import knowledge_capture as _kc  # type: ignore
 
@@ -4053,6 +4036,9 @@ class IKAgentDashboard:
         if self._starting_bot or (self.bot_proc and self.bot_proc.poll() is None):
             return
 
+        if self.teach_proc and self.teach_proc.poll() is None:
+            self.stop_learner(log_message="[UI] Learner stopped because the Bot started.")
+
         port, valid = sanitize_adb_port(self.adb_port_var.get())
         if not valid:
             self.adb_port_var.set(port)
@@ -4064,6 +4050,8 @@ class IKAgentDashboard:
             self.vision_model_var.set(vision_model)
 
         self._starting_bot = True
+        self._bot_start_gen = int(getattr(self, "_bot_start_gen", 0)) + 1
+        start_gen = self._bot_start_gen
         self._set_button_enabled(self.btn_start_bot, False)
         self._set_badge("STARTING...", THEME["warning"], THEME["warning_soft"])
 
@@ -4071,6 +4059,9 @@ class IKAgentDashboard:
             try:
                 adb_msg = try_auto_connect_adb(port)
                 self._safe_after(0, lambda m=adb_msg: self._apply_adb_feedback(m))
+
+                if self._closing or start_gen != int(getattr(self, "_bot_start_gen", start_gen)):
+                    return
 
                 py_exe = (
                     sys.executable
@@ -4088,6 +4079,12 @@ class IKAgentDashboard:
                 proc = subprocess.Popen(cmd, cwd=DATA_DIR, creationflags=flags)
 
                 def on_started() -> None:
+                    if self._closing or start_gen != int(getattr(self, "_bot_start_gen", start_gen)):
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        return
                     self.bot_proc = proc
                     self._starting_bot = False
                     self._set_bot_button_running(True)
@@ -4099,6 +4096,8 @@ class IKAgentDashboard:
                 err = str(e)
 
                 def on_error() -> None:
+                    if start_gen != int(getattr(self, "_bot_start_gen", start_gen)):
+                        return
                     self._starting_bot = False
                     self._set_bot_button_running(False)
                     self._set_badge("LAUNCH ERROR", THEME["danger"], THEME["danger_soft"])
@@ -4108,8 +4107,21 @@ class IKAgentDashboard:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def stop_bot(self) -> None:
-        if self.bot_proc and self.bot_proc.poll() is None:
+    @staticmethod
+    def _record_stop_diary_summary(label: str) -> None:
+        """Writes a stop entry and daily summary block without ever raising."""
+        try:
+            import data_store as _ds  # type: ignore
+
+            _ds.diary(f"{label} stopped")
+            _ds.append_diary_summary(reason=f"{label} stopped")
+        except Exception:
+            pass
+
+    def stop_bot(self, log_message: str | None = None) -> None:
+        self._bot_start_gen = int(getattr(self, "_bot_start_gen", 0)) + 1
+        was_running = bool(self.bot_proc and self.bot_proc.poll() is None)
+        if was_running and self.bot_proc is not None:
             self.bot_proc.terminate()
             try:
                 self.bot_proc.wait(timeout=3)
@@ -4119,22 +4131,36 @@ class IKAgentDashboard:
         self._starting_bot = False
         self._set_bot_button_running(False)
         self._set_badge("OFFLINE", THEME["danger"], THEME["danger_soft"])
-        self.append_log("[UI] Stopped Farming Bot.")
+        self.append_log(log_message or "[UI] Stopped Farming Bot.")
+        if was_running:
+            self._record_stop_diary_summary("Bot")
 
-    def toggle_learner(self) -> None:
-        if self.teach_proc and self.teach_proc.poll() is None:
+    def stop_learner(self, log_message: str | None = None) -> bool:
+        was_running = bool(self.teach_proc and self.teach_proc.poll() is None)
+        if was_running and self.teach_proc is not None:
             self.teach_proc.terminate()
             try:
                 self.teach_proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.teach_proc.kill()
-            self.teach_proc = None
+        self.teach_proc = None
+        if hasattr(self, "btn_learner"):
             self.btn_learner.set_palette(
                 THEME["sky"], THEME["sky_hover"], THEME["sky_press"], THEME["sky_border"]
             )
             self.btn_learner.configure(text="👁  Start Learner")
-            self.append_log("[UI] Stopped Background Gameplay Learner.")
+        if was_running or log_message:
+            self.append_log(log_message or "[UI] Stopped Background Gameplay Learner.")
+        if was_running:
+            self._record_stop_diary_summary("Learner")
+        return was_running
+
+    def toggle_learner(self) -> None:
+        if self.teach_proc and self.teach_proc.poll() is None:
+            self.stop_learner()
         else:
+            if self._starting_bot or (self.bot_proc and self.bot_proc.poll() is None):
+                self.stop_bot(log_message="[UI] Bot stopped because the Learner started.")
             py_exe = (
                 sys.executable
                 if is_frozen_bundle()
@@ -4225,13 +4251,44 @@ class IKAgentDashboard:
         except OSError:
             pass
 
+    def _resolve_debug_log_path(self) -> str:
+        now_fn = getattr(self, "_now_fn", None)
+        now_val = now_fn() if callable(now_fn) else None
+        data_dir = getattr(self, "_log_data_dir", None)
+        return get_current_debug_log_path(
+            data_dir=data_dir if data_dir is not None else DATA_DIR,
+            now=now_val,
+        )
+
+    def _run_scheduled_archive(self) -> None:
+        if self._closing:
+            return
+
+        def worker() -> None:
+            try:
+                import data_store as _ds  # type: ignore
+
+                _ds.archive_old_days(days_old=7)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._safe_after(ARCHIVE_INTERVAL_MS, self._run_scheduled_archive)
+
     def _poll_status_and_logs(self) -> None:
         if self._closing:
             return
 
         self._poll_tick += 1
 
-        self._tail_log_file(IK_LOG, "log_pos", source="bot")
+        target_debug_log = self._resolve_debug_log_path()
+        prev_debug_log = getattr(self, "_current_debug_log_path", target_debug_log)
+        if target_debug_log != prev_debug_log:
+            # Flush any trailing lines written right before midnight rollover
+            self._tail_log_file(prev_debug_log, "log_pos", source="bot")
+            self._current_debug_log_path = target_debug_log
+            self.log_pos = 0
+        self._tail_log_file(self._current_debug_log_path, "log_pos", source="bot")
         self._tail_log_file(TEACH_LOG, "teach_log_pos", source="learner")
 
         if self._env_ready and (self._poll_tick % BRAIN_POLL_EVERY_TICKS == 0):
@@ -4271,7 +4328,7 @@ class IKAgentDashboard:
         win = tk.Toplevel(self.root)
         self._setup_win = win
         win.title("IK-Agent — Desktop Setup & Diagnostics")
-        win.geometry("630x795")
+        win.geometry("630x695")
         win.resizable(False, False)
         win.configure(bg=THEME["bg_canvas"])
         win.transient(self.root)
@@ -4439,29 +4496,6 @@ class IKAgentDashboard:
         )
         add_row("3. BlueStacks ADB Connection", adb_var, "Test ADB", run_test_adb)
         add_row("4. Local Ollama Vision (Optional)", ollama_var, "Check Ollama", run_check_ollama)
-        def _knowledge_label() -> str:
-            try:
-                import knowledge_capture as _kc  # type: ignore
-
-                st = _kc.get_knowledge_stats()
-                cnt_txt = f"{st['total']} local"
-            except Exception:
-                cnt_txt = "0 local"
-            cap_txt = "ON" if self.knowledge_capture_var.get() else "OFF"
-            return f"Crops: {cnt_txt} | Photo Crop: {cap_txt}"
-
-        knowledge_var = tk.StringVar(value=_knowledge_label())
-
-        def toggle_photo_crop() -> None:
-            new_val = not bool(self.knowledge_capture_var.get())
-            self.knowledge_capture_var.set(new_val)
-            self._persist_ui_preferences()
-            knowledge_var.set(_knowledge_label())
-            privacy_status_var.set(
-                f"Local Screenshot Capture={'ON' if new_val else 'OFF'} (defaults OFF on first run)"
-            )
-            self.append_log(f"[KNOWLEDGE] Photo Crop set to {'ON' if new_val else 'OFF'}.")
-
         add_row("5. Debug Mode & Diagnostics", diag_var, "Toggle Debug", toggle_debug_mode)
         tester_var = tk.StringVar(value="Non-destructive template, brain, OCR & live ADB probe")
 
@@ -4515,8 +4549,7 @@ class IKAgentDashboard:
             activity_pause_var.set(_activity_pause_text(new_val))
             self.append_log(f"[UI] Activity-aware pause set to {'ON' if new_val else 'OFF'}.")
 
-        add_row("6. Local Knowledge Photo Crops", knowledge_var, "Photo Crop", toggle_photo_crop)
-        add_row("7. Test Agent (Safe Live & Dry Probe)", tester_var, "Run Tester", run_tester_agent)
+        add_row("6. Test Agent (Safe Live & Dry Probe)", tester_var, "Run Tester", run_tester_agent)
         def _planner_text(enabled: bool) -> str:
             return (
                 "ON — Selects validated legal actions via local Ollama /api/chat"
@@ -4533,7 +4566,7 @@ class IKAgentDashboard:
             planner_var.set(_planner_text(new_val))
             self.append_log(f"[UI] Ollama Strategic Planner set to {'ON' if new_val else 'OFF'}.")
 
-        add_row("8. Activity-Aware Pause (10m Idle Guard)", activity_pause_var, "Toggle Pause", toggle_activity_pause)
+        add_row("7. Activity-Aware Pause (10m Idle Guard)", activity_pause_var, "Toggle Pause", toggle_activity_pause)
         versions_init = list_brain_versions_safe()
         if versions_init and not self.rollback_version_var.get():
             self.rollback_version_var.set(versions_init[0])
@@ -4542,12 +4575,12 @@ class IKAgentDashboard:
             if versions_init
             else "No snapshots in brain_versions/ yet"
         )
-        add_row("9. Ollama Strategic Planner (/api/chat)", planner_var, "Toggle Planner", toggle_ollama_planner)
+        add_row("8. Ollama Strategic Planner (/api/chat)", planner_var, "Toggle Planner", toggle_ollama_planner)
         rb_row = tk.Frame(checklist_card, bg=THEME["bg_surface"], pady=6)
         rb_row.pack(fill=tk.X)
         rb_left = tk.Frame(rb_row, bg=THEME["bg_surface"])
         rb_left.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        tk.Label(rb_left, text="10. Brain Version Rollback (Last 14 Nightly)", font=(self.ui_font, 9, "bold"), fg=THEME["text_primary"], bg=THEME["bg_surface"], anchor="w").pack(fill=tk.X)
+        tk.Label(rb_left, text="9. Brain Version Rollback (Last 14 Nightly)", font=(self.ui_font, 9, "bold"), fg=THEME["text_primary"], bg=THEME["bg_surface"], anchor="w").pack(fill=tk.X)
         tk.Label(rb_left, textvariable=rb_status_var, font=(self.ui_font, 8), fg=THEME["text_secondary"], bg=THEME["bg_surface"], anchor="w").pack(fill=tk.X, pady=(2, 0))
         self.setup_rollback_combo = ttk.Combobox(rb_row, textvariable=self.rollback_version_var, values=tuple(versions_init), state="readonly", width=22, style="Dark.TCombobox")
         self.setup_rollback_combo.pack(side=tk.LEFT, padx=(6, 6))
@@ -4575,22 +4608,10 @@ class IKAgentDashboard:
             )
         )
         add_row(
-            "11. Always-On Mode, Watchdogs & Alerts",
+            "10. Always-On Mode, Watchdogs & Alerts",
             rel_summary_var,
             "Configure",
             self.open_reliability_panel,
-        )
-        privacy_status_var = tk.StringVar(
-            value=(
-                f"Local Screenshot Capture={'ON' if self.knowledge_capture_var.get() else 'OFF'} "
-                "(defaults OFF on first run)"
-            )
-        )
-        add_row(
-            "12. First-Run Privacy & Consent",
-            privacy_status_var,
-            "Review Privacy",
-            lambda: self.open_privacy_panel(first_run=False),
         )
 
         footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=12)
@@ -5649,144 +5670,6 @@ class IKAgentDashboard:
         win.protocol("WM_DELETE_WINDOW", _close_rel)
         win.bind("<Escape>", _close_rel)
 
-
-    def accept_privacy_preferences(
-        self,
-        capture_enabled: bool | None = None,
-    ) -> None:
-        if capture_enabled is not None:
-            self.knowledge_capture_var.set(bool(capture_enabled))
-        self.privacy_acknowledged_var.set(True)
-        self._persist_ui_preferences()
-        self.append_log(
-            f"[PRIVACY] Saved preferences: knowledge_capture={'ON' if self.knowledge_capture_var.get() else 'OFF'}."
-        )
-        if getattr(self, "_privacy_win", None) is not None:
-            try:
-                self._privacy_win.destroy()
-            except Exception:
-                pass
-            self._privacy_win = None
-
-    def open_privacy_panel(self, first_run: bool = False) -> None:
-        """First-run and on-demand privacy notice explaining local storage and optional crop capture."""
-        if getattr(self, "_privacy_win", None) is not None:
-            try:
-                if self._privacy_win.winfo_exists():
-                    self._privacy_win.lift()
-                    self._privacy_win.focus_force()
-                    return
-            except Exception:
-                self._privacy_win = None
-
-        win = tk.Toplevel(self.root)
-        self._privacy_win = win
-        win.title(f"IK-Agent v{APP_VERSION} — Privacy & Data Controls")
-        win.geometry("540x340")
-        win.resizable(False, False)
-        win.configure(bg=THEME["bg_canvas"])
-        win.transient(self.root)
-
-        body = tk.Frame(win, bg=THEME["bg_canvas"], padx=18, pady=14)
-        body.pack(fill=tk.BOTH, expand=True)
-
-        tk.Label(
-            body,
-            text="Welcome to IK-Agent — Privacy & Telemetry Controls" if first_run else "Privacy & Screenshot Controls",
-            font=(self.ui_font, 11, "bold"),
-            fg=THEME["text_primary"],
-            bg=THEME["bg_canvas"],
-            anchor="w",
-        ).pack(fill=tk.X, pady=(0, 8))
-
-        card = tk.Frame(body, bg=THEME["bg_surface"], highlightbackground=THEME["border"], highlightthickness=1, padx=12, pady=10)
-        card.pack(fill=tk.BOTH, expand=True)
-
-        explanation = (
-            "1. Runs Locally on Your PC: OpenCV template matching, RapidOCR, SQLite metrics, "
-            "agent_brain.json, and optional Ollama AI stay on your computer (127.0.0.1).\n\n"
-            "2. Optional Local Capture Defaults OFF: Local Screenshot Knowledge Capture is disabled "
-            "unless you explicitly turn it ON below. Captured crops are stored locally in knowledge_base/."
-        )
-        tk.Label(
-            card,
-            text=explanation,
-            font=(self.ui_font, 9),
-            fg=THEME["text_secondary"],
-            bg=THEME["bg_surface"],
-            anchor="w",
-            justify=tk.LEFT,
-            wraplength=475,
-        ).pack(fill=tk.X, pady=(0, 10))
-
-        draft_capture_var = tk.BooleanVar(value=bool(self.knowledge_capture_var.get()))
-
-        tk.Checkbutton(
-            card,
-            text="Enable Screenshot Knowledge Capture (saves local crops in knowledge_base/)",
-            variable=draft_capture_var,
-            bg=THEME["bg_surface"],
-            fg=THEME["text_primary"],
-            selectcolor=THEME["bg_input"],
-            activebackground=THEME["bg_surface"],
-            anchor="w",
-        ).pack(fill=tk.X, pady=2)
-
-        footer = tk.Frame(body, bg=THEME["bg_canvas"], pady=10)
-        footer.pack(fill=tk.X)
-
-        def _save_priv(_evt: Any = None) -> None:
-            self.accept_privacy_preferences(
-                capture_enabled=bool(draft_capture_var.get()),
-            )
-
-        def _dismiss_priv(_evt: Any = None) -> None:
-            if first_run and not self.privacy_acknowledged_var.get():
-                self.accept_privacy_preferences(
-                    capture_enabled=bool(self.knowledge_capture_var.get()),
-                )
-                return
-            self._privacy_win = None
-            try:
-                win.destroy()
-            except Exception:
-                pass
-
-        RoundedButton(
-            footer,
-            text="Close",
-            command=_dismiss_priv,
-            bg=THEME["slate"],
-            hover_bg=THEME["slate_hover"],
-            press_bg=THEME["slate_press"],
-            border_color=THEME["slate_border"],
-            fg=THEME["text_primary"],
-            font=(self.ui_font, 9, "bold"),
-            width=88,
-            height=32,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.LEFT)
-
-        RoundedButton(
-            footer,
-            text="Save & Continue",
-            command=_save_priv,
-            bg=THEME["green"],
-            hover_bg=THEME["green_hover"],
-            press_bg=THEME["green_press"],
-            border_color=THEME["green_border"],
-            fg="#FFFFFF",
-            font=(self.ui_font, 9, "bold"),
-            width=140,
-            height=32,
-            radius=6,
-            parent_bg=THEME["bg_canvas"],
-        ).pack(side=tk.RIGHT)
-
-        win.protocol("WM_DELETE_WINDOW", _dismiss_priv)
-        win.bind("<Escape>", _dismiss_priv)
-
     def export_diagnostics_clicked(self, output_path: str | None = None) -> tuple[bool, str, dict[str, Any]]:
         """Exports a sanitized diagnostics ZIP (logs, metrics, brain; tokens & screenshots excluded)."""
         ok, result_path, info = export_diagnostics_zip(output_path=output_path)
@@ -5802,21 +5685,27 @@ class IKAgentDashboard:
     def on_close(self) -> None:
         self._closing = True
         self._persist_ui_preferences()
-        if self.bot_proc and self.bot_proc.poll() is None:
+        bot_was_running = bool(self.bot_proc and self.bot_proc.poll() is None)
+        if bot_was_running and self.bot_proc is not None:
             self.bot_proc.terminate()
             try:
                 self.bot_proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.bot_proc.kill()
         self.bot_proc = None
+        if bot_was_running:
+            self._record_stop_diary_summary("Bot")
 
-        if self.teach_proc and self.teach_proc.poll() is None:
+        teach_was_running = bool(self.teach_proc and self.teach_proc.poll() is None)
+        if teach_was_running and self.teach_proc is not None:
             self.teach_proc.terminate()
             try:
                 self.teach_proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.teach_proc.kill()
         self.teach_proc = None
+        if teach_was_running:
+            self._record_stop_diary_summary("Learner")
 
         self.root.destroy()
 

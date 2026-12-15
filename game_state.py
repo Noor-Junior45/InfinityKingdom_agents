@@ -1,7 +1,8 @@
-﻿from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field
 from contextlib import contextmanager
 import ctypes
 import ctypes.wintypes
+import datetime
 import json
 import os
 import re
@@ -132,6 +133,49 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             latency_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_planner_decisions_ts ON planner_decisions(timestamp);
+
+        CREATE TABLE IF NOT EXISTS patterns_sequence (
+            prev_action TEXT NOT NULL,
+            next_action TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            last_seen REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (prev_action, next_action)
+        );
+        CREATE INDEX IF NOT EXISTS idx_patterns_seq_prev ON patterns_sequence(prev_action, count DESC);
+
+        CREATE TABLE IF NOT EXISTS patterns_time (
+            action TEXT NOT NULL,
+            hour INTEGER NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (action, hour)
+        );
+
+        CREATE TABLE IF NOT EXISTS patterns_popup (
+            popup_kind TEXT NOT NULL,
+            next_action TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (popup_kind, next_action)
+        );
+
+        CREATE TABLE IF NOT EXISTS patterns_favorites (
+            action TEXT PRIMARY KEY,
+            target TEXT NOT NULL DEFAULT '',
+            count INTEGER NOT NULL DEFAULT 0,
+            first_after_pause_count INTEGER NOT NULL DEFAULT 0,
+            last_seen REAL NOT NULL DEFAULT 0.0
+        );
+
+        CREATE TABLE IF NOT EXISTS patterns_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS patterns_announced (
+            pattern_key TEXT NOT NULL,
+            day_str TEXT NOT NULL,
+            announced_at REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (pattern_key, day_str)
+        );
         """
     )
     existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(actions)").fetchall()}
@@ -199,17 +243,28 @@ def init_db(db_path: str | None = None) -> str:
 
 
 def _prune_conn(conn: sqlite3.Connection, cutoff_ts: float) -> dict[str, int]:
+    """
+    Prunes old bot-telemetry rows only.
+    NEVER deletes human actions (source='human'), outcomes linked to human actions,
+    shadow_comparisons, or any learned pattern tables (patterns_*).
+    """
     cur_pd = conn.execute("DELETE FROM planner_decisions WHERE timestamp < ?", (cutoff_ts,))
-    cur_sc = conn.execute("DELETE FROM shadow_comparisons WHERE timestamp < ?", (cutoff_ts,))
     cur_o = conn.execute(
-        "DELETE FROM outcomes WHERE timestamp < ? OR action_id IN (SELECT id FROM actions WHERE timestamp < ?)",
+        """
+        DELETE FROM outcomes
+        WHERE (timestamp < ? OR action_id IN (SELECT id FROM actions WHERE timestamp < ? AND source != 'human'))
+          AND action_id NOT IN (SELECT id FROM actions WHERE source = 'human')
+        """,
         (cutoff_ts, cutoff_ts),
     )
-    cur_a = conn.execute("DELETE FROM actions WHERE timestamp < ?", (cutoff_ts,))
+    cur_a = conn.execute(
+        "DELETE FROM actions WHERE timestamp < ? AND source != 'human'",
+        (cutoff_ts,),
+    )
     cur_s = conn.execute("DELETE FROM states WHERE timestamp < ?", (cutoff_ts,))
     return {
         "planner_decisions": int(cur_pd.rowcount or 0),
-        "shadow_comparisons": int(cur_sc.rowcount or 0),
+        "shadow_comparisons": 0,
         "outcomes": int(cur_o.rowcount or 0),
         "actions": int(cur_a.rowcount or 0),
         "states": int(cur_s.rowcount or 0),
@@ -1169,3 +1224,316 @@ def detect_metric_regressions(
             else:
                 streak = 0
     return regressions
+
+
+# --- Persistent Human Pattern Learning (never deleted or pruned) ---
+
+PATTERN_SEQUENCE_MAX_GAP_SECONDS = 600.0   # < 10 minutes between consecutive actions
+PATTERN_PAUSE_MIN_SECONDS = 1800.0         # >= 30 minutes pause before first action
+PATTERN_PENDING_POPUP_WINDOW_SECONDS = 120.0
+PATTERN_ANNOUNCE_THRESHOLD = 3
+
+_ACTION_HUMAN_PHRASES: dict[str, tuple[str, str]] = {
+    "train": ("Train Troops", "train troops"),
+    "heal": ("Heal Wounded", "heal wounded"),
+    "collect": ("Collect Troops", "collect troops"),
+    "research": ("Academy Research", "start research"),
+    "gather": ("Resource Gathering", "gather resources"),
+    "gnome_hunt": ("Gnome Hunting", "hunt gnomes"),
+    "alliance_help": ("Alliance Help", "send alliance help"),
+}
+
+
+def detect_popup_kind_from_ocr(ocr_items: list[Any] | None) -> str | None:
+    """Detects condition/prerequisite/requires popups in pre-tap OCR items."""
+    if not ocr_items:
+        return None
+    parts: list[str] = []
+    for item in ocr_items:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, (tuple, list)) and item:
+            parts.append(str(item[0] or ""))
+            if len(item) >= 2 and isinstance(item[1], str):
+                parts.append(item[1])
+    joined = " ".join(parts).lower()
+    if not joined.strip():
+        return None
+    if re.search(r"\b(?:upgrade|building)\s+condition\b", joined) or re.search(r"\bcondition\b", joined):
+        return "upgrade_condition"
+    if re.search(r"\bprerequisite\b", joined):
+        return "prerequisite"
+    if re.search(r"\brequires?\b|\brequired\b", joined):
+        return "requires"
+    return None
+
+
+def format_action_for_pattern_log(action: str) -> tuple[str, str]:
+    """Returns (short_label, readable_verb_phrase) for a canonical action string."""
+    act = str(action or "").strip()
+    if act.startswith("upgrade:"):
+        b_name = act.split(":", 1)[1].strip() or "Building"
+        return b_name, f"upgrade {b_name}"
+    if act in _ACTION_HUMAN_PHRASES:
+        return _ACTION_HUMAN_PHRASES[act]
+    pretty = act.replace("_", " ").strip() or "act"
+    return pretty, pretty
+
+
+def record_pending_popup(
+    popup_kind: str,
+    *,
+    timestamp: float | None = None,
+    db_path: str | None = None,
+) -> None:
+    """Stores a recently seen popup kind so the user's next learned action links to it."""
+    kind = str(popup_kind or "").strip()
+    if not kind:
+        return
+    ts = float(timestamp if timestamp is not None else time.time())
+    with _db_connection(db_path) as conn:
+        conn.execute(
+            "INSERT INTO patterns_meta (key, value) VALUES ('pending_popup_kind', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (kind,),
+        )
+        conn.execute(
+            "INSERT INTO patterns_meta (key, value) VALUES ('pending_popup_ts', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(ts),),
+        )
+
+
+def _try_mark_pattern_announced(
+    conn: sqlite3.Connection,
+    pattern_key: str,
+    day_str: str,
+    ts: float,
+) -> bool:
+    """Returns True if pattern_key has not been announced yet today, and marks it announced."""
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO patterns_announced (pattern_key, day_str, announced_at) VALUES (?, ?, ?)",
+        (pattern_key, day_str, ts),
+    )
+    return bool(cur.rowcount and cur.rowcount > 0)
+
+
+def record_learned_pattern(
+    action: str,
+    *,
+    target: str = "",
+    ocr_items: list[Any] | None = None,
+    popup_kind: str | None = None,
+    timestamp: float | None = None,
+    db_path: str | None = None,
+    announce_threshold: int = PATTERN_ANNOUNCE_THRESHOLD,
+) -> dict[str, Any]:
+    """
+    Incrementally updates all persistent pattern tables on every learned human action:
+      1. patterns_sequence (consecutive actions < 10 minutes apart)
+      2. patterns_time (local hour of day)
+      3. patterns_popup (action taken on/after a condition/prerequisite/requires popup)
+      4. patterns_favorites (count per building/task + first action after a 30+ minute pause)
+    Never deletes any rows. Returns summary dict including any new once-per-day announcements.
+    """
+    clean_action = str(action or "").strip()
+    if not clean_action:
+        return {"action": "", "announcements": []}
+
+    ts = float(timestamp if timestamp is not None else time.time())
+    local_dt = datetime.datetime.fromtimestamp(ts)
+    local_hour = int(local_dt.hour)
+    day_str = local_dt.strftime("%Y-%m-%d")
+    thresh = max(1, int(announce_threshold))
+
+    detected_popup = str(popup_kind).strip() if popup_kind else detect_popup_kind_from_ocr(ocr_items)
+    announcements: list[str] = []
+
+    seq_prev: str | None = None
+    seq_count = 0
+    used_popup: str | None = None
+    popup_count = 0
+    fav_count = 0
+    first_after_pause = False
+    first_after_pause_count = 0
+
+    with _db_connection(db_path) as conn:
+        meta_rows = conn.execute("SELECT key, value FROM patterns_meta").fetchall()
+        meta = {str(r["key"]): str(r["value"]) for r in meta_rows}
+
+        prev_action = meta.get("last_human_action", "").strip()
+        try:
+            prev_ts = float(meta.get("last_human_ts", "0") or 0.0)
+        except ValueError:
+            prev_ts = 0.0
+
+        pending_popup = meta.get("pending_popup_kind", "").strip()
+        try:
+            pending_popup_ts = float(meta.get("pending_popup_ts", "0") or 0.0)
+        except ValueError:
+            pending_popup_ts = 0.0
+
+        # 1. Order: consecutive actions < 10 minutes apart
+        if prev_action and prev_ts > 0.0 and 0.0 <= (ts - prev_ts) < PATTERN_SEQUENCE_MAX_GAP_SECONDS:
+            seq_prev = prev_action
+            conn.execute(
+                """
+                INSERT INTO patterns_sequence (prev_action, next_action, count, last_seen)
+                VALUES (?, ?, 1, ?)
+                ON CONFLICT(prev_action, next_action) DO UPDATE SET
+                    count = count + 1,
+                    last_seen = excluded.last_seen
+                """,
+                (prev_action, clean_action, ts),
+            )
+            row = conn.execute(
+                "SELECT count FROM patterns_sequence WHERE prev_action = ? AND next_action = ?",
+                (prev_action, clean_action),
+            ).fetchone()
+            seq_count = int(row["count"]) if row else 1
+            if seq_count >= thresh and _try_mark_pattern_announced(
+                conn, f"seq:{prev_action}->{clean_action}", day_str, ts
+            ):
+                prev_label, _ = format_action_for_pattern_log(prev_action)
+                _, next_phrase = format_action_for_pattern_log(clean_action)
+                announcements.append(
+                    f"Learner: after {prev_label} you usually {next_phrase} ({seq_count} times)"
+                )
+
+        # 2. Time of day (local hour 0..23)
+        conn.execute(
+            """
+            INSERT INTO patterns_time (action, hour, count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(action, hour) DO UPDATE SET count = count + 1
+            """,
+            (clean_action, local_hour),
+        )
+
+        # 3. After a condition/prerequisite/requires popup
+        if detected_popup:
+            used_popup = detected_popup
+        elif pending_popup and pending_popup_ts > 0.0 and 0.0 <= (ts - pending_popup_ts) <= PATTERN_PENDING_POPUP_WINDOW_SECONDS:
+            used_popup = pending_popup
+
+        if used_popup:
+            conn.execute(
+                """
+                INSERT INTO patterns_popup (popup_kind, next_action, count)
+                VALUES (?, ?, 1)
+                ON CONFLICT(popup_kind, next_action) DO UPDATE SET count = count + 1
+                """,
+                (used_popup, clean_action),
+            )
+            row = conn.execute(
+                "SELECT count FROM patterns_popup WHERE popup_kind = ? AND next_action = ?",
+                (used_popup, clean_action),
+            ).fetchone()
+            popup_count = int(row["count"]) if row else 1
+            if popup_count >= thresh and _try_mark_pattern_announced(
+                conn, f"popup:{used_popup}->{clean_action}", day_str, ts
+            ):
+                _, next_phrase = format_action_for_pattern_log(clean_action)
+                popup_label = used_popup.replace("_", " ")
+                announcements.append(
+                    f"Learner: after a {popup_label} popup you usually {next_phrase} ({popup_count} times)"
+                )
+            # Clear pending popup marker without DELETE
+            conn.execute(
+                "INSERT INTO patterns_meta (key, value) VALUES ('pending_popup_kind', '') "
+                "ON CONFLICT(key) DO UPDATE SET value = ''"
+            )
+
+        # 4. Favorites & first action after 30+ minute pause
+        first_after_pause = bool(prev_ts > 0.0 and (ts - prev_ts) >= PATTERN_PAUSE_MIN_SECONDS)
+        pause_inc = 1 if first_after_pause else 0
+        tgt_label = str(target or "").strip() or format_action_for_pattern_log(clean_action)[0]
+        conn.execute(
+            """
+            INSERT INTO patterns_favorites (action, target, count, first_after_pause_count, last_seen)
+            VALUES (?, ?, 1, ?, ?)
+            ON CONFLICT(action) DO UPDATE SET
+                target = CASE WHEN excluded.target != '' THEN excluded.target ELSE target END,
+                count = count + 1,
+                first_after_pause_count = first_after_pause_count + excluded.first_after_pause_count,
+                last_seen = excluded.last_seen
+            """,
+            (clean_action, tgt_label, pause_inc, ts),
+        )
+        fav_row = conn.execute(
+            "SELECT count, first_after_pause_count FROM patterns_favorites WHERE action = ?",
+            (clean_action,),
+        ).fetchone()
+        if fav_row:
+            fav_count = int(fav_row["count"])
+            first_after_pause_count = int(fav_row["first_after_pause_count"])
+        if first_after_pause and first_after_pause_count >= thresh and _try_mark_pattern_announced(
+            conn, f"pause:{clean_action}", day_str, ts
+        ):
+            _, next_phrase = format_action_for_pattern_log(clean_action)
+            announcements.append(
+                f"Learner: after a break you usually {next_phrase} first ({first_after_pause_count} times)"
+            )
+
+        # Update last human action state (upsert only, never delete)
+        conn.execute(
+            "INSERT INTO patterns_meta (key, value) VALUES ('last_human_action', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (clean_action,),
+        )
+        conn.execute(
+            "INSERT INTO patterns_meta (key, value) VALUES ('last_human_ts', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(ts),),
+        )
+
+    return {
+        "action": clean_action,
+        "hour": local_hour,
+        "sequence_prev": seq_prev,
+        "sequence_count": seq_count,
+        "popup_kind": used_popup,
+        "popup_count": popup_count,
+        "favorite_count": fav_count,
+        "first_after_pause": first_after_pause,
+        "first_after_pause_count": first_after_pause_count,
+        "announcements": announcements,
+    }
+
+
+def get_pattern_hint(
+    previous_action: str | None,
+    *,
+    limit: int = 5,
+    db_path: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Returns the most likely next actions observed after `previous_action`, ordered by
+    highest count first (then most recent last_seen, then action name). Never raises.
+    """
+    prev = str(previous_action or "").strip()
+    if not prev:
+        return []
+    try:
+        cap = max(1, int(limit))
+        with _db_connection(db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT next_action, count, last_seen
+                FROM patterns_sequence
+                WHERE prev_action = ?
+                ORDER BY count DESC, last_seen DESC, next_action ASC
+                LIMIT ?
+                """,
+                (prev, cap),
+            ).fetchall()
+        return [
+            {
+                "action": str(r["next_action"]),
+                "count": int(r["count"]),
+                "last_seen": float(r["last_seen"]),
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []

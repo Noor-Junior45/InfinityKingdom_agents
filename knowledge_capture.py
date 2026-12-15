@@ -769,19 +769,3 @@ def capture_learned_knowledge_async(*args: Any, **kwargs: Any) -> None:
     """Queues capture_learned_knowledge onto the non-blocking background worker."""
     _enqueue_photo_job(capture_learned_knowledge, args, kwargs)
 
-
-def read_knowledge_prefs() -> dict[str, bool]:
-    """
-    Reads legacy knowledge_capture preference from launcher_config.json for UI compatibility.
-    Note: local photo capture is always ON and ignores this setting.
-    """
-    cfg_path = os.path.join(DATA_DIR, "launcher_config.json")
-    raw: dict[str, Any] = {}
-    if os.path.exists(cfg_path):
-        try:
-            raw = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-        except Exception:
-            raw = {}
-    return {
-        "knowledge_capture": bool(raw.get("knowledge_capture", False)) if isinstance(raw, dict) else False,
-    }

@@ -130,41 +130,6 @@
       text-overflow: ellipsis;
     }
 
-    .header-info-btn {
-      width: 22px;
-      height: 22px;
-      padding: 0;
-      margin-left: 1px;
-      border-radius: 999px;
-      border: 1px solid rgba(100, 116, 139, 0.55);
-      background: #182235;
-      color: #CBD5E1;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      flex-shrink: 0;
-      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
-    }
-
-    .header-info-btn svg {
-      width: 14px;
-      height: 14px;
-      display: block;
-    }
-
-    .header-info-btn:hover,
-    .header-info-btn:focus-visible {
-      background: #1E3A5F;
-      border-color: #60A5FA;
-      color: #E0F2FE;
-      outline: none;
-    }
-
-    .header-info-btn:active {
-      transform: scale(0.94);
-    }
-
     .header-right {
       display: flex;
       align-items: center;
@@ -1375,12 +1340,6 @@
         <div class="brand-group">
           <img src="/assets/ik_agent.png?v=2" alt="Infinity Kingdom Agent logo" class="brand-icon" />
           <span class="brand-title">Infinity Kingdom Agent</span>
-          <button id="btnPrivacyPanel" type="button" class="header-info-btn" title="Privacy &amp; Data Controls" aria-label="Privacy &amp; Data Controls">
-            <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
-              <circle cx="9" cy="5.4" r="1.15" fill="currentColor"></circle>
-              <path d="M9 8.1v4.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
-            </svg>
-          </button>
         </div>
         <div class="header-right">
           <span id="statusBadge" class="status-badge status-ready">READY</span>
@@ -1541,21 +1500,6 @@
           </div>
         </section>
       </main>
-    </div>
-  </div>
-
-  <!-- First-Run Privacy & Data Controls Modal -->
-  <div id="privacyModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="privacyModalTitle">
-    <div class="modal-dialog modal-wide">
-      <h3 id="privacyModalTitle" class="modal-title">IK-Agent v1.1.0 — Privacy &amp; Screenshot Controls</h3>
-      <p class="setup-hint">Core automation, SQLite metrics, brain state, and optional Ollama AI run strictly locally on your PC. Optional local screenshot capture defaults OFF below.</p>
-      <div class="checklist-box">
-        <label class="checklist-row" style="cursor:pointer"><span class="checklist-title">Enable Screenshot Knowledge Capture (Local Crops)</span><input id="privCaptureToggle" type="checkbox" /></label>
-      </div>
-      <div class="modal-actions">
-        <button id="btnSavePrivacy" type="button" class="btn btn-green btn-sm">Save &amp; Continue</button>
-        <button id="btnClosePrivacy" type="button" class="btn btn-blue btn-sm">Close</button>
-      </div>
     </div>
   </div>
 
@@ -1739,7 +1683,6 @@
       downloadedVisionModels: new Set(),
       downloadingVisionModels: new Map(),
       failedVisionModels: new Set(),
-      privacy: { capture: false },
     };
 
     const $ = (id) => document.getElementById(id);
@@ -2435,29 +2378,6 @@
         if (idx >= 0) { playbookSampleRules.splice(idx, 1); renderPlaybookModal(); }
       }));
     }
-    function openPrivacyModal() {
-      if ($("privCaptureToggle")) $("privCaptureToggle").checked = Boolean(state.privacy.capture);
-      $("privacyModal").classList.add("open");
-    }
-    function closePrivacyModal() {
-      $("privacyModal").classList.remove("open");
-    }
-    $("btnPrivacyPanel").addEventListener("click", openPrivacyModal);
-    $("btnClosePrivacy").addEventListener("click", closePrivacyModal);
-    $("privacyModal").addEventListener("click", (e) => {
-      if (e.target === $("privacyModal")) closePrivacyModal();
-    });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("privacyModal").classList.contains("open")) {
-        closePrivacyModal();
-      }
-    });
-    $("btnSavePrivacy").addEventListener("click", () => {
-      const capOn = Boolean($("privCaptureToggle") && $("privCaptureToggle").checked);
-      state.privacy.capture = capOn;
-      appendLog(`${nowStamp()} [PRIVACY] Saved preferences: knowledge_capture=${capOn ? "ON" : "OFF"}.`, "bot");
-      closePrivacyModal();
-    });
     function renderMetricsLine() {
       renderStats();
     }

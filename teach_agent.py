@@ -1,9 +1,12 @@
+import collections
 import logging
+import math
 import os
 import queue
 import re
 import threading
 import time
+from typing import Any, Callable
 import cv2
 import numpy as np
 from ppadb.client import Client as AdbClient
@@ -22,11 +25,26 @@ from knowledge_capture import (
     capture_learned_knowledge_async,
     check_photos_folder_size_warning,
 )
+try:
+    from data_store import (
+        append_diary_summary,
+        date_str_for,
+        diary,
+    )
+except Exception:
+    append_diary_summary = None  # type: ignore[assignment]
+    date_str_for = lambda *_a, **_kw: time.strftime("%Y-%m-%d")  # type: ignore[assignment]
+    diary = None  # type: ignore[assignment]
+
 from game_state import (
     SHADOW_PREDICTION_INTERVAL_SECONDS,
     USER_ACTIVITY_PAUSE_SECONDS,
+    detect_popup_kind_from_ocr,
+    get_pattern_hint,
     get_user_idle_seconds,
     record_human_action_and_compare,
+    record_learned_pattern,
+    record_pending_popup,
     record_shadow_prediction,
 )
 
@@ -34,6 +52,12 @@ GAME_PACKAGE = "com.gtarcade.ioe.global"
 DATA_DIR = get_data_dir()
 LOG_FILE = os.path.join(DATA_DIR, "teach_agent.log")
 PID_LOCK_FILE = os.path.join(DATA_DIR, "teach_agent.pid")
+
+FRAME_BUFFER_SIZE = 4
+FRAME_CAPTURE_INTERVAL_SECONDS = 0.7
+MAX_TAP_DURATION_SECONDS = 0.35
+MAX_TAP_MOVE_WIDTH_RATIO = 0.03
+FALLBACK_SYN_MIN_INTERVAL_SECONDS = 1.5
 
 logger = logging.getLogger("TeachAgent")
 logger.setLevel(logging.INFO)
@@ -45,8 +69,11 @@ if not logger.handlers:
     logger.addHandler(fh)
 
 ocr = None
-tap_queue: queue.Queue = queue.Queue(maxsize=1)
+tap_queue: queue.Queue = queue.Queue(maxsize=16)
 _LAST_TOUCH_ACTIVITY_TS = 0.0
+_CURRENT_DIARY_DATE = date_str_for()
+_ACTIVE_DEVICE_LOCK = threading.Lock()
+_ACTIVE_DEVICE: Any = None
 
 CANONICAL_TASK_ACTIONS: dict[str, tuple[str, str]] = {
     "Train Troops": ("train", "troops"),
@@ -59,14 +86,272 @@ CANONICAL_TASK_ACTIONS: dict[str, tuple[str, str]] = {
 }
 
 
+def _emit_diary_or_log(message: str, *, now: float | None = None) -> None:
+    """Writes a readable line via daily diary() if available, otherwise logs to teach_agent.log."""
+    written = False
+    if callable(diary):
+        try:
+            written = bool(diary(message, now=now))
+        except Exception:
+            written = False
+    if not written:
+        logger.info(message)
+
+
+class PreTapFrameBuffer:
+    """
+    Captures screenshots roughly every 0.7s while the game is in foreground into a
+    rolling deque of the last 4 frames with timestamps. Never allows >1 ADB capture in flight.
+    """
+
+    def __init__(
+        self,
+        maxlen: int = FRAME_BUFFER_SIZE,
+        interval_sec: float = FRAME_CAPTURE_INTERVAL_SECONDS,
+        now_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._maxlen = max(1, int(maxlen))
+        self.interval_sec = max(0.05, float(interval_sec))
+        self._now_fn = now_fn or time.time
+        self._frames: collections.deque[tuple[float, Any]] = collections.deque(maxlen=self._maxlen)
+        self._buf_lock = threading.Lock()
+        self._capture_lock = threading.Lock()
+
+    def push_frame(self, frame: Any, timestamp: float | None = None) -> float:
+        ts = float(timestamp if timestamp is not None else self._now_fn())
+        with self._buf_lock:
+            self._frames.append((ts, frame))
+        return ts
+
+    def clear(self) -> None:
+        with self._buf_lock:
+            self._frames.clear()
+
+    def __len__(self) -> int:
+        with self._buf_lock:
+            return len(self._frames)
+
+    def get_frame_before(self, tap_ts: float) -> Any | None:
+        """Returns the newest buffered frame captured strictly before `tap_ts`, or None."""
+        cutoff = float(tap_ts)
+        with self._buf_lock:
+            for ts, frame in reversed(self._frames):
+                if ts < cutoff:
+                    return frame
+        return None
+
+    def capture_once(self, device: Any) -> bool:
+        """Captures one frame if the game is foreground and no other capture is currently in flight."""
+        if device is None:
+            return False
+        if not self._capture_lock.acquire(blocking=False):
+            return False
+        try:
+            focus = device.shell("dumpsys window | grep mCurrentFocus")
+            if GAME_PACKAGE not in str(focus or ""):
+                return False
+            raw_png = device.screencap()
+            if not raw_png:
+                return False
+            img_array = np.frombuffer(raw_png, np.uint8)
+            screen = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+            if screen is None:
+                return False
+            # Stamp after screencap completes so any frame with ts < tap_ts is strictly pre-tap
+            self.push_frame(screen, timestamp=self._now_fn())
+            return True
+        except Exception as exc:
+            logger.debug(f"[FRAME BUFFER] Capture skipped: {exc}")
+            return False
+        finally:
+            self._capture_lock.release()
+
+
+_FRAME_BUFFER = PreTapFrameBuffer()
+
+
+class TouchStreamParser:
+    """
+    Parses ADB `getevent -l` lines and emits only real taps (duration < 0.35s and
+    movement < 3% of screen width) using BTN_TOUCH / ABS_MT_TRACKING_ID.
+    Ignores swipes/scrolls/long-presses (logged at DEBUG).
+    Falls back to legacy SYN_REPORT behavior if no tracking events are ever observed.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        max_x: int = 32767,
+        max_y: int = 32767,
+        *,
+        max_tap_duration: float = MAX_TAP_DURATION_SECONDS,
+        max_move_ratio: float = MAX_TAP_MOVE_WIDTH_RATIO,
+        fallback_min_interval: float = FALLBACK_SYN_MIN_INTERVAL_SECONDS,
+    ) -> None:
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        self.max_x = max(1, int(max_x))
+        self.max_y = max(1, int(max_y))
+        self.max_tap_duration = float(max_tap_duration)
+        self.max_move_px = float(max_move_ratio) * float(self.width)
+        self.fallback_min_interval = float(fallback_min_interval)
+
+        self.saw_tracking_events = False
+        self._touch_active = False
+        self._down_ts: float | None = None
+        self._start_x: int | None = None
+        self._start_y: int | None = None
+        self._cur_x: int | None = None
+        self._cur_y: int | None = None
+        self._max_disp = 0.0
+
+        # Fallback state when driver emits neither BTN_TOUCH nor ABS_MT_TRACKING_ID
+        self._raw_x: int | None = None
+        self._raw_y: int | None = None
+        self._last_fallback_tap_ts = 0.0
+
+    def _scale_x(self, raw_x: int) -> int:
+        return int((raw_x / self.max_x) * self.width)
+
+    def _scale_y(self, raw_y: int) -> int:
+        return int((raw_y / self.max_y) * self.height)
+
+    def _update_displacement(self) -> None:
+        if (
+            self._touch_active
+            and self._start_x is not None
+            and self._start_y is not None
+            and self._cur_x is not None
+            and self._cur_y is not None
+        ):
+            dist = math.hypot(self._cur_x - self._start_x, self._cur_y - self._start_y)
+            if dist > self._max_disp:
+                self._max_disp = dist
+
+    def _on_touch_down(self, ts: float) -> None:
+        self.saw_tracking_events = True
+        if self._touch_active:
+            # Already active (e.g. ABS_MT_TRACKING_ID followed immediately by BTN_TOUCH DOWN)
+            return
+        self._touch_active = True
+        self._down_ts = ts
+        self._start_x = None
+        self._start_y = None
+        self._max_disp = 0.0
+
+    def _on_touch_up(self, ts: float) -> tuple[int, int, float] | None:
+        self.saw_tracking_events = True
+        if not self._touch_active:
+            return None
+        down_ts = self._down_ts if self._down_ts is not None else ts
+        start_x = self._start_x if self._start_x is not None else self._cur_x
+        start_y = self._start_y if self._start_y is not None else self._cur_y
+        end_x = self._cur_x if self._cur_x is not None else start_x
+        end_y = self._cur_y if self._cur_y is not None else start_y
+        max_disp = self._max_disp
+
+        # Reset gesture state before evaluating
+        self._touch_active = False
+        self._down_ts = None
+        self._start_x = None
+        self._start_y = None
+        self._max_disp = 0.0
+        self._raw_x = None
+        self._raw_y = None
+
+        if start_x is None or start_y is None or end_x is None or end_y is None:
+            return None
+
+        duration = max(0.0, ts - down_ts)
+        dist = max(max_disp, math.hypot(end_x - start_x, end_y - start_y))
+        if duration < self.max_tap_duration and dist < self.max_move_px:
+            return end_x, end_y, down_ts
+
+        logger.debug(
+            f"[TOUCH] Ignored non-tap gesture (duration={duration:.3f}s, dist={dist:.1f}px, "
+            f"limits=<{self.max_tap_duration:.2f}s & <{self.max_move_px:.1f}px)."
+        )
+        return None
+
+    def feed_line(self, line: str, timestamp: float | None = None) -> tuple[int, int, float] | None:
+        """
+        Feeds one line from `getevent -l`.
+        Returns (px, py, tap_ts) when a real tap finishes (or fallback SYN_REPORT fires), else None.
+        """
+        ts = float(timestamp if timestamp is not None else time.time())
+        text = str(line or "").strip()
+        if not text:
+            return None
+        parts = text.split()
+        val_tok = parts[-1] if parts else ""
+
+        if "ABS_MT_TRACKING_ID" in text:
+            low_val = val_tok.lower()
+            if low_val in ("ffffffff", "0xffffffff", "-1"):
+                return self._on_touch_up(ts)
+            self._on_touch_down(ts)
+            return None
+
+        if "BTN_TOUCH" in text:
+            up_val = val_tok.upper()
+            if up_val in ("UP", "0", "00000000"):
+                return self._on_touch_up(ts)
+            if up_val in ("DOWN", "1", "00000001"):
+                self._on_touch_down(ts)
+            return None
+
+        if "ABS_MT_POSITION_X" in text:
+            try:
+                raw_x = int(val_tok, 16)
+            except ValueError:
+                return None
+            self._raw_x = raw_x
+            px = self._scale_x(raw_x)
+            self._cur_x = px
+            if self._touch_active and self._start_x is None:
+                self._start_x = px
+            self._update_displacement()
+            return None
+
+        if "ABS_MT_POSITION_Y" in text:
+            try:
+                raw_y = int(val_tok, 16)
+            except ValueError:
+                return None
+            self._raw_y = raw_y
+            py = self._scale_y(raw_y)
+            self._cur_y = py
+            if self._touch_active and self._start_y is None:
+                self._start_y = py
+            self._update_displacement()
+            return None
+
+        if "SYN_REPORT" in text and not self.saw_tracking_events:
+            if self._raw_x is not None and self._raw_y is not None:
+                px = self._scale_x(self._raw_x)
+                py = self._scale_y(self._raw_y)
+                self._raw_x = None
+                self._raw_y = None
+                if (ts - self._last_fallback_tap_ts) >= self.fallback_min_interval:
+                    self._last_fallback_tap_ts = ts
+                    return px, py, ts
+        return None
+
+
 def classify_human_tap_action(
     items: list[tuple[str, int, int]],
     px: int,
     py: int,
     width: int,
     height: int,
-) -> tuple[str, str, str] | None:
-    """Maps a human tap's OCR context to (canonical_action, target, decision_type)."""
+    *,
+    include_whitelist_flag: bool = False,
+) -> tuple[str, str, str] | tuple[str, str, str, bool] | None:
+    """
+    Maps a human tap's OCR context to (canonical_action, target, decision_type),
+    or (canonical_action, target, decision_type, is_whitelisted) when include_whitelist_flag=True.
+    """
     if not items:
         return None
     x_tol_btn = int(0.073 * width)
@@ -81,34 +366,56 @@ def classify_human_tap_action(
         for t, cx, cy in items
     )
     if tapped_upgrade:
-        candidates: list[tuple[int, str]] = []
+        candidates: list[tuple[int, str, bool]] = []
         for t, cx, cy in items:
             if cx < x_col_max and abs(cy - py) < y_tol_row:
-                b_name = normalize_extra_building_name(t) or normalize_building_name(t)
-                if b_name:
-                    candidates.append((abs(cy - py), b_name))
+                extra = normalize_extra_building_name(t)
+                if extra:
+                    candidates.append((abs(cy - py), extra, False))
+                    continue
+                canonical = normalize_building_name(t)
+                if canonical:
+                    candidates.append((abs(cy - py), canonical, True))
         if candidates:
             candidates.sort(key=lambda it: it[0])
-            b_name = candidates[0][1]
+            _, b_name, is_whitelisted = candidates[0]
+            if include_whitelist_flag:
+                return f"upgrade:{b_name}", b_name, "builders", is_whitelisted
             return f"upgrade:{b_name}", b_name, "builders"
 
     nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
     max_dist = int(0.08 * width)
     if nearest and (abs(nearest[0][1] - px) + abs(nearest[0][2] - py)) < max_dist:
         canonical_task = normalize_task_name(nearest[0][0])
-        if canonical_task and canonical_task in CANONICAL_TASK_ACTIONS:
-            act_name, dtype = CANONICAL_TASK_ACTIONS[canonical_task]
+        if canonical_task:
+            act_name, dtype = CANONICAL_TASK_ACTIONS.get(
+                canonical_task, (canonical_task.lower().replace(" ", "_"), "")
+            )
+            if include_whitelist_flag:
+                return act_name, canonical_task, dtype, True
             return act_name, canonical_task, dtype
     return None
 
 
-def _record_human_shadow_telemetry(canonical_action: str, target: str, decision_type: str, px: int, py: int) -> None:
+def _record_human_shadow_telemetry(
+    canonical_action: str,
+    target: str,
+    decision_type: str,
+    px: int,
+    py: int,
+    *,
+    ocr_items: list[tuple[str, int, int]] | None = None,
+    tap_ts: float | None = None,
+    db_path: str | None = None,
+) -> None:
     try:
         res = record_human_action_and_compare(
             canonical_action,
             target=target,
             decision_type=decision_type,
             params={"x": px, "y": py},
+            db_path=db_path,
+            timestamp=tap_ts,
         )
         if res.get("match") is not None:
             logger.info(
@@ -116,6 +423,19 @@ def _record_human_shadow_telemetry(canonical_action: str, target: str, decision_
             )
     except Exception as exc:
         logger.debug(f"[SHADOW] Failed to record human action: {exc}")
+
+    try:
+        pat_res = record_learned_pattern(
+            canonical_action,
+            target=target,
+            ocr_items=ocr_items,
+            timestamp=tap_ts,
+            db_path=db_path,
+        )
+        for line in pat_res.get("announcements") or []:
+            _emit_diary_or_log(line, now=tap_ts)
+    except Exception as exc:
+        logger.debug(f"[PATTERN] Failed to update learned pattern tables: {exc}")
 
 
 def run_shadow_prediction_tick(
@@ -187,118 +507,181 @@ def get_screen_and_touch_bounds(device):
     return width, height, max_x, max_y
 
 
-def analyze_human_tap(device, px: int, py: int, width: int, height: int) -> None:
-    if GAME_PACKAGE not in device.shell("dumpsys window | grep mCurrentFocus"):
-        return
+def _select_screen_for_tap(
+    device: Any,
+    tap_ts: float | None = None,
+    frame_buffer: PreTapFrameBuffer | None = None,
+    pre_tap_frame: Any = None,
+) -> Any | None:
+    """
+    Returns the newest buffered pre-tap frame strictly before `tap_ts`, or falls back
+    to capturing a live screenshot from `device` if no earlier frame exists.
+    """
+    if pre_tap_frame is not None:
+        return pre_tap_frame
+
+    buf = frame_buffer if frame_buffer is not None else _FRAME_BUFFER
+    if tap_ts is not None and buf is not None:
+        buffered = buf.get_frame_before(tap_ts)
+        if buffered is not None:
+            return buffered
+
+    if device is None:
+        return None
+    if GAME_PACKAGE not in str(device.shell("dumpsys window | grep mCurrentFocus") or ""):
+        return None
 
     raw_png = device.screencap()
+    if not raw_png:
+        return None
     img_array = np.frombuffer(raw_png, np.uint8)
-    screen = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+    return cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+
+
+def analyze_human_tap(
+    device: Any,
+    px: int,
+    py: int,
+    width: int,
+    height: int,
+    *,
+    tap_ts: float | None = None,
+    frame_buffer: PreTapFrameBuffer | None = None,
+    pre_tap_frame: Any = None,
+    db_path: str | None = None,
+) -> tuple[str, str, str, bool] | None:
+    """
+    Analyzes a human tap using the pre-tap frame (falling back to live screencap),
+    classifies it via classify_human_tap_action(), applies existing score rules
+    (+2.5 whitelisted building, +1.0 task), records shadow telemetry and persistent
+    SQLite patterns, and saves automatic local knowledge photos.
+    """
+    screen = _select_screen_for_tap(
+        device,
+        tap_ts=tap_ts,
+        frame_buffer=frame_buffer,
+        pre_tap_frame=pre_tap_frame,
+    )
     if screen is None:
-        return
+        return None
 
     result, _ = _get_ocr()(screen)
     if not result:
-        return
+        return None
 
-    items = []
+    items: list[tuple[str, int, int]] = []
     for box, text, conf in result:
         if float(conf) >= 0.65:
             cx = int(sum(pt[0] for pt in box) / 4)
             cy = int(sum(pt[1] for pt in box) / 4)
             items.append((text.strip(), cx, cy))
 
-    x_tol_btn = int(0.073 * width)
-    y_tol_btn = int(0.056 * height)
-    x_col_max = int(0.47 * width)
-    y_tol_row = int(0.078 * height)
-
-    tapped_upgrade = any(
-        re.search(r"\bupgrade\b", t, re.IGNORECASE)
-        and abs(cx - px) < x_tol_btn
-        and abs(cy - py) < y_tol_btn
-        for t, cx, cy in items
+    classified = classify_human_tap_action(
+        items, px, py, width, height, include_whitelist_flag=True
     )
+    if classified is None:
+        # Even if this tap itself wasn't a direct upgrade/task (e.g. dismissing or tapping 'Go' on a popup),
+        # remember condition/prerequisite/requires popups so the user's next learned action links to them.
+        popup_kind = detect_popup_kind_from_ocr(items)
+        if popup_kind:
+            try:
+                record_pending_popup(popup_kind, timestamp=tap_ts, db_path=db_path)
+            except Exception as exc:
+                logger.debug(f"[PATTERN] Pending popup capture skipped: {exc}")
+        return None
 
-    if tapped_upgrade:
-        candidates = []
-        for t, cx, cy in items:
-            if cx < x_col_max and abs(cy - py) < y_tol_row:
-                extra = normalize_extra_building_name(t)
-                if extra:
-                    candidates.append((abs(cy - py), extra, False))
-                    continue
-                canonical = normalize_building_name(t)
-                if canonical:
-                    candidates.append((abs(cy - py), canonical, True))
+    canonical_action, target_name, decision_type, is_whitelisted = classified  # type: ignore[misc]
 
-        if candidates:
-            candidates.sort(key=lambda x: x[0])
-            _, building_name, is_whitelisted = candidates[0]
-            updated = save_brain(
-                building_deltas={building_name: 2.5} if is_whitelisted else None,
-                learned_events_append=[
-                    {"name": building_name, "kind": "building", "note": "Learned from your play (+2.5)"}
-                ],
-            )
-            if is_whitelisted:
-                new_score = updated["building_scores"].get(building_name, 0.0)
-                logger.info(f"[LEARNED BUILDING] '{building_name}' -> Priority: {new_score}")
-            else:
-                logger.info(f"[LEARNED BUILDING] Distinct building '{building_name}' recorded.")
-            _record_human_shadow_telemetry(f"upgrade:{building_name}", building_name, "builders", px, py)
-            capture_learned_knowledge_async(
-                screen,
-                label=building_name,
-                kind="building",
-                reason="learned-building",
-                note="Learned from your play (+2.5)",
-                source="teach_agent",
-                tap_point=(px, py),
-                ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
-                save_crop=True,
-                use_vision=False,
-            )
-            return
+    if canonical_action.startswith("upgrade:"):
+        updated = save_brain(
+            building_deltas={target_name: 2.5} if is_whitelisted else None,
+            learned_events_append=[
+                {"name": target_name, "kind": "building", "note": "Learned from your play (+2.5)"}
+            ],
+        )
+        if is_whitelisted:
+            new_score = updated["building_scores"].get(target_name, 0.0)
+            logger.info(f"[LEARNED BUILDING] '{target_name}' -> Priority: {new_score}")
+        else:
+            logger.info(f"[LEARNED BUILDING] Distinct building '{target_name}' recorded.")
+        _record_human_shadow_telemetry(
+            canonical_action,
+            target_name,
+            decision_type,
+            px,
+            py,
+            ocr_items=items,
+            tap_ts=tap_ts,
+            db_path=db_path,
+        )
+        _emit_diary_or_log(f"Learner learned building from user: {target_name}", now=tap_ts)
+        capture_learned_knowledge_async(
+            screen,
+            label=target_name,
+            kind="building",
+            reason="learned-building",
+            note="Learned from your play (+2.5)",
+            source="teach_agent",
+            tap_point=(px, py),
+            ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
+            save_crop=True,
+            use_vision=False,
+        )
+        return canonical_action, target_name, decision_type, is_whitelisted
 
-    nearest = sorted(items, key=lambda it: abs(it[1] - px) + abs(it[2] - py))
-    max_dist = int(0.08 * width)
-    if nearest and (abs(nearest[0][1] - px) + abs(nearest[0][2] - py)) < max_dist:
-        canonical_task = normalize_task_name(nearest[0][0])
-        if canonical_task:
-            updated = save_brain(
-                task_deltas={canonical_task: 1.0},
-                learned_events_append=[
-                    {"name": canonical_task, "kind": "task", "note": "Learned from your play (+1.0)"}
-                ],
-            )
-            new_score = updated["task_scores"].get(canonical_task, 0.0)
-            logger.info(f"[LEARNED TASK] '{canonical_task}' at ({px}, {py}) -> Score: {new_score}")
-            mapped = classify_human_tap_action(items, px, py, width, height)
-            if mapped:
-                act_name, tgt_name, dtype = mapped
-            else:
-                act_name, dtype = CANONICAL_TASK_ACTIONS.get(canonical_task, (canonical_task.lower().replace(" ", "_"), ""))
-                tgt_name = canonical_task
-            _record_human_shadow_telemetry(act_name, tgt_name, dtype, px, py)
-            capture_learned_knowledge_async(
-                screen,
-                label=canonical_task,
-                kind="task",
-                reason="learned-button",
-                note="Learned from your play (+1.0)",
-                source="teach_agent",
-                tap_point=(px, py),
-                ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
-                save_crop=True,
-                use_vision=False,
-            )
+    updated = save_brain(
+        task_deltas={target_name: 1.0},
+        learned_events_append=[
+            {"name": target_name, "kind": "task", "note": "Learned from your play (+1.0)"}
+        ],
+    )
+    new_score = updated["task_scores"].get(target_name, 0.0)
+    logger.info(f"[LEARNED TASK] '{target_name}' at ({px}, {py}) -> Score: {new_score}")
+    _record_human_shadow_telemetry(
+        canonical_action,
+        target_name,
+        decision_type,
+        px,
+        py,
+        ocr_items=items,
+        tap_ts=tap_ts,
+        db_path=db_path,
+    )
+    _emit_diary_or_log(f"Learner learned task from user: {target_name}", now=tap_ts)
+    capture_learned_knowledge_async(
+        screen,
+        label=target_name,
+        kind="task",
+        reason="learned-button",
+        note="Learned from your play (+1.0)",
+        source="teach_agent",
+        tap_point=(px, py),
+        ocr_items=[(t, t, cx, cy) for t, cx, cy in items],
+        save_crop=True,
+        use_vision=False,
+    )
+    return canonical_action, target_name, decision_type, is_whitelisted
+
+
+def _frame_buffer_worker() -> None:
+    """Continuously maintains the rolling 4-frame pre-tap buffer while the game is foreground."""
+    while True:
+        with _ACTIVE_DEVICE_LOCK:
+            dev = _ACTIVE_DEVICE
+        if dev is not None:
+            _FRAME_BUFFER.capture_once(dev)
+        time.sleep(_FRAME_BUFFER.interval_sec)
 
 
 def _tap_worker() -> None:
     global _LAST_TOUCH_ACTIVITY_TS
     while True:
-        device, px, py, width, height = tap_queue.get()
+        item = tap_queue.get()
+        if len(item) >= 6:
+            device, px, py, width, height, tap_ts = item[:6]
+        else:
+            device, px, py, width, height = item[:5]
+            tap_ts = time.time()
         _LAST_TOUCH_ACTIVITY_TS = time.time()
         try:
             from reliability import resolve_operation_mode
@@ -309,7 +692,7 @@ def _tap_worker() -> None:
         except Exception:
             pass
         try:
-            analyze_human_tap(device, px, py, width, height)
+            analyze_human_tap(device, px, py, width, height, tap_ts=tap_ts, frame_buffer=_FRAME_BUFFER)
         except Exception as e:
             logger.error(f"Tap analysis error: {e}")
         finally:
@@ -317,7 +700,16 @@ def _tap_worker() -> None:
 
 
 def _shadow_prediction_worker() -> None:
+    global _CURRENT_DIARY_DATE
     while True:
+        try:
+            today_str = date_str_for()
+            if today_str != _CURRENT_DIARY_DATE:
+                if callable(append_diary_summary):
+                    append_diary_summary(date_str=_CURRENT_DIARY_DATE, reason="Midnight rollover")
+                _CURRENT_DIARY_DATE = today_str
+        except Exception as e:
+            logger.debug(f"[DIARY] Midnight summary skipped: {e}")
         try:
             run_shadow_prediction_tick()
         except Exception as e:
@@ -328,58 +720,67 @@ def _shadow_prediction_worker() -> None:
 if __name__ == "__main__":
     enforce_single_instance(PID_LOCK_FILE)
     check_photos_folder_size_warning(logger)
+    _CURRENT_DIARY_DATE = date_str_for()
+    _emit_diary_or_log("Learner started")
     _get_ocr()
     brain = load_brain()
     logger.info(
         f"Brain loaded ({len(brain.get('building_scores', {}))} buildings, "
         f"{len(brain.get('task_scores', {}))} tasks, {len(brain.get('learned_events', []))} learned events)."
     )
+    threading.Thread(target=_frame_buffer_worker, daemon=True).start()
     threading.Thread(target=_tap_worker, daemon=True).start()
     threading.Thread(target=_shadow_prediction_worker, daemon=True).start()
     logger.info("Background Auto-Learner started. Waiting for Infinity Kingdom...")
 
-    while True:
-        try:
-            device = wait_for_game()
-            width, height, max_x, max_y = get_screen_and_touch_bounds(device)
-            logger.info(f"Attached to {device.serial} ({width}x{height}). Watching gameplay silently...")
+    try:
+        while True:
+            try:
+                device = wait_for_game()
+                width, height, max_x, max_y = get_screen_and_touch_bounds(device)
+                with _ACTIVE_DEVICE_LOCK:
+                    _ACTIVE_DEVICE = device
+                _FRAME_BUFFER.clear()
+                logger.info(f"Attached to {device.serial} ({width}x{height}). Watching gameplay silently...")
 
-            raw_x = None
-            raw_y = None
-            last_tap_time = 0.0
-            buffer = ""
+                touch_parser = TouchStreamParser(width, height, max_x, max_y)
 
-            def handle_touch_stream(connection):
-                global raw_x, raw_y, last_tap_time, buffer
-                try:
-                    while True:
-                        data = connection.read(1024)
-                        if not data:
-                            break
-                        buffer += data.decode("utf-8", errors="ignore")
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            if "ABS_MT_POSITION_X" in line:
-                                raw_x = int(line.split()[-1], 16)
-                            elif "ABS_MT_POSITION_Y" in line:
-                                raw_y = int(line.split()[-1], 16)
-                            elif "SYN_REPORT" in line and raw_x is not None and raw_y is not None:
-                                now = time.time()
-                                if now - last_tap_time >= 1.5:
-                                    last_tap_time = now
-                                    px = int((raw_x / max_x) * width)
-                                    py = int((raw_y / max_y) * height)
+                def handle_touch_stream(connection):
+                    stream_buf = ""
+                    try:
+                        while True:
+                            data = connection.read(1024)
+                            if not data:
+                                break
+                            stream_buf += data.decode("utf-8", errors="ignore")
+                            while "\n" in stream_buf:
+                                line, stream_buf = stream_buf.split("\n", 1)
+                                tap_evt = touch_parser.feed_line(line)
+                                if tap_evt is not None:
+                                    px, py, tap_ts = tap_evt
                                     try:
-                                        tap_queue.put_nowait((device, px, py, width, height))
+                                        tap_queue.put_nowait((device, px, py, width, height, tap_ts))
                                     except queue.Full:
                                         pass
-                                raw_x, raw_y = None, None
-                finally:
-                    connection.close()
+                    finally:
+                        connection.close()
 
-            device.shell("getevent -l", handler=handle_touch_stream)
-            logger.info("Disconnected from BlueStacks/game. Waiting for next session...")
-            time.sleep(5)
-        except Exception as e:
-            logger.error(f"Auto-learner error: {e}")
-            time.sleep(10)
+                device.shell("getevent -l", handler=handle_touch_stream)
+                with _ACTIVE_DEVICE_LOCK:
+                    _ACTIVE_DEVICE = None
+                logger.info("Disconnected from BlueStacks/game. Waiting for next session...")
+                time.sleep(5)
+            except KeyboardInterrupt:
+                logger.info("Auto-learner stopped by user.")
+                break
+            except Exception as e:
+                with _ACTIVE_DEVICE_LOCK:
+                    _ACTIVE_DEVICE = None
+                logger.error(f"Auto-learner error: {e}")
+                time.sleep(10)
+    finally:
+        with _ACTIVE_DEVICE_LOCK:
+            _ACTIVE_DEVICE = None
+        _emit_diary_or_log("Learner stopped")
+        if callable(append_diary_summary):
+            append_diary_summary(date_str=_CURRENT_DIARY_DATE, reason="Learner stopped")
