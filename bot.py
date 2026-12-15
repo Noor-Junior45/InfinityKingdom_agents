@@ -85,6 +85,7 @@ DEBUG_DIR = os.path.join(DATA_DIR, "debug_captures")
 MAX_DEBUG_CAPTURES = 20
 DECAY_INTERVAL_CYCLES = 25
 BLOCKED_COOLDOWN_SECONDS = 30 * 60
+CLOSE_BUTTON_TEMPLATES: tuple[str, ...] = ("templates/close_btn.png", "templates/close_btn_blue.png")
 MAX_PATTERN_TIEBREAKER_BONUS = 0.5
 HUMAN_PAUSE_WINDOW_SECONDS = 60.0
 HUMAN_HEARTBEAT_MAX_AGE_SECONDS = 30.0
@@ -1127,24 +1128,26 @@ class IKAutomationAgent:
     ) -> bool:
         if screen is None:
             return False
-        template = self._get_template(template_path)
-        if template is None:
-            return False
-        if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
-            logger.warning(f"Skipping {template_path}: template larger than screen frame.")
-            return False
+        candidates = CLOSE_BUTTON_TEMPLATES if template_path == "templates/close_btn.png" else (template_path,)
+        for cand_path in candidates:
+            template = self._get_template(cand_path)
+            if template is None:
+                continue
+            if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
+                logger.warning(f"Skipping {cand_path}: template larger than screen frame.")
+                continue
 
-        res = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            res = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
 
-        if max_val >= threshold:
-            self.any_template_matched_this_cycle = True
-            h, w = template.shape[:2]
-            cx = max_loc[0] + w // 2
-            cy = max_loc[1] + h // 2
-            self.tap_point(cx, cy)
-            logger.info(f"Tapped {template_path} at ({cx}, {cy}) [conf: {max_val:.2f}]")
-            return True
+            if max_val >= threshold:
+                self.any_template_matched_this_cycle = True
+                h, w = template.shape[:2]
+                cx = max_loc[0] + w // 2
+                cy = max_loc[1] + h // 2
+                self.tap_point(cx, cy)
+                logger.info(f"Tapped {cand_path} at ({cx}, {cy}) [conf: {max_val:.2f}]")
+                return True
         return False
 
     def find_all_matches(
@@ -1152,31 +1155,42 @@ class IKAutomationAgent:
     ) -> list[tuple[int, int]]:
         if screen is None:
             return []
-        template = self._get_template(template_path)
-        if template is None:
-            return []
-        if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
-            logger.warning(f"Skipping {template_path}: template larger than screen frame.")
-            return []
+        candidates = CLOSE_BUTTON_TEMPLATES if template_path == "templates/close_btn.png" else (template_path,)
+        for cand_path in candidates:
+            template = self._get_template(cand_path)
+            if template is None:
+                continue
+            if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
+                logger.warning(f"Skipping {cand_path}: template larger than screen frame.")
+                continue
 
-        res = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
-        loc = np.where(res >= threshold)
-        h, w = template.shape[:2]
+            res = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
+            loc = np.where(res >= threshold)
+            h, w = template.shape[:2]
 
-        points: list[tuple[int, int]] = []
-        for pt in zip(*loc[::-1]):
-            cx = pt[0] + w // 2
-            cy = pt[1] + h // 2
-            if not any(abs(cx - px) < 25 and abs(cy - py) < 25 for px, py in points):
-                points.append((cx, cy))
+            points: list[tuple[int, int]] = []
+            for pt in zip(*loc[::-1]):
+                cx = pt[0] + w // 2
+                cy = pt[1] + h // 2
+                if not any(abs(cx - px) < 25 and abs(cy - py) < 25 for px, py in points):
+                    points.append((cx, cy))
 
-        if points:
-            self.any_template_matched_this_cycle = True
-            matched_map = getattr(self, "_cycle_matched_templates", None)
-            if isinstance(matched_map, dict):
-                matched_map[template_path] = list(points)
-        points.sort(key=lambda p: p[1])
-        return points
+            if points:
+                self.any_template_matched_this_cycle = True
+                matched_map = getattr(self, "_cycle_matched_templates", None)
+                if isinstance(matched_map, dict):
+                    matched_map[cand_path] = list(points)
+                points.sort(key=lambda p: p[1])
+                return points
+        return []
+
+    def tap_any_close_button(self, screen: np.ndarray | None) -> bool:
+        """Tries all known close [X] button templates (classic close_btn + blue ribbon banner)."""
+        return self.find_and_tap(screen, "templates/close_btn.png")
+
+    def has_any_close_button(self, screen: np.ndarray | None) -> bool:
+        """Returns True if any known close [X] button template is detected on screen."""
+        return len(self.find_all_matches(screen, "templates/close_btn.png")) > 0
 
     def tap_text_ocr(
         self,

@@ -4345,6 +4345,7 @@ class TestNewFeaturesAndTemplates(unittest.TestCase):
             "alliance_help.png",
             "missions_icon.png",
             "close_btn.png",
+            "close_btn_blue.png",
             "tab_activity_gifts.png",
             "tab_golden_gifts.png",
             "claim_btn.png",
@@ -6077,6 +6078,38 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
                 self.assertIsNone(app.get_running_learner_pid(pid_file))
                 self.assertFalse(dash._sync_learner_button_state())
                 self.assertEqual(dash.btn_learner.text, "👁  Start Learner")
+
+
+    def test_close_btn_blue_template_matches_and_dismisses_popup(self):
+        import cv2
+        import numpy as _np
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            tpl_path = os.path.join(app.BASE_DIR, "templates", "close_btn_blue.png")
+            self.assertTrue(os.path.exists(tpl_path))
+            tpl = cv2.imread(tpl_path)
+            self.assertIsNotNone(tpl)
+
+            # Build synthetic 1920x1080 screen containing close_btn_blue in top-right popup corner
+            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
+            th, tw = tpl.shape[:2]
+            frame[70:70 + th, 1532:1532 + tw] = tpl
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.template_cache = {}
+            agent._last_ocr_items = []
+            agent.device = mock.MagicMock()
+
+            with mock.patch.object(bot, "check_human_takeover"), mock.patch.object(
+                bot, "record_bot_tap"
+            ), mock.patch("time.sleep"):
+                self.assertTrue(agent.has_any_close_button(frame))
+                tapped = agent.find_and_tap(frame, "templates/close_btn.png")
+            self.assertTrue(tapped)
+            agent.device.shell.assert_called_once()
 
 
 if __name__ == "__main__":
