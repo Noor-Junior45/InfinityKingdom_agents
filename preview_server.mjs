@@ -11,6 +11,69 @@ const HOST = "0.0.0.0";
 
 const PREVIEW_HTML_PATH = path.join(__dirname, "preview.html");
 const DEFAULT_BRAIN_PATH = path.join(__dirname, "agent_brain.default.json");
+const LOGS_DIR_PATH = path.join(__dirname, "logs");
+
+function locateLogFile() {
+  const now = new Date();
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  const todayStamp = `${yyyy}-${mm}-${dd}`;
+  const defaultName = `debug-${todayStamp}.log`;
+  const candidates = [
+    path.join(LOGS_DIR_PATH, defaultName),
+    path.join(LOGS_DIR_PATH, `${todayStamp}.log`),
+  ];
+
+  let chosen = null;
+  for (const cand of candidates) {
+    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+      chosen = cand;
+      break;
+    }
+  }
+
+  if (!chosen && fs.existsSync(LOGS_DIR_PATH)) {
+    try {
+      const files = fs
+        .readdirSync(LOGS_DIR_PATH)
+        .filter((name) => name.toLowerCase().endsWith(".log"))
+        .map((name) => {
+          const full = path.join(LOGS_DIR_PATH, name);
+          return { full, mtime: fs.statSync(full).mtimeMs };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+      if (files.length > 0) {
+        chosen = files[0].full;
+      }
+    } catch {
+      // Ignore directory listing errors
+    }
+  }
+
+  if (!chosen) {
+    return {
+      path: path.join(LOGS_DIR_PATH, defaultName),
+      filename: defaultName,
+      exists: false,
+      content: "",
+    };
+  }
+
+  let content = "";
+  try {
+    const raw = fs.readFileSync(chosen, "utf-8");
+    content = raw.length > 65536 ? raw.slice(-65536) : raw;
+  } catch {
+    content = "";
+  }
+  return {
+    path: chosen,
+    filename: path.basename(chosen),
+    exists: true,
+    content,
+  };
+}
 
 function readDefaultBrain() {
   try {
@@ -108,6 +171,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && url.pathname === "/api/ollama") {
     const status = await inspectLocalOllama();
     return sendJson(res, 200, status);
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/log-file") {
+    return sendJson(res, 200, locateLogFile());
   }
 
   if (req.method === "GET" && url.pathname === "/assets/ik_agent.png") {

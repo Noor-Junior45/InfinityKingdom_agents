@@ -5955,8 +5955,133 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
         missing_from_bat = sorted(required_modules - bat_copied)
         self.assertEqual(missing_from_bat, [], f"Missing from build_desktop_exe.bat: {missing_from_bat}")
 
+    def test_footer_open_log_button_locates_and_opens_log_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Creates today's debug log when logs folder is empty
+            created = app.resolve_log_file_path(data_dir=tmpdir)
+            self.assertTrue(os.path.isfile(created))
+            self.assertTrue(os.path.basename(created).startswith("debug-"))
+
+            # 2. Windows uses startfile, falling back to explorer /select,<path>
+            opened_win: list[str] = []
+            ok_win, detail_win = app.open_log_file_on_system(
+                created, platform_name="win32", startfile_fn=lambda p: opened_win.append(p)
+            )
+            self.assertTrue(ok_win)
+            self.assertEqual(opened_win, [os.path.abspath(created)])
+            self.assertEqual(detail_win, os.path.abspath(created))
+
+            popen_calls: list[list[str]] = []
+            ok_fb, _ = app.open_log_file_on_system(
+                created,
+                platform_name="win32",
+                startfile_fn=lambda _p: (_ for _ in ()).throw(OSError("no association")),
+                popen_fn=lambda cmd: popen_calls.append(cmd),
+            )
+            self.assertTrue(ok_fb)
+            self.assertEqual(popen_calls[-1], ["explorer", f"/select,{os.path.abspath(created)}"])
+
+            # 3. macOS and Linux openers
+            ok_mac, _ = app.open_log_file_on_system(
+                created, platform_name="darwin", popen_fn=lambda cmd: popen_calls.append(cmd)
+            )
+            self.assertTrue(ok_mac)
+            self.assertEqual(popen_calls[-1], ["open", os.path.abspath(created)])
+
+            ok_lin, _ = app.open_log_file_on_system(
+                created, platform_name="linux", popen_fn=lambda cmd: popen_calls.append(cmd)
+            )
+            self.assertTrue(ok_lin)
+            self.assertEqual(popen_calls[-1], ["xdg-open", os.path.abspath(created)])
+
+        # 4. Preview HTML stays 1:1 synced with footer Log button
+        preview_path = os.path.join(app.BASE_DIR, "preview.html")
+        with open(preview_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('id="btnOpenLog"', html)
+        self.assertIn("btn-footer-log", html)
+        self.assertIn('class="footer-tip"', html)
+
+    def test_adb_log_sync_and_continuous_learner_button_sync(self):
+        # 1. Line-by-line ADB connected detection handles exact "[ADB] already connected to 127.0.0.1:5555"
+        self.assertTrue(
+            app.IKAgentDashboard._is_adb_connected_message("[ADB] already connected to 127.0.0.1:5555")
+        )
+        self.assertTrue(
+            app.IKAgentDashboard._is_adb_connected_message(
+                "* daemon warning: error code ignored\nalready connected to 127.0.0.1:5555"
+            )
+        )
+        self.assertFalse(
+            app.IKAgentDashboard._is_adb_connected_message("[ADB] cannot connect to 127.0.0.1:5555: refused")
+        )
+        self.assertTrue(
+            app.IKAgentDashboard._is_adb_disconnected_message("[ADB] cannot connect to 127.0.0.1:5555: refused")
+        )
+
+        class _FakeBtn:
+            def __init__(self, text=""):
+                self.text = text
+                self.palette = None
+
+            def configure(self, **kw):
+                if "text" in kw:
+                    self.text = kw["text"]
+
+            def cget(self, key):
+                return self.text if key == "text" else ""
+
+            def set_palette(self, *args, **kwargs):
+                self.palette = (args, kwargs)
+
+        # 2. Appending "[ADB] already connected to 127.0.0.1:5555" in Live Logs flips ADB button green
+        import collections as _col
+
+        dash = app.IKAgentDashboard.__new__(app.IKAgentDashboard)
+        dash.btn_connect_adb = _FakeBtn("Connect BlueStacks ADB")
+        dash.btn_learner = _FakeBtn("👁  Start Learner")
+        dash.teach_proc = None
+        dash._learner_started_by_bot = False
+        dash._active_log_source = "all"
+        dash._active_log_level = "all"
+        dash._log_buffers = {"all": _col.deque(maxlen=50), "bot": _col.deque(maxlen=50), "learner": _col.deque(maxlen=50)}
+        dash._insert_log_entries = lambda _entries: None
+
+        dash.append_log("2026-12-15 07:20:00 [ADB] already connected to 127.0.0.1:5555", source="bot")
+        self.assertEqual(dash.btn_connect_adb.text, "✓  ADB Connected")
+        self.assertEqual(dash.btn_connect_adb.palette[1]["fg"], "#4ADE80")
+
+        dash.append_log("2026-12-15 07:20:05 [WATCHDOG] ADB disconnected", source="bot")
+        self.assertEqual(dash.btn_connect_adb.text, "Connect BlueStacks ADB")
+
+        # 3. Continuous Learner button sync detects running teach_agent.pid AND exited learner
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "teach_agent.pid")
+            with open(pid_file, "w", encoding="utf-8") as fh:
+                fh.write("999999")
+            dash._teach_pid_file = pid_file
+
+            with mock.patch.object(app, "_pid_is_alive", return_value=True):
+                self.assertEqual(app.get_running_learner_pid(pid_file), 999999)
+                self.assertTrue(dash._sync_learner_button_state())
+                self.assertEqual(dash.btn_learner.text, "■  Stop Learner")
+
+                # Clicking toggle_learner stops the external PID learner and resets button to Start Learner
+                with mock.patch.object(app, "terminate_learner_pid", return_value=True) as mock_term:
+                    dash._record_stop_diary_summary = lambda _lbl: None
+                    dash.toggle_learner()
+                    mock_term.assert_called_once_with(999999, pid_file)
+                self.assertEqual(dash.btn_learner.text, "👁  Start Learner")
+
+            with mock.patch.object(app, "_pid_is_alive", return_value=False):
+                self.assertIsNone(app.get_running_learner_pid(pid_file))
+                self.assertFalse(dash._sync_learner_button_state())
+                self.assertEqual(dash.btn_learner.text, "👁  Start Learner")
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
 
 

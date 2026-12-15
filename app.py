@@ -94,8 +94,176 @@ def get_current_debug_log_path(data_dir: str | None = None, now: Any = None) -> 
         return os.path.join(base, "logs", f"debug-{stamp}.log")
 
 
+def resolve_log_file_path(data_dir: str | None = None, now: Any = None) -> str:
+    """Locates the active daily log file on disk (creating an empty today debug log if none exists)."""
+    base = data_dir if data_dir is not None else DATA_DIR
+    debug_path = get_current_debug_log_path(data_dir=base, now=now)
+    logs_dir = os.path.dirname(debug_path)
+    os.makedirs(logs_dir, exist_ok=True)
+    if os.path.isfile(debug_path):
+        return debug_path
+
+    try:
+        import data_store as _ds  # type: ignore
+
+        diary_path = _ds.get_diary_log_path(now=now, data_dir=base)
+    except Exception:
+        diary_path = os.path.join(logs_dir, f"{time.strftime('%Y-%m-%d')}.log")
+    if os.path.isfile(diary_path):
+        return diary_path
+
+    try:
+        candidates = [
+            os.path.join(logs_dir, name)
+            for name in os.listdir(logs_dir)
+            if name.lower().endswith(".log") and os.path.isfile(os.path.join(logs_dir, name))
+        ]
+        if candidates:
+            candidates.sort(key=os.path.getmtime, reverse=True)
+            return candidates[0]
+    except OSError:
+        pass
+
+    try:
+        with open(debug_path, "a", encoding="utf-8"):
+            pass
+    except OSError:
+        return logs_dir
+    return debug_path
+
+
+def open_log_file_on_system(
+    log_path: str | None = None,
+    *,
+    data_dir: str | None = None,
+    platform_name: str | None = None,
+    startfile_fn: Any = None,
+    popen_fn: Any = None,
+) -> tuple[bool, str]:
+    """Locates and opens the log file on the user's computer using the OS file handler."""
+    target = os.path.abspath(log_path) if log_path else os.path.abspath(resolve_log_file_path(data_dir=data_dir))
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
+    opener_popen = popen_fn if popen_fn is not None else subprocess.Popen
+
+    try:
+        if plat.startswith("win") or plat == "nt":
+            sf = startfile_fn if startfile_fn is not None else getattr(os, "startfile", None)
+            if sf is not None:
+                try:
+                    sf(target)
+                    return True, target
+                except OSError:
+                    pass
+            opener_popen(["explorer", f"/select,{target}"])
+            return True, target
+        if plat == "darwin":
+            opener_popen(["open", target])
+            return True, target
+        opener_popen(["xdg-open", target])
+        return True, target
+    except Exception as exc:
+        return False, str(exc)
+
+
 TEACH_LOG = os.path.join(DATA_DIR, "teach_agent.log")
+TEACH_PID_FILE = os.path.join(DATA_DIR, "teach_agent.pid")
 BRAIN_FILE_PATH = os.path.join(DATA_DIR, "agent_brain.json")
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        import psutil  # type: ignore
+
+        if not psutil.pid_exists(pid):
+            return False
+        try:
+            proc = psutil.Process(pid)
+            if proc.status() == psutil.STATUS_ZOMBIE:
+                return False
+        except Exception:
+            pass
+        return True
+    except ImportError:
+        pass
+    if os.name == "nt":
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def get_running_learner_pid(
+    pid_file: str | None = None,
+    *,
+    pid_exists_fn: Any = None,
+) -> int | None:
+    """Returns the live PID from teach_agent.pid if an active Learner process is running."""
+    target = pid_file if pid_file is not None else TEACH_PID_FILE
+    if not target or not os.path.isfile(target):
+        return None
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        pid = int(raw)
+    except (OSError, ValueError):
+        return None
+    if pid <= 0 or pid == os.getpid():
+        return None
+    checker = pid_exists_fn if pid_exists_fn is not None else _pid_is_alive
+    try:
+        return pid if checker(pid) else None
+    except Exception:
+        return None
+
+
+def terminate_learner_pid(pid: int, pid_file: str | None = None) -> bool:
+    """Terminates a background Learner PID cleanly and cleans up its PID file."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    stopped = False
+    try:
+        import psutil  # type: ignore
+
+        proc = psutil.Process(pid)
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+        stopped = True
+    except Exception:
+        try:
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=4,
+                    creationflags=flags,
+                )
+            else:
+                os.kill(pid, 15)
+            stopped = True
+        except Exception:
+            stopped = False
+
+    target = pid_file if pid_file is not None else TEACH_PID_FILE
+    if target and os.path.isfile(target):
+        try:
+            with open(target, "r", encoding="utf-8") as fh:
+                if fh.read().strip() == str(pid):
+                    os.remove(target)
+        except OSError:
+            pass
+    return stopped
 
 MAX_LOG_LINES = 2000
 POLL_INTERVAL_MS = 1500
@@ -2223,6 +2391,7 @@ class IKAgentDashboard:
         self._apply_window_icon()
         self._configure_ttk_styles()
         self._build_ui()
+        self._sync_learner_button_state()
         self._update_vision_summary()
         self._apply_medium_window_geometry()
         self._bind_reactive_traces()
@@ -2903,14 +3072,29 @@ class IKAgentDashboard:
         )
         self.btn_refresh_brain.pack(side=tk.LEFT)
 
+        log_wrap = tk.Frame(footer, bg="#475569", padx=1, pady=1)
+        log_wrap.pack(side=tk.RIGHT)
+        self.btn_open_log = self._make_mini_button(
+            log_wrap,
+            text="Log",
+            command=self.open_log_file_clicked,
+            bg="#252C3B",
+            hover_bg="#333D52",
+            fg="#CBD5E1",
+            font=(self.ui_font, 8, "bold"),
+            padx=self._s(16),
+            pady=0,
+        )
+        self.btn_open_log.pack(side=tk.LEFT)
+
         tk.Label(
             footer,
             text="Tip: Right-drag left or click Progress Log",
             font=(self.ui_font, 8),
             fg=THEME["text_muted"],
             bg=THEME["bg_surface"],
-            anchor="e",
-        ).pack(side=tk.RIGHT)
+            anchor="center",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._s(8))
 
         console_row = tk.Frame(parent, bg=THEME["bg_recessed"])
         console_row.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -3388,11 +3572,16 @@ class IKAgentDashboard:
         unified_buf = self._log_buffers["all"]
         added_visible: list[tuple[str, str]] = []
         show_in_view = self._active_log_source in ("all", source)
+        adb_connected_seen: bool | None = None
         for ln in lines:
             level = classify_log_line(ln)
             entry = (ln, level)
             buf.append(entry)
             unified_buf.append(entry)
+            if self._is_adb_connected_message(ln):
+                adb_connected_seen = True
+            elif self._is_adb_disconnected_message(ln):
+                adb_connected_seen = False
             if show_in_view:
                 if (
                     self._active_log_level == "all"
@@ -3403,6 +3592,8 @@ class IKAgentDashboard:
 
         if show_in_view and added_visible:
             self._insert_log_entries(added_visible)
+        if adb_connected_seen is not None:
+            self._set_adb_button_connected(adb_connected_seen)
 
     def upsert_log_line(self, key: str, msg: str, source: str = "bot") -> None:
         """Updates a single horizontal log line in-place by key so progress bars never stack vertically."""
@@ -3698,16 +3889,62 @@ class IKAgentDashboard:
 
     @staticmethod
     def _is_adb_connected_message(adb_msg: str) -> bool:
-        low = str(adb_msg or "").lower()
-        if any(err in low for err in ("cannot", "unable", "failed", "not found", "timed out", "error", "refused")):
-            return False
-        return "connected to" in low or "already connected" in low
+        err_tokens = (
+            "cannot",
+            "unable",
+            "failed",
+            "not found",
+            "timed out",
+            "error",
+            "refused",
+            "disconnected",
+            "offline",
+            "no active adb",
+        )
+        for raw_line in str(adb_msg or "").splitlines():
+            low = raw_line.strip().lower()
+            if not low:
+                continue
+            if any(err in low for err in err_tokens):
+                continue
+            if "already connected" in low or "connected to" in low or "reconnected adb" in low:
+                return True
+        return False
+
+    @staticmethod
+    def _is_adb_disconnected_message(adb_msg: str) -> bool:
+        disconnect_tokens = (
+            "no active adb",
+            "adb disconnected",
+            "cannot connect",
+            "unable to connect",
+            "failed to connect",
+            "connection refused",
+            "adb not found",
+        )
+        for raw_line in str(adb_msg or "").splitlines():
+            low = raw_line.strip().lower()
+            if not low:
+                continue
+            if any(tok in low for tok in disconnect_tokens):
+                return True
+        return False
 
     def _set_adb_button_connected(self, connected: bool) -> None:
         if not hasattr(self, "btn_connect_adb"):
             return
+        target_text = "✓  ADB Connected" if connected else "Connect BlueStacks ADB"
+        prev = getattr(self, "_adb_connected_state", None)
+        cur_text = None
+        try:
+            cur_text = self.btn_connect_adb.cget("text")
+        except Exception:
+            cur_text = None
+        if prev is connected and cur_text == target_text:
+            return
+        self._adb_connected_state = bool(connected)
         if connected:
-            self.btn_connect_adb.configure(text="✓  ADB Connected")
+            self.btn_connect_adb.configure(text=target_text)
             self.btn_connect_adb.set_palette(
                 bg="#143528",
                 hover_bg="#1A4635",
@@ -3716,7 +3953,7 @@ class IKAgentDashboard:
                 fg="#4ADE80",
             )
         else:
-            self.btn_connect_adb.configure(text="Connect BlueStacks ADB")
+            self.btn_connect_adb.configure(text=target_text)
             self.btn_connect_adb.set_palette(
                 bg=THEME["blue"],
                 hover_bg=THEME["blue_hover"],
@@ -3783,6 +4020,13 @@ class IKAgentDashboard:
         self.stats_sync_var.set("Refreshing...")
         self._request_brain_refresh(force=True)
 
+    def open_log_file_clicked(self) -> None:
+        ok, detail = open_log_file_on_system()
+        if ok:
+            self.append_log(f"[LOGS] Opened log file: {detail}")
+        else:
+            self.append_log(f"[WARNING] Could not open log file: {detail}")
+
     # --- User Actions (ADB, Bot, Learner, Reset Brain) ---
 
     def connect_adb_clicked(self) -> None:
@@ -3830,22 +4074,50 @@ class IKAgentDashboard:
         else:
             self.start_bot()
 
+    def _is_learner_running(self) -> bool:
+        proc = getattr(self, "teach_proc", None)
+        if proc is not None:
+            if proc.poll() is None:
+                return True
+            self.teach_proc = None
+        if getattr(self, "_check_external_learner_pid", True):
+            return get_running_learner_pid(getattr(self, "_teach_pid_file", None)) is not None
+        return False
+
     def _set_learner_button_running(self, running: bool) -> None:
         if not hasattr(self, "btn_learner"):
             return
+        target_text = "■  Stop Learner" if running else "👁  Start Learner"
+        prev = getattr(self, "_learner_btn_running_state", None)
+        cur_text = None
+        try:
+            cur_text = self.btn_learner.cget("text")
+        except Exception:
+            cur_text = getattr(self.btn_learner, "text", None)
+        if prev is running and cur_text == target_text:
+            return
+        self._learner_btn_running_state = bool(running)
         if running:
             self.btn_learner.set_palette(
                 THEME["red"], THEME["red_hover"], THEME["red_press"], THEME["red_border"]
             )
-            self.btn_learner.configure(text="■  Stop Learner")
+            self.btn_learner.configure(text=target_text)
         else:
             self.btn_learner.set_palette(
                 THEME["sky"], THEME["sky_hover"], THEME["sky_press"], THEME["sky_border"]
             )
-            self.btn_learner.configure(text="👁  Start Learner")
+            self.btn_learner.configure(text=target_text)
+
+    def _sync_learner_button_state(self) -> bool:
+        running = self._is_learner_running()
+        if not running:
+            self._learner_started_by_bot = False
+        self._set_learner_button_running(running)
+        return running
 
     def _launch_learner_process(self, *, started_by_bot: bool) -> bool:
-        if self.teach_proc and self.teach_proc.poll() is None:
+        if self._is_learner_running():
+            self._set_learner_button_running(True)
             return True
         py_exe = (
             sys.executable
@@ -3864,6 +4136,7 @@ class IKAgentDashboard:
             self.append_log("[UI] Started Background Gameplay Learner (watching manual play).")
             return True
         except Exception as e:
+            self._sync_learner_button_state()
             self.append_log(f"[ERROR] Failed to start Gameplay Learner: {e}")
             return False
 
@@ -3922,7 +4195,9 @@ class IKAgentDashboard:
                     self._set_bot_button_running(True)
                     self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
                     self.append_log("[UI] Started Autonomous Farming Bot.")
-                    if not (self.teach_proc and self.teach_proc.poll() is None):
+                    if self._is_learner_running():
+                        self._set_learner_button_running(True)
+                    else:
                         self._launch_learner_process(started_by_bot=True)
 
                 self._safe_after(0, on_started)
@@ -3981,6 +4256,11 @@ class IKAgentDashboard:
             except subprocess.TimeoutExpired:
                 self.teach_proc.kill()
         self.teach_proc = None
+        if getattr(self, "_check_external_learner_pid", True):
+            ext_pid = get_running_learner_pid(getattr(self, "_teach_pid_file", None))
+            if ext_pid is not None:
+                if terminate_learner_pid(ext_pid, getattr(self, "_teach_pid_file", None)):
+                    was_running = True
         self._learner_started_by_bot = False
         self._set_learner_button_running(False)
         if was_running or log_message:
@@ -3990,7 +4270,7 @@ class IKAgentDashboard:
         return was_running
 
     def toggle_learner(self) -> None:
-        if self.teach_proc and self.teach_proc.poll() is None:
+        if self._is_learner_running():
             self.stop_learner()
         else:
             self._launch_learner_process(started_by_bot=False)
@@ -4121,10 +4401,7 @@ class IKAgentDashboard:
             self._set_badge("EXITED", THEME["warning"], THEME["warning_soft"])
             self.append_log(f"[WARNING] Farming Bot exited with code {exit_code}.")
 
-        if self.teach_proc and self.teach_proc.poll() is not None:
-            self.teach_proc = None
-            self._learner_started_by_bot = False
-            self._set_learner_button_running(False)
+        self._sync_learner_button_state()
 
         self._safe_after(POLL_INTERVAL_MS, self._poll_status_and_logs)
 

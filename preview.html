@@ -1081,10 +1081,21 @@
       flex-shrink: 0;
     }
 
+    .footer-tip {
+      flex: 1;
+      min-width: 0;
+      text-align: center;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
     .btn-footer-clear,
-    .btn-footer-refresh {
+    .btn-footer-refresh,
+    .btn-footer-log {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 5px;
       height: 20px;
       padding: 0 8px;
@@ -1097,6 +1108,11 @@
       cursor: pointer;
       flex-shrink: 0;
       transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, transform 90ms ease;
+    }
+
+    .btn-footer-refresh,
+    .btn-footer-log {
+      min-width: 72px;
     }
 
     .btn-footer-clear {
@@ -1133,11 +1149,55 @@
       background: rgba(37, 99, 235, 0.28);
     }
 
+    .btn-footer-log {
+      border: 1px solid rgba(148, 163, 184, 0.34);
+      background: rgba(148, 163, 184, 0.14);
+      color: #CBD5E1;
+    }
+
+    .btn-footer-log:hover {
+      background: rgba(148, 163, 184, 0.24);
+      border-color: rgba(203, 213, 225, 0.55);
+      color: #F1F5F9;
+    }
+
+    .btn-footer-log:active {
+      transform: translateY(0.5px);
+      background: rgba(100, 116, 139, 0.32);
+    }
+
     .btn-footer-clear svg,
-    .btn-footer-refresh svg {
+    .btn-footer-refresh svg,
+    .btn-footer-log svg {
       width: 11px;
       height: 11px;
       flex-shrink: 0;
+    }
+
+    .log-file-path {
+      background: var(--bg-recessed);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 11px;
+      color: #CBD5E1;
+      word-break: break-all;
+      margin-bottom: 10px;
+    }
+
+    .log-file-preview {
+      background: var(--bg-recessed);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      max-height: 220px;
+      overflow-y: auto;
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--text-secondary);
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 0 0 14px;
     }
 
     /* Dark Scrollbar */
@@ -1327,7 +1387,16 @@
                     <span>Refresh</span>
                   </button>
                 </div>
-                <span>Tip: Swipe left or click Progress Log to check live timers</span>
+                <span class="footer-tip">Tip: Swipe left or click Progress Log to check live timers</span>
+                <button id="btnOpenLog" type="button" class="btn-footer-log" title="Locate and open log file">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 2.25h5.25L12.5 5.5v8.25a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1V3.25a1 1 0 0 1 1-1z"></path>
+                    <polyline points="9 2.25 9 5.75 12.5 5.75"></polyline>
+                    <line x1="5.5" y1="8.75" x2="10.5" y2="8.75"></line>
+                    <line x1="5.5" y1="11.25" x2="9" y2="11.25"></line>
+                  </svg>
+                  <span>Log</span>
+                </button>
               </div>
             </div>
 
@@ -1366,6 +1435,18 @@
       <div class="modal-actions">
         <button id="btnCancelReset" type="button" class="btn btn-slate btn-sm">Cancel</button>
         <button id="btnConfirmReset" type="button" class="btn btn-red btn-sm">Reset Brain</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Open Log File Modal -->
+  <div id="logFileModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="logFileModalTitle">
+    <div class="modal-dialog" style="width:min(540px, 92vw)">
+      <h3 id="logFileModalTitle" class="modal-title">Log File Location</h3>
+      <div id="logFilePath" class="log-file-path mono"></div>
+      <pre id="logFileContent" class="log-file-preview mono"></pre>
+      <div class="modal-actions">
+        <button id="btnCloseLogModal" type="button" class="btn btn-slate btn-sm">Close</button>
       </div>
     </div>
   </div>
@@ -1529,6 +1610,19 @@
       return "info";
     }
 
+    function isAdbConnectedLogLine(line) {
+      const low = String(line || "").toLowerCase();
+      const errs = ["cannot", "unable", "failed", "not found", "timed out", "error", "refused", "disconnected", "offline", "no active adb"];
+      if (errs.some((e) => low.includes(e))) return false;
+      return low.includes("already connected") || low.includes("connected to") || low.includes("reconnected adb");
+    }
+
+    function isAdbDisconnectedLogLine(line) {
+      const low = String(line || "").toLowerCase();
+      const disc = ["no active adb", "adb disconnected", "cannot connect", "unable to connect", "failed to connect", "connection refused", "adb not found"];
+      return disc.some((d) => low.includes(d));
+    }
+
     function appendLog(line, source = "bot") {
       const formatted = source === "learner" && !line.includes("[LEARNER]")
         ? line.replace(/(\[INFO\]|\[WARNING\]|\[ERROR\])/, "[LEARNER]")
@@ -1537,6 +1631,11 @@
       state.logs.push(entry);
       if (state.logs.length > 2000) state.logs.shift();
       renderLogs();
+      if (isAdbConnectedLogLine(formatted)) {
+        setAdbButtonConnected(true);
+      } else if (isAdbDisconnectedLogLine(formatted)) {
+        setAdbButtonConnected(false);
+      }
     }
 
     function upsertLog(key, line, source = "bot", inlineProgress = false) {
@@ -1976,6 +2075,10 @@
       }
     }
 
+    function syncLearnerButton() {
+      setLearnerButtonRunning(Boolean(state.learnerRunning));
+    }
+
     function startBot() {
       if (state.botRunning) return;
       const [port, valid] = sanitizePort($("adbPortInput").value);
@@ -1987,16 +2090,15 @@
       setBotButtonRunning(true);
       setBadge("FARMING ACTIVE", "status-active");
       appendLog(`${nowStamp()} [UI] Started Autonomous Farming Bot.`, "bot");
-      appendLog(`${nowStamp()} [INFO] Connected to 127.0.0.1:${port} (1920x1080) - Agent Ready.`, "bot");
-      setAdbButtonConnected(true);
+      appendLog(`${nowStamp()} [ADB] already connected to 127.0.0.1:${port}`, "bot");
       if (!state.learnerRunning) {
         state.learnerRunning = true;
         state.learnerStartedByBot = true;
-        setLearnerButtonRunning(true);
         appendLog(`${nowStamp()} [UI] Started Background Gameplay Learner (watching manual play).`, "bot");
       } else {
         state.learnerStartedByBot = false;
       }
+      syncLearnerButton();
 
       state.botTimer = setInterval(() => {
         if (!state.brain) return;
@@ -2102,12 +2204,13 @@
       appendLog(`${nowStamp()} [WARNING] Skipping templates/research_menu.png: template larger than screen frame.`, "bot");
       appendLog(`${nowStamp()} [INFO] --- 5. Checking World Map (Resource Farming & Gnome Hunting) ---`, "bot");
       appendLog(`${nowStamp()} [INFO] [SMART SLEEP] Shortest builder timer: 840s. Sleeping 480s...`, "bot");
-      appendLog(`${nowStamp()} [ADB] Connected to 127.0.0.1:5555 via active ADB daemon (port 5037).`, "bot");
-      setAdbButtonConnected(true);
+      appendLog(`${nowStamp()} [ADB] already connected to 127.0.0.1:5555`, "bot");
       appendLog(`${nowStamp()} [INFO] Background Gameplay Learner idle. Click Start Learner to observe manual taps.`, "learner");
+      syncLearnerButton();
 
       setInterval(() => {
         renderPriorities();
+        syncLearnerButton();
       }, 1000);
     }
 
@@ -2143,6 +2246,37 @@
       renderStats();
       renderPriorities();
       appendLog(`${nowStamp()} [UI] Refreshed live stats, metrics, and timers.`, "bot");
+    });
+
+    async function openLogFileModal() {
+      const today = new Date().toISOString().slice(0, 10);
+      let filePath = `logs/debug-${today}.log`;
+      let content = "";
+      try {
+        const resp = await fetch("/api/log-file", { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.path) filePath = data.path;
+          if (data && typeof data.content === "string" && data.content.trim()) {
+            content = data.content;
+          }
+        }
+      } catch {
+        // Fallback to live log lines in preview mode
+      }
+      if (!content) {
+        content = state.logs.map((e) => e.text).join("\n") || "(Log file is currently empty)";
+      }
+      $("logFilePath").textContent = filePath;
+      $("logFileContent").textContent = content;
+      $("logFileModal").classList.add("open");
+      appendLog(`${nowStamp()} [LOGS] Opened log file: ${filePath}`, "bot");
+    }
+
+    $("btnOpenLog").addEventListener("click", openLogFileModal);
+    $("btnCloseLogModal").addEventListener("click", () => $("logFileModal").classList.remove("open"));
+    $("logFileModal").addEventListener("click", (e) => {
+      if (e.target === $("logFileModal")) $("logFileModal").classList.remove("open");
     });
 
     function setAdbButtonConnected(connected) {
