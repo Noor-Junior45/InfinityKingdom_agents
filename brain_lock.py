@@ -132,12 +132,29 @@ TASK_KEYWORD_ALIASES = {
     "gnomes": "Gnome Hunting",
 }
 
+BUILDING_SYNONYMS = {
+    "lumber mill": "Sawmill",
+    "lumbermill": "Sawmill",
+    "logging camp": "Sawmill",
+    "loggingcamp": "Sawmill",
+    "stone quarry": "Quarry",
+    "stonequarry": "Quarry",
+}
+
 IGNORED_TOKENS = {
     "temporary builders left",
     "temporarybuildersleft",
+    "time needed",
+    "timeneeded",
+    "time required",
+    "timerequired",
     "time",
     "needed",
+    "required",
     "level",
+    "lv",
+    "upgrade now",
+    "upgradenow",
     "upgrade",
     "management",
     "condition",
@@ -241,11 +258,12 @@ def normalize_building_name(raw_text: str) -> str | None:
     if not raw_text:
         return None
 
-    cleaned = re.sub(r"[^a-zA-Z\s]", "", raw_text).strip()
+    stripped_lv = re.sub(r"\blv\.?\s*\d*\b", " ", str(raw_text), flags=re.IGNORECASE)
+    cleaned = re.sub(r"[^a-zA-Z\s]", "", stripped_lv).strip()
     if not cleaned:
         return None
 
-    lowered = cleaned.lower()
+    lowered = re.sub(r"\s+", " ", cleaned.lower()).strip()
     compact = re.sub(r"\s+", "", lowered)
 
     if lowered in IGNORED_TOKENS or compact in IGNORED_TOKENS:
@@ -253,6 +271,11 @@ def normalize_building_name(raw_text: str) -> str | None:
     for ignored in IGNORED_TOKENS:
         if len(ignored) > 5 and ignored in lowered:
             return None
+
+    if lowered in BUILDING_SYNONYMS:
+        return BUILDING_SYNONYMS[lowered]
+    if compact in BUILDING_SYNONYMS:
+        return BUILDING_SYNONYMS[compact]
 
     cutoff = 0.85 if len(compact) < 6 else 0.75
 
@@ -307,13 +330,17 @@ def normalize_extra_building_name(raw_text: str) -> str | None:
     if not raw_text:
         return None
     base = strip_numeric_suffix(raw_text)
+    base = re.sub(r"\blv\.?\s*\d*\b", " ", base, flags=re.IGNORECASE)
     cleaned = re.sub(r"[^a-zA-Z'\s]", "", base).strip()
     if not cleaned:
         return None
-    lowered = cleaned.lower()
+    lowered = re.sub(r"\s+", " ", cleaned.lower()).strip()
     compact = re.sub(r"[\s']+", "", lowered)
     if lowered in IGNORED_TOKENS or compact in IGNORED_TOKENS:
         return None
+    for ignored in IGNORED_TOKENS:
+        if len(ignored) > 5 and ignored in lowered:
+            return None
     cutoff = 0.85 if len(compact) < 6 else 0.75
     extra_map = {b.lower(): b for b in EXTRA_LEARNED_BUILDINGS}
     compact_map = {re.sub(r"[\s']+", "", b.lower()): b for b in EXTRA_LEARNED_BUILDINGS}

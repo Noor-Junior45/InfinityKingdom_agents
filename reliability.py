@@ -26,7 +26,7 @@ DATA_DIR = _DEFAULT_DATA_DIR
 
 _logger = logging.getLogger("IKAgent")
 
-DEFAULT_HOURLY_ACTION_CAP = 240
+DEFAULT_HOURLY_ACTION_CAP = 0
 DEFAULT_MAX_FAILED_RECOVERIES = 5
 DEFAULT_SERVER_RESET_HOUR = 0
 DEFAULT_SERVER_TIMEZONE = "UTC"
@@ -43,7 +43,12 @@ DEFAULT_DAILY_TASKS: tuple[str, ...] = (
     "harbor_and_mail_gifts",
 )
 
-_REMOVED_MODE_KEYS: tuple[str, ...] = ("mode", "auto_restore_mode", "auto_mode_switch")
+_REMOVED_MODE_KEYS: tuple[str, ...] = (
+    "mode",
+    "auto_restore_mode",
+    "auto_mode_switch",
+    "hourly_action_cap",
+)
 
 DEFAULT_RELIABILITY_CONFIG: dict[str, Any] = {
     "bluestacks_path": "",
@@ -67,12 +72,18 @@ DEFAULT_RELIABILITY_CONFIG: dict[str, Any] = {
 _PREMIUM_CURRENCY_PATTERN = re.compile(
     r"\b(?:"
     r"gems?|diamonds?|rub(?:y|ies)|"
-    r"spend\s+gems?|use\s+gems?|buy\s+with\s+gems?|pay\s+with\s+gems?|"
+    r"spend\s+gems?|use\s+gems?(?:\s+to)?|buy\s+with\s+gems?|pay\s+with\s+gems?|"
+    r"replenish\s+(?:with\s+)?gems?|gem\s+replenish|"
     r"speed\s*up\s+with\s+gems?|instant\s+finish|complete\s+now|"
     r"recharge|top\s*up|gem\s+shop|vip\s+shop|purchase\s+gems?|voucher|"
     r"premium\s+currency|buy\s+bundle|starter\s+pack"
     r")\b|"
     r"(?:\$\s*\d+(?:\.\d{2})?)",
+    re.IGNORECASE,
+)
+
+_BUTTON_GEM_PATTERN = re.compile(
+    r"\b(?:upgrade\s+now|speed\s*up\s+now|finish\s+now|instant\s+finish|complete\s+now)\b",
     re.IGNORECASE,
 )
 
@@ -177,11 +188,7 @@ def read_reliability_config(config_path: str | None = None) -> dict[str, Any]:
     cfg["server_timezone"] = sanitize_server_timezone(raw.get("server_timezone", cfg["server_timezone"]))
     cfg["server_reset_hour"] = sanitize_reset_hour(raw.get("server_reset_hour", cfg["server_reset_hour"]))
 
-    try:
-        cap = int(raw.get("hourly_action_cap", DEFAULT_HOURLY_ACTION_CAP))
-        cfg["hourly_action_cap"] = max(1, min(2000, cap))
-    except (TypeError, ValueError):
-        cfg["hourly_action_cap"] = DEFAULT_HOURLY_ACTION_CAP
+    cfg["hourly_action_cap"] = 0
 
     cfg["human_delay_enabled"] = bool(raw.get("human_delay_enabled", True))
     try:
@@ -666,7 +673,7 @@ class DailyScheduler:
         return key
 
 
-# --- 4. Safety Guardrails: Hourly Cap, Human-Like Delays & Hard No-Gems Rule ---
+# --- 4. Safety Guardrails: Unlimited Active Agent, Human-Like Delays & Hard No-Gems Rule ---
 
 
 def is_premium_currency_tap(
@@ -682,7 +689,7 @@ def is_premium_currency_tap(
     """
     for word in target_words or ():
         w_str = str(word or "").strip()
-        if w_str and _PREMIUM_CURRENCY_PATTERN.search(w_str):
+        if w_str and (_PREMIUM_CURRENCY_PATTERN.search(w_str) or _BUTTON_GEM_PATTERN.search(w_str)):
             return True, f"target_word_premium:{w_str}"
 
     if not ocr_items:
@@ -690,11 +697,17 @@ def is_premium_currency_tap(
 
     x_rad = int(0.11 * screen_w)
     y_rad = int(0.08 * screen_h)
+    btn_x_rad = int(0.075 * screen_w)
+    btn_y_rad = int(0.065 * screen_h)
 
     if tap_x is not None and tap_y is not None:
         for clean, raw, cx, cy in ocr_items:
-            if abs(int(cx) - int(tap_x)) <= x_rad and abs(int(cy) - int(tap_y)) <= y_rad:
-                combined = f"{clean} {raw}".strip()
+            dx = abs(int(cx) - int(tap_x))
+            dy = abs(int(cy) - int(tap_y))
+            combined = f"{clean} {raw}".strip()
+            if dx <= btn_x_rad and dy <= btn_y_rad and _BUTTON_GEM_PATTERN.search(combined):
+                return True, f"nearby_gem_button:{raw}"
+            if dx <= x_rad and dy <= y_rad:
                 if _SAFE_NON_GEM_CONTEXT_PATTERN.search(combined):
                     continue
                 if _PREMIUM_CURRENCY_PATTERN.search(combined):
@@ -712,8 +725,15 @@ def is_premium_currency_tap(
                 and int(0.25 * screen_h) <= int(cy) <= int(0.85 * screen_h)
             ]
             joined = " | ".join(confirm_texts)
-            if _PREMIUM_CURRENCY_PATTERN.search(joined) and re.search(
-                r"\b(confirm|buy|purchase|spend|speed\s*up|instant)\b", joined, re.IGNORECASE
+            has_gem_modal = bool(
+                _PREMIUM_CURRENCY_PATTERN.search(joined)
+                or _BUTTON_GEM_PATTERN.search(joined)
+                or re.search(r"\b(?:replenish|shortage)\b", joined, re.IGNORECASE)
+            )
+            if has_gem_modal and re.search(
+                r"\b(confirm|buy|purchase|spend|speed\s*up|instant|replenish|use|ok|continue|upgrade\s+now)\b",
+                joined,
+                re.IGNORECASE,
             ):
                 return True, "confirm_dialog_premium_currency"
 
@@ -733,7 +753,7 @@ def detect_logged_out_screen(ocr_items: list[tuple[str, str, int, int]] | None) 
 
 
 class SafetyGuard:
-    """Enforces hourly action cap, randomized human-like delays, and zero gem spending."""
+    """Enforces randomized human-like delays and zero gem spending (hourly action cap removed)."""
 
     def __init__(
         self,
@@ -743,7 +763,7 @@ class SafetyGuard:
         delay_max: float = DEFAULT_HUMAN_DELAY_MAX,
         rng: random.Random | None = None,
     ):
-        self.hourly_action_cap = max(1, int(hourly_action_cap))
+        self.hourly_action_cap = max(0, int(hourly_action_cap))
         self.delay_enabled = bool(delay_enabled)
         self.delay_min = max(0.0, float(delay_min))
         self.delay_max = max(self.delay_min, float(delay_max))
@@ -762,6 +782,8 @@ class SafetyGuard:
 
     def can_perform_action(self, now: float | None = None) -> tuple[bool, int, int]:
         count = self.actions_in_last_hour(now=now)
+        if self.hourly_action_cap <= 0:
+            return True, count, 0
         return (count < self.hourly_action_cap), count, self.hourly_action_cap
 
     def record_action(self, now: float | None = None) -> bool:

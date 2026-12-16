@@ -3158,19 +3158,18 @@ class TestPureHelpers(unittest.TestCase):
                         self.assertNotIn(legacy_key, loaded)
                     self.assertEqual(loaded["server_timezone"], "UTC+2")
                     self.assertEqual(loaded["server_reset_hour"], 4)
-                    self.assertEqual(loaded["hourly_action_cap"], 25)
+                    self.assertEqual(loaded["hourly_action_cap"], 0)
                     self.assertEqual(loaded["max_failed_recoveries"], 3)
 
                     rcfg = rel.read_reliability_config(cfg_path)
                     for legacy_key in ("mode", "auto_restore_mode", "auto_mode_switch"):
                         self.assertNotIn(legacy_key, rcfg)
-                    self.assertEqual(rcfg["hourly_action_cap"], 25)
+                    self.assertEqual(rcfg["hourly_action_cap"], 0)
 
                     rel.update_reliability_config({"hourly_action_cap": 40, "mode": "together"}, cfg_path)
                     with open(cfg_path, "r", encoding="utf-8") as fh:
                         on_disk = json.load(fh)
-                    self.assertEqual(on_disk["hourly_action_cap"], 40)
-                    for legacy_key in ("mode", "auto_restore_mode", "auto_mode_switch"):
+                    for legacy_key in ("mode", "auto_restore_mode", "auto_mode_switch", "hourly_action_cap"):
                         self.assertNotIn(legacy_key, on_disk)
 
     def test_watchdogs_bluestacks_registry_backoff_mocked_adb_and_relaunch(self):
@@ -3344,17 +3343,15 @@ class TestPureHelpers(unittest.TestCase):
                 self.assertTrue(st2["reset_occurred"])
                 self.assertEqual(len(st2["due_tasks"]), len(rel.DEFAULT_DAILY_TASKS))
 
-            # 2. SafetyGuard: hourly cap, human delays, and hard no-gems rule
+            # 2. SafetyGuard: unlimited active agent (hourly cap removed = 0), human delays, and hard no-gems rule
             sleeps: list[float] = []
-            guard = rel.SafetyGuard(hourly_action_cap=2, delay_enabled=True, delay_min=0.4, delay_max=0.9)
-            self.assertTrue(guard.record_action(now=1000.0))
-            self.assertTrue(guard.record_action(now=1010.0))
-            can_3, used_3, cap_3 = guard.can_perform_action(now=1020.0)
-            self.assertFalse(can_3)
-            self.assertEqual((used_3, cap_3), (2, 2))
-            self.assertFalse(guard.record_action(now=1020.0))
-            # After 1 hour expires, capacity frees up
-            self.assertTrue(guard.record_action(now=4601.0))
+            guard = rel.SafetyGuard(delay_enabled=True, delay_min=0.4, delay_max=0.9)
+            self.assertEqual(guard.hourly_action_cap, 0)
+            for idx in range(300):
+                self.assertTrue(guard.record_action(now=1000.0 + idx))
+            can_next, used_cnt, cap_limit = guard.can_perform_action(now=1400.0)
+            self.assertTrue(can_next)
+            self.assertEqual((used_cnt, cap_limit), (300, 0))
 
             d_val = guard.human_delay(sleep_fn=sleeps.append)
             self.assertTrue(0.4 <= d_val <= 0.9)
@@ -6192,7 +6189,7 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
                     self.assertIn("input keyevent 4", shell_cmds)
                     self.assertTrue(any(c.startswith("input tap ") for c in shell_cmds))
 
-    def test_hourly_cap_honesty_and_escape_template_bypass(self):
+    def test_hourly_cap_removed_and_hard_no_gems_enforced(self):
         class _FakeMat:
             def __init__(self, h, w):
                 self.shape = (h, w, 3)
@@ -6208,8 +6205,10 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
             agent.template_cache = {}
             agent._last_ocr_items = []
             agent.device = mock.MagicMock()
+            # Even if SafetyGuard were initialized with hourly_action_cap=1 and already full,
+            # bot keeps active agent working without skipping taps or waiting 60s
             agent.safety_guard = rel.SafetyGuard(hourly_action_cap=1, delay_enabled=False)
-            agent.safety_guard.record_action()  # Cap is now full (1/1)
+            agent.safety_guard.record_action()
 
             screen = _FakeMat(200, 200)
             tpl = _FakeMat(20, 20)
@@ -6221,19 +6220,16 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
             ), mock.patch.object(
                 bot.cv2, "minMaxLoc", return_value=(0.0, 0.99, (0, 0), (50, 50)), create=True
             ):
-                # Normal farming tap is blocked and returns False (no false "Tapped" success)
-                self.assertFalse(agent.tap_point(100, 100))
-                self.assertFalse(agent.find_and_tap(screen, "templates/claim_all_btn.png"))
-                self.assertFalse(agent.tap_text_ocr([("Claim", "Claim", 500, 500)], ["Claim"]))
-                agent.device.shell.assert_not_called()
-
-                # Escape template (back_arrow.png) bypasses hourly cap so bot is never trapped in menus
+                self.assertTrue(agent.tap_point(100, 100))
+                self.assertTrue(agent.find_and_tap(screen, "templates/claim_all_btn.png"))
+                self.assertTrue(agent.tap_text_ocr([("Claim", "Claim", 500, 500)], ["Claim"]))
                 self.assertTrue(agent.find_and_tap(screen, "templates/back_arrow.png"))
-                agent.device.shell.assert_called_once()
+                self.assertEqual(agent.device.shell.call_count, 4)
 
                 # Hard no-gems rule is NEVER bypassed even when bypass_cap=True
                 agent._last_ocr_items = [("Spend 100 Gems", "Spend 100 Gems", 500, 500)]
                 self.assertFalse(agent.tap_point(500, 500, bypass_cap=True))
+                self.assertEqual(agent.device.shell.call_count, 4)
 
     def test_city_claims_blocks_repair_help_gates_daily_and_stops_stuck_gift_loop(self):
         extra_mods = self._runtime_stubs()
@@ -6657,13 +6653,20 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
             import planner as pl
             import reliability as rel
 
-            # 1. Default cap 240 & shorter 20s planner timeout
-            self.assertEqual(rel.DEFAULT_HOURLY_ACTION_CAP, 240)
+            # 1. Hourly action cap removed (0 = unlimited even with legacy config) & shorter 20s planner timeout
+            self.assertEqual(rel.DEFAULT_HOURLY_ACTION_CAP, 0)
             self.assertEqual(pl.DEFAULT_PLANNER_TIMEOUT, 20.0)
             with tempfile.TemporaryDirectory() as tmpdir:
                 cfg_path = os.path.join(tmpdir, "launcher_config.json")
-                self.assertEqual(rel.read_reliability_config(cfg_path)["hourly_action_cap"], 240)
-                self.assertEqual(app.load_launcher_config(cfg_path)["hourly_action_cap"], 240)
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    json.dump({"hourly_action_cap": 60}, f)
+                self.assertEqual(rel.read_reliability_config(cfg_path)["hourly_action_cap"], 0)
+                self.assertEqual(app.load_launcher_config(cfg_path)["hourly_action_cap"], 0)
+
+                sync_agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                with mock.patch.object(bot, "read_reliability_config", return_value=rel.read_reliability_config(cfg_path)):
+                    sync_agent._sync_reliability_settings()
+                self.assertEqual(sync_agent.safety_guard.hourly_action_cap, 0)
 
             # 2. Safe __init__ when AdbClient.devices() fails during BlueStacks cold boot
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -6770,6 +6773,435 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
             "grid-column: 2;",
         ):
             self.assertIn(token, preview_src)
+
+    def test_building_management_static_time_needed_and_ocr_buttons_and_synonyms(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+
+            # 1. Synonyms & UI noise rejection obey GEMINI.md Rule #1
+            self.assertEqual(brain_lock.normalize_building_name("Lumber Mill"), "Sawmill")
+            self.assertEqual(brain_lock.normalize_building_name("Lumber Mill Lv.9"), "Sawmill")
+            self.assertEqual(brain_lock.normalize_building_name("Castle Lv.10"), "Castle")
+            self.assertIsNone(brain_lock.normalize_building_name("Time needed: 14:27:47"))
+            self.assertIsNone(brain_lock.normalize_building_name("Upgrade Now"))
+            self.assertIsNone(brain_lock.normalize_building_name("Wishing Fountain"))
+            self.assertEqual(brain_lock.normalize_extra_building_name("Wishing Fountain"), "Wishing Fountain")
+
+            # 2. Synthetic Building Management frame (Castle portrait has green grass, rows show 'Time needed')
+            w, h = 1000, 560
+            bg = (140, 88, 35)
+            green_grass = (55, 200, 75)
+            frame = [[bg for _ in range(w)] for _ in range(h)]
+            # Green courtyard inside Castle portrait (< 0.145 * w = 145px) must NOT trigger green progress bar
+            for yy in range(85, 130):
+                for xx in range(35, 120):
+                    frame[yy][xx] = green_grass
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = w
+            agent.screen_h = h
+            agent.template_cache = {}
+
+            ocr_items = [
+                # Row 1: Castle Lv 10 + Time needed + Upgrade Now (0.735w) + Upgrade (0.885w)
+                ("Castle", "Castle", 190, 85),
+                ("Time needed", "Time needed: 14:27:47", 240, 125),
+                ("Upgrade Now", "Upgrade Now", 735, 105),
+                ("Upgrade", "Upgrade", 885, 105),
+                # Row 2: Wishing Fountain Lv 3
+                ("Wishing Fountain", "Wishing Fountain", 235, 215),
+                ("Time needed", "Time needed: 00:04:08", 240, 255),
+                ("Upgrade Now", "Upgrade Now", 735, 235),
+                ("Upgrade", "Upgrade", 885, 235),
+                # Row 3: Lumber Mill #1
+                ("Lumber Mill", "Lumber Mill", 210, 345),
+                ("Time needed:", "Time needed:", 200, 385),
+                ("", "00:20:40", 295, 385),
+                ("Upgrade Now", "Upgrade Now", 735, 365),
+                ("Upgrade", "Upgrade", 885, 365),
+                # Row 4: Lumber Mill #2
+                ("Lumber Mill", "Lumber Mill", 210, 475),
+                ("Time needed: 00:20:40", "Time needed: 00:20:40", 240, 515),
+                ("Upgrade Now", "Upgrade Now", 735, 495),
+                ("Upgrade", "Upgrade", 885, 495),
+            ]
+
+            self.assertFalse(agent.has_green_progress_bar(frame, 240, 125, w, h))
+
+            # Even when template match returns [] (e.g. scaled emulator resolution), OCR fallback finds ONLY the 4 blue Upgrade buttons
+            with mock.patch.object(agent, "find_all_matches", return_value=[]):
+                btns = agent.find_building_upgrade_buttons(frame, ocr_items)
+            self.assertEqual(btns, [(885, 105), (885, 235), (885, 365), (885, 495)])
+
+            # Zero false timers captured from 'Time needed'; idle whitelisted rows reported to clear stale timers
+            active_timers, idle_buildings = agent.extract_row_timers(frame, ocr_items, upgrade_buttons=btns)
+            self.assertEqual(active_timers, {})
+            self.assertIn("Castle", idle_buildings)
+            self.assertIn("Sawmill", idle_buildings)
+            self.assertEqual(agent.extract_active_screen_timers(frame, ocr_items, idle_button_points=btns), [])
+
+            # Row identification maps Lumber Mill -> Sawmill & Wishing Fountain (when include_extra=True)
+            self.assertEqual(agent.identify_building_for_button(ocr_items, 105, include_extra=True), "Castle")
+            self.assertEqual(agent.identify_building_for_button(ocr_items, 235, include_extra=True), "Wishing Fountain")
+            self.assertEqual(agent.identify_building_for_button(ocr_items, 365, include_extra=True), "Sawmill")
+            self.assertEqual(agent.identify_building_for_button(ocr_items, 495, include_extra=True), "Sawmill")
+
+    def test_building_management_below_castle_first_and_dynamic_builders(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+
+            w, h = 1920, 1080
+            bg = (48, 56, 68)
+            frame = [[bg for _ in range(w)] for _ in range(h)]
+
+            def _make_page0(upgraded_rows: set[str]):
+                ocr = [
+                    ("Castle", "Castle", 350, 180),
+                    ("Time needed: 14:27:47", "Time needed: 14:27:47", 450, 240),
+                    ("Upgrade Now", "Upgrade Now", 1410, 200),
+                    ("Upgrade", "Upgrade", 1700, 200),
+                ]
+                rows_spec = [
+                    ("row2", "Wishing Fountain", "00:04:08", 385, 445),
+                    ("row3", "Lumber Mill", "00:20:40", 585, 645),
+                    ("row4", "Lumber Mill", "00:20:40", 785, 845),
+                ]
+                for key, label, dur, y_name, y_time in rows_spec:
+                    ocr.append((label, label, 350, y_name))
+                    if key in upgraded_rows:
+                        ocr.append(("", dur, 950, y_time))
+                        ocr.append(("Free", "Free", 1700, y_name + 20))
+                    else:
+                        ocr.append(("Time needed: " + dur, "Time needed: " + dur, 450, y_time))
+                        ocr.append(("Upgrade Now", "Upgrade Now", 1410, y_name + 20))
+                        ocr.append(("Upgrade", "Upgrade", 1700, y_name + 20))
+                return ocr
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+
+                # Case A: 3 builders free -> upgrades Wishing Fountain -> Lumber Mill #1 -> Lumber Mill #2 (below Castle, Line 2 -> bottom)
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch("time.sleep"):
+                    # Seed a bogus Castle timer that should be auto-cleared
+                    brain_lock.save_brain(active_timers_update={"Castle": 52067})
+
+                    agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent.screen_w = w
+                    agent.screen_h = h
+                    agent.debug = False
+                    agent.use_vision = False
+                    agent.template_cache = {}
+                    agent.brain = brain_lock.load_brain()
+
+                    upgraded_state: set[str] = set()
+                    tapped_targets: list[tuple[int, int]] = []
+
+                    def _cap_case_a():
+                        return frame, _make_page0(upgraded_state)
+
+                    def _tap_case_a(tx, ty):
+                        tapped_targets.append((tx, ty))
+                        if abs(ty - 405) <= 40:
+                            upgraded_state.add("row2")
+                        elif abs(ty - 605) <= 40:
+                            upgraded_state.add("row3")
+                        elif abs(ty - 805) <= 40:
+                            upgraded_state.add("row4")
+                        return True
+
+                    def _find_tap_case_a(_s, tpl):
+                        return "builder_menu" in tpl
+
+                    def _eval_case_a(before_s, before_o, before_b, target_y):
+                        after_s, after_o = _cap_case_a()
+                        return "verified", after_s, after_o
+
+                    with mock.patch.object(agent, "find_and_tap", side_effect=_find_tap_case_a), mock.patch.object(
+                        agent, "capture_state", side_effect=_cap_case_a
+                    ), mock.patch.object(
+                        agent, "find_all_matches", return_value=[]
+                    ), mock.patch.object(
+                        agent, "tap_point", side_effect=_tap_case_a
+                    ), mock.patch.object(
+                        agent, "_evaluate_upgrade_tap", side_effect=_eval_case_a
+                    ), mock.patch.object(
+                        agent, "swipe_down_list"
+                    ), mock.patch.object(
+                        agent, "swipe_up_list"
+                    ), mock.patch.object(
+                        bot, "capture_learned_knowledge_async"
+                    ), mock.patch.object(
+                        bot, "capture_event_photo_async"
+                    ):
+                        agent.check_buildings(frame)
+
+                    # Strictly top-to-bottom below Castle: Line 2 (405) -> Line 3 (605) -> Line 4 (805)
+                    self.assertGreaterEqual(len(tapped_targets), 3)
+                    self.assertEqual(tapped_targets[:3], [(1700, 405), (1700, 605), (1700, 805)])
+                    reloaded_a = brain_lock.load_brain()
+                    self.assertNotIn("Castle", reloaded_a["active_timers"])
+                    self.assertNotIn("Wishing Fountain", reloaded_a["building_scores"])
+                    self.assertEqual(reloaded_a["stats"]["upgrades_started"], 4 if (1700, 200) in tapped_targets else 3)
+
+                # Case B: Only 1 builder free -> upgrades Line 2 (Wishing Fountain), second tap opens Busy Builder modal & stops cleanly with 1 assignment and zero penalty
+                tmp_brain_b = os.path.join(tmpdir, "agent_brain_b.json")
+                tmp_lock_b = os.path.join(tmpdir, "agent_brain_b.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain_b), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock_b), mock.patch("time.sleep"):
+                    agent_b = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent_b.screen_w = w
+                    agent_b.screen_h = h
+                    agent_b.debug = False
+                    agent_b.use_vision = False
+                    agent_b.template_cache = {}
+                    agent_b.brain = brain_lock.load_brain()
+                    before_sawmill_score = agent_b.brain["building_scores"]["Sawmill"]
+
+                    state_b: set[str] = set()
+                    taps_b: list[tuple[int, int]] = []
+                    modal_ocr = [("All Builders Busy", "All Builders Busy", 960, 460), ("Speed Up", "Speed Up", 960, 620)]
+
+                    def _cap_b():
+                        return frame, _make_page0(state_b)
+
+                    def _tap_b(tx, ty):
+                        taps_b.append((tx, ty))
+                        if len(taps_b) == 1:
+                            state_b.add("row2")
+                        return True
+
+                    eval_count_b = {"n": 0}
+                    def _eval_b(*_a):
+                        eval_count_b["n"] += 1
+                        if eval_count_b["n"] == 1:
+                            return "verified", frame, _make_page0(state_b)
+                        return "busy_or_resources", frame, modal_ocr
+
+                    with mock.patch.object(
+                        agent_b, "find_and_tap", side_effect=lambda _s, t: "builder_menu" in t or "close_btn" in t
+                    ), mock.patch.object(
+                        agent_b, "capture_state", side_effect=_cap_b
+                    ), mock.patch.object(
+                        agent_b, "find_all_matches", return_value=[]
+                    ), mock.patch.object(
+                        agent_b, "tap_point", side_effect=_tap_b
+                    ), mock.patch.object(
+                        agent_b, "_evaluate_upgrade_tap", side_effect=_eval_b
+                    ), mock.patch.object(
+                        agent_b, "swipe_down_list"
+                    ), mock.patch.object(
+                        bot, "capture_learned_knowledge_async"
+                    ), mock.patch.object(
+                        bot, "capture_event_photo_async"
+                    ):
+                        agent_b.check_buildings(frame)
+
+                    self.assertEqual(taps_b, [(1700, 405), (1700, 605)])
+                    reloaded_b = brain_lock.load_brain()
+                    self.assertEqual(reloaded_b["stats"]["upgrades_started"], 1)
+                    self.assertEqual(reloaded_b["building_scores"]["Sawmill"], before_sawmill_score)
+
+                # Case C: Lower buildings checked/cooldown across pages -> swipes back up and upgrades Castle last
+                tmp_brain_c = os.path.join(tmpdir, "agent_brain_c.json")
+                tmp_lock_c = os.path.join(tmpdir, "agent_brain_c.json.lock")
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain_c), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock_c), mock.patch("time.sleep"):
+                    # Put Sawmill on cooldown so Page 0 only has Castle eligible alongside Sawmill; Page 1 has Farm eligible
+                    brain_lock.save_brain(cooldowns_update={"Sawmill": time.time() + 1800})
+                    agent_c = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                    agent_c.screen_w = w
+                    agent_c.screen_h = h
+                    agent_c.debug = False
+                    agent_c.use_vision = False
+                    agent_c.template_cache = {}
+                    agent_c.brain = brain_lock.load_brain()
+
+                    page_state_c = {"page": 0, "farm_done": False, "castle_done": False}
+                    tapped_order_c: list[int] = []
+
+                    def _ocr_c():
+                        if page_state_c["page"] == 0:
+                            ocr = [
+                                ("Castle", "Castle", 350, 180),
+                                ("Time needed: 14:27:47", "Time needed: 14:27:47", 450, 240),
+                                ("Lumber Mill", "Lumber Mill", 350, 420),
+                                ("Time needed: 00:20:40", "Time needed: 00:20:40", 450, 480),
+                                ("Upgrade", "Upgrade", 1700, 440),
+                            ]
+                            if page_state_c["castle_done"]:
+                                ocr.append(("", "14:27:47", 950, 240))
+                                ocr.append(("Speed Up", "Speed Up", 1700, 200))
+                            else:
+                                ocr.append(("Upgrade", "Upgrade", 1700, 200))
+                            return ocr
+                        ocr1 = [("Farm", "Farm", 350, 300)]
+                        if page_state_c["farm_done"]:
+                            ocr1.append(("", "00:10:00", 950, 360))
+                            ocr1.append(("Free", "Free", 1700, 320))
+                        else:
+                            ocr1.append(("Time needed: 00:10:00", "Time needed: 00:10:00", 450, 360))
+                            ocr1.append(("Upgrade", "Upgrade", 1700, 320))
+                        return ocr1
+
+                    def _swipe_dn_c():
+                        page_state_c["page"] = min(1, page_state_c["page"] + 1)
+
+                    def _swipe_up_c():
+                        page_state_c["page"] = max(0, page_state_c["page"] - 1)
+
+                    def _tap_c(_tx, ty):
+                        tapped_order_c.append(ty)
+                        if page_state_c["page"] == 1:
+                            page_state_c["farm_done"] = True
+                        elif abs(ty - 200) <= 40:
+                            page_state_c["castle_done"] = True
+                        return True
+
+                    with mock.patch.object(
+                        agent_c, "find_and_tap", side_effect=lambda _s, t: "builder_menu" in t
+                    ), mock.patch.object(
+                        agent_c, "capture_state", side_effect=lambda: (frame, _ocr_c())
+                    ), mock.patch.object(
+                        agent_c, "find_all_matches", return_value=[]
+                    ), mock.patch.object(
+                        agent_c, "tap_point", side_effect=_tap_c
+                    ), mock.patch.object(
+                        agent_c, "_evaluate_upgrade_tap", side_effect=lambda *_a: ("verified", frame, _ocr_c())
+                    ), mock.patch.object(
+                        agent_c, "swipe_down_list", side_effect=_swipe_dn_c
+                    ) as m_dn, mock.patch.object(
+                        agent_c, "swipe_up_list", side_effect=_swipe_up_c
+                    ) as m_up, mock.patch.object(
+                        bot, "capture_learned_knowledge_async"
+                    ), mock.patch.object(
+                        bot, "capture_event_photo_async"
+                    ):
+                        agent_c.check_buildings(frame)
+
+                    # Page 1 Farm (y=320) upgraded FIRST, then swiped back up to Page 0 Castle (y=200) LAST!
+                    self.assertEqual(tapped_order_c, [320, 200])
+                    m_dn.assert_called()
+                    m_up.assert_called()
+                    reloaded_c = brain_lock.load_brain()
+                    self.assertEqual(reloaded_c["stats"]["upgrades_started"], 2)
+
+    def test_castle_upgrade_never_uses_gems(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import brain_lock
+            import reliability as rel
+
+            w, h = 1920, 1080
+            bg = (48, 56, 68)
+            gold_bgr = (85, 205, 248)  # Yellow/Gold 'Upgrade Now' gem button color
+            blue_bgr = (242, 196, 134)  # Standard Blue 'Upgrade' button color
+
+            frame = [[bg for _ in range(w)] for _ in range(h)]
+            # Paint yellow 'Upgrade Now' box at (1411, 200) and blue 'Upgrade' box at (1700, 200)
+            for yy in range(175, 225):
+                for xx in range(1340, 1485):
+                    frame[yy][xx] = gold_bgr
+                for xx in range(1640, 1765):
+                    frame[yy][xx] = blue_bgr
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = w
+            agent.screen_h = h
+            agent.debug = False
+            agent.use_vision = False
+            agent.template_cache = {}
+            agent.device = mock.MagicMock()
+            agent.safety_guard = rel.SafetyGuard(hourly_action_cap=0, delay_enabled=False)
+
+            castle_ocr = [
+                ("Castle", "Castle", 350, 180),
+                ("Time needed: 14:27:47", "Time needed: 14:27:47", 450, 240),
+                ("Upgrade Now", "Upgrade Now", 1411, 190),
+                ("1455", "1,455", 1425, 216),
+                ("Upgrade", "Upgrade", 1700, 200),
+            ]
+
+            # 1. Yellow 'Upgrade Now' gem button is ALWAYS rejected (even if template matcher matched it)
+            self.assertTrue(agent._is_gold_gem_button_region(frame, 1411, 200, castle_ocr))
+            self.assertFalse(agent._is_gold_gem_button_region(frame, 1700, 200, castle_ocr))
+
+            with mock.patch.object(agent, "find_all_matches", return_value=[(1411, 200)]):
+                btns = agent.find_building_upgrade_buttons(frame, castle_ocr)
+            self.assertEqual(btns, [(1700, 200)])
+
+            # 2. SafetyGuard blocks 'Upgrade Now' tap (1411, 200) while allowing Castle's blue 'Upgrade' tap (1700, 200)
+            ok_gem, reason_gem = agent.safety_guard.check_tap_safe(castle_ocr, x=1411, y=200, screen_w=w, screen_h=h)
+            self.assertFalse(ok_gem)
+            self.assertIn("gem", reason_gem)
+
+            ok_blue, _ = agent.safety_guard.check_tap_safe(castle_ocr, x=1700, y=200, screen_w=w, screen_h=h)
+            self.assertTrue(ok_blue)
+
+            # 3. tap_text_ocr(..., ["Upgrade"]) skips 'Upgrade Now' and taps only plain 'Upgrade'
+            agent._last_ocr_items = list(castle_ocr)
+            with mock.patch.object(bot, "check_human_takeover"), mock.patch.object(bot, "record_bot_tap"):
+                tapped_upgrade = agent.tap_text_ocr(castle_ocr, ["Upgrade"])
+            self.assertTrue(tapped_upgrade)
+            cmd = agent.device.shell.call_args[0][0]
+            tx = int(cmd.split()[2])
+            self.assertGreaterEqual(tx, 1680)
+
+            # 4. Insufficient resource / Replenish with Gems / Upgrade Now confirm dialog NEVER taps Confirm
+            agent.device.shell.reset_mock()
+            replenish_modal = [
+                ("Insufficient Resources", "Insufficient Resources", 960, 420),
+                ("Replenish with 120 Gems?", "Replenish with 120 Gems?", 960, 500),
+                ("Confirm", "Confirm", 960, 640),
+            ]
+            agent._last_ocr_items = replenish_modal
+            with mock.patch.object(bot, "check_human_takeover"), mock.patch.object(agent, "find_and_tap", return_value=False):
+                agent.clear_popups(frame, replenish_modal)
+                self.assertFalse(agent.tap_point(960, 640, bypass_cap=True))
+            agent.device.shell.assert_not_called()
+
+            # 5. _attempt_building_upgrade refuses any gold button candidate without tapping or penalizing Castle
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                import shutil
+                shutil.copyfile(os.path.join(app.BASE_DIR, "agent_brain.default.json"), tmp_default)
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock):
+                    agent.brain = brain_lock.load_brain()
+                    castle_before = agent.brain["building_scores"]["Castle"]
+                    with mock.patch.object(agent, "tap_point") as m_tap:
+                        outcome, *_ = agent._attempt_building_upgrade(
+                            screen=frame,
+                            ocr_items=castle_ocr,
+                            upgrade_buttons=[(1411, 200)],
+                            b_name="Castle",
+                            score=castle_before,
+                            base_score=castle_before,
+                            ux=1411,
+                            uy=200,
+                            page=0,
+                            boosted_this_cycle=set(),
+                            detected_timers={},
+                            observed_idle_buildings=set(),
+                            upgrades_this_cycle=0,
+                            shortest_timer=None,
+                        )
+                    self.assertEqual(outcome, "gem_blocked")
+                    m_tap.assert_not_called()
+                    self.assertEqual(brain_lock.load_brain()["building_scores"]["Castle"], castle_before)
 
 
 if __name__ == "__main__":

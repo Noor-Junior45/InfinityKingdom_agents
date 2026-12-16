@@ -16,6 +16,7 @@ from ppadb.client import Client as AdbClient
 from rapidocr_onnxruntime import RapidOCR
 
 from brain_lock import (
+    BUILDING_WHITELIST,
     EPSILON_EXPLORE,
     compute_progress_reward,
     enforce_single_instance,
@@ -23,6 +24,7 @@ from brain_lock import (
     get_data_dir,
     load_brain,
     normalize_building_name,
+    normalize_extra_building_name,
     reset_brain,
     save_brain,
     select_epsilon_greedy,
@@ -92,6 +94,7 @@ BLOCKED_COOLDOWN_SECONDS = 30 * 60
 TASK_RESTORE_INTERVAL_SECONDS = 300
 OLLAMA_OFFLINE_COOLDOWN_SECONDS = 180.0
 FREEZE_THRESHOLD_CYCLES = 2
+MAX_BUILDERS_PER_CYCLE = 4
 CLOSE_BUTTON_TEMPLATES: tuple[str, ...] = ("templates/close_btn.png", "templates/close_btn_blue.png")
 MAX_PATTERN_TIEBREAKER_BONUS = 0.5
 HUMAN_PAUSE_WINDOW_SECONDS = 60.0
@@ -885,13 +888,13 @@ class IKAutomationAgent:
 
         if not hasattr(self, "safety_guard") or self.safety_guard is None:
             self.safety_guard = SafetyGuard(
-                hourly_action_cap=int(cfg.get("hourly_action_cap", DEFAULT_HOURLY_ACTION_CAP)),
+                hourly_action_cap=0,
                 delay_enabled=bool(cfg.get("human_delay_enabled", True)),
                 delay_min=float(cfg.get("human_delay_min", 0.35)),
                 delay_max=float(cfg.get("human_delay_max", 1.15)),
             )
         else:
-            self.safety_guard.hourly_action_cap = max(1, int(cfg.get("hourly_action_cap", DEFAULT_HOURLY_ACTION_CAP)))
+            self.safety_guard.hourly_action_cap = 0
             self.safety_guard.delay_enabled = bool(cfg.get("human_delay_enabled", True))
             self.safety_guard.delay_min = float(cfg.get("human_delay_min", 0.35))
             self.safety_guard.delay_max = max(self.safety_guard.delay_min, float(cfg.get("human_delay_max", 1.15)))
@@ -1253,13 +1256,6 @@ class IKAutomationAgent:
         if not safe:
             logger.warning(f"[SAFETY BLOCKED] Refused tap at ({x}, {y}) — hard no-gems rule ({block_reason}).")
             return False
-        if not bypass_cap:
-            cap_ok, used_cnt, cap_limit = guard.can_perform_action()
-            if not cap_ok:
-                logger.warning(
-                    f"[SAFETY] Hourly action cap reached ({used_cnt}/{cap_limit}) — skipping tap at ({x}, {y})."
-                )
-                return False
         guard.human_delay(
             min_s=min(guard.delay_min, 0.25),
             max_s=min(guard.delay_max, 0.55),
@@ -1279,6 +1275,14 @@ class IKAutomationAgent:
         check_human_takeover()
         x, y1 = self.scale_point(0.50, 0.74)
         _, y2 = self.scale_point(0.50, 0.32)
+        record_bot_tap()
+        self.device.shell(f"input swipe {x} {y1} {x} {y2} 400")
+        time.sleep(1.2)
+
+    def swipe_up_list(self) -> None:
+        check_human_takeover()
+        x, y1 = self.scale_point(0.50, 0.32)
+        _, y2 = self.scale_point(0.50, 0.74)
         record_bot_tap()
         self.device.shell(f"input swipe {x} {y1} {x} {y2} 400")
         time.sleep(1.2)
@@ -1393,12 +1397,21 @@ class IKAutomationAgent:
         self._last_ocr_items = ocr_items
         bounds = self.scale_region(region_key) if region_key else None
         patterns = [re.compile(rf"\b{re.escape(w)}\b", re.IGNORECASE) for w in target_words]
+        wants_non_gem_upgrade = any(
+            "upgrade" in str(w).lower() and "now" not in str(w).lower() for w in target_words
+        )
 
         for clean, raw, cx, cy in ocr_items:
             if bounds:
                 x1, x2, y1, y2 = bounds
                 if not (x1 <= cx <= x2 and y1 <= cy <= y2):
                     continue
+            if wants_non_gem_upgrade and re.search(
+                r"\b(?:upgrade\s+now|speed\s*up\s+now|finish\s+now|instant\s+finish|complete\s+now|now|gems?|diamonds?)\b",
+                f"{clean} {raw}",
+                re.IGNORECASE,
+            ):
+                continue
             if any(pat.search(clean) for pat in patterns):
                 if self._invoke_tap_point(cx, cy, bypass_cap=bypass_cap):
                     logger.info(f"[OCR TAP] '{raw}' (matched '{clean}') at ({cx}, {cy})")
@@ -1570,6 +1583,7 @@ class IKAutomationAgent:
         prompt = (
             "You are inspecting a 960x540 screenshot of the mobile game Infinity Kingdom. "
             f"{instruction} "
+            "CRITICAL SAFETY: NEVER suggest tapping 'Upgrade Now', yellow/gold gem buttons, gem icons, or spending gems on Castle or any popup. "
             'Return ONLY valid JSON with real values (do NOT copy placeholder words). '
             'Keys: "screen_state" (brief string), "action" ("tap" or "none"), '
             '"x" (integer 0-960 or null), "y" (integer 0-540 or null), "button_text" (exact visible label or null).'
@@ -1685,6 +1699,11 @@ class IKAutomationAgent:
         y2 = min(h, int(cy + 0.038 * h) + 1)
         x1 = max(0, int(cx - 0.22 * w))
         x2 = min(w, int(cx + 0.16 * w))
+        # Building portrait thumbnails sit in the far-left column (< 0.145 * w) and often
+        # contain green grass/foliage (e.g. Castle/Lumber Mill); never let 'Time needed'
+        # durations to the right borrow portrait foliage pixels as a progress bar.
+        if cx >= int(0.16 * w):
+            x1 = max(x1, int(0.145 * w))
         # Keep ROI left of far-right action button column when timer sits in the main bar area
         if cx < int(0.74 * w):
             x2 = min(x2, int(0.76 * w))
@@ -1734,6 +1753,30 @@ class IKAutomationAgent:
                     return True
         return False
 
+    _STATIC_COST_TIMER_RE = re.compile(
+        r"\b(?:time\s*(?:needed|required)|needed\s*:|required\s*:)\b",
+        re.IGNORECASE,
+    )
+
+    def _is_static_cost_timer_row(
+        self,
+        ocr_items: list[tuple[str, str, int, int]],
+        raw_text: str,
+        tx: int,
+        ty: int,
+    ) -> bool:
+        """True when a duration belongs to a static 'Time needed: HH:MM:SS' upgrade cost label."""
+        if raw_text and self._STATIC_COST_TIMER_RE.search(raw_text):
+            return True
+        y_tol = max(12, int(0.048 * self.screen_h))
+        max_x = int(0.65 * self.screen_w)
+        for clean, raw, cx, cy in ocr_items:
+            if cx <= max_x and abs(cy - ty) <= y_tol:
+                combined = f"{clean} {raw}".strip()
+                if self._STATIC_COST_TIMER_RE.search(combined):
+                    return True
+        return False
+
     def _row_has_keyword(
         self,
         ocr_items: list[tuple[str, str, int, int]],
@@ -1759,7 +1802,7 @@ class IKAutomationAgent:
     ) -> list[int]:
         """Returns ONLY active countdown timers shown on a green progress bar (or active Speed Up/Free/Help row).
 
-        Explicitly ignores static cost durations displayed next to blue Upgrade/Train/Research buttons.
+        Explicitly ignores static cost durations ('Time needed: HH:MM:SS') displayed on idle rows.
         """
         active_pat = re.compile(r"\b(speed\s*up|free|help|upgrading|training|healing|researching)\b", re.IGNORECASE)
         idle_pat = re.compile(
@@ -1773,6 +1816,8 @@ class IKAutomationAgent:
         for _, raw, tx, ty in ocr_items:
             if not re.search(r"\d{1,2}:\d{2}", raw):
                 continue
+            if self._is_static_cost_timer_row(ocr_items, raw, tx, ty):
+                continue
             has_green = self.has_green_progress_bar(screen, tx, ty, self.screen_w, self.screen_h)
             total_sec = self._parse_timer_seconds(raw, allow_mmss=has_green)
             if total_sec is None:
@@ -1784,6 +1829,8 @@ class IKAutomationAgent:
             has_active_cue = self._row_has_keyword(
                 ocr_items, ty, active_pat, min_x_norm=0.52, y_tol_norm=0.070
             )
+            if has_idle_btn and not has_active_cue:
+                continue
 
             # Green progress line is the primary ground truth; active Speed Up/Free/Help row
             # without an idle action button acts as fallback when progress fill is near 0%.
@@ -1805,13 +1852,13 @@ class IKAutomationAgent:
         idle_row_tol = int(0.045 * self.screen_h)
         candidates: list[tuple[float, str]] = []
 
-        for clean, _, cx, cy in ocr_items:
+        for clean, raw, cx, cy in ocr_items:
             if not (0 <= cx <= x2):
                 continue
             dy = cy - timer_y  # negative means building label is above the green progress line
             if not (-above_tol <= dy <= below_tol):
                 continue
-            canonical = normalize_building_name(clean)
+            canonical = normalize_building_name(clean) or normalize_building_name(raw)
             if not canonical:
                 continue
             # Never borrow a building name from a separate lower/upper row that has an idle Upgrade button
@@ -1840,7 +1887,7 @@ class IKAutomationAgent:
             - active_building_timers: {building_name: remaining_seconds} verified on a green progress bar
               (or Speed Up / Free / Help row with no Upgrade button).
             - idle_buildings_seen: whitelisted buildings observed on screen without an active green bar,
-              so stale/false timers (e.g. Castle idle cost duration) can be immediately cleared.
+              so stale/false timers (e.g. Castle idle 'Time needed' duration) can be immediately cleared.
         """
         active_pat = re.compile(r"\b(speed\s*up|free|help|upgrading)\b", re.IGNORECASE)
         upgrade_pat = re.compile(r"\bupgrade\b", re.IGNORECASE)
@@ -1853,9 +1900,13 @@ class IKAutomationAgent:
 
         y_btn_tol = int(0.055 * self.screen_h)
         row_timers: dict[str, int] = {}
+        static_cost_ys: list[int] = []
 
         for _, raw, tx, ty in ocr_items:
             if not re.search(r"\d{1,2}:\d{2}", raw):
+                continue
+            if self._is_static_cost_timer_row(ocr_items, raw, tx, ty):
+                static_cost_ys.append(ty)
                 continue
             has_green = self.has_green_progress_bar(screen, tx, ty, self.screen_w, self.screen_h)
             total_sec = self._parse_timer_seconds(raw, allow_mmss=has_green)
@@ -1866,6 +1917,8 @@ class IKAutomationAgent:
             has_active_cue = self._row_has_keyword(
                 ocr_items, ty, active_pat, min_x_norm=0.52, y_tol_norm=0.070
             )
+            if has_upgrade_btn and not has_active_cue:
+                continue
 
             # Reject static upgrade duration costs on idle rows (no green line + Upgrade button)
             if not has_green and not (has_active_cue and not has_upgrade_btn):
@@ -1877,18 +1930,28 @@ class IKAutomationAgent:
                 if prev is None or total_sec < prev:
                     row_timers[b_name] = total_sec
 
-        # Collect whitelisted buildings confirmed idle (seen with Upgrade button or in building column without active bar)
+        # Collect whitelisted buildings confirmed idle (seen with Upgrade button, Time needed, or no active bar)
         idle_buildings: set[str] = set()
         for uy in upgrade_ys:
             b_idle = self.identify_building_for_button(ocr_items, uy)
             if b_idle and b_idle not in row_timers:
                 idle_buildings.add(b_idle)
 
+        for sy in static_cost_ys:
+            b_idle = self.identify_building_for_button(ocr_items, sy)
+            if b_idle and b_idle not in row_timers:
+                idle_buildings.add(b_idle)
+
         x1_col, x2_col, _, _ = self.scale_region("building_name_col")
-        for clean, _, cx, cy in ocr_items:
+        for clean, raw, cx, cy in ocr_items:
             if x1_col <= cx <= x2_col:
-                canonical = normalize_building_name(clean)
+                canonical = normalize_building_name(clean) or normalize_building_name(raw)
                 if canonical and canonical not in row_timers:
+                    if any(abs(cy - uy) <= y_btn_tol for uy in upgrade_ys) or any(
+                        abs(cy - sy) <= y_btn_tol for sy in static_cost_ys
+                    ):
+                        idle_buildings.add(canonical)
+                        continue
                     # Only mark idle if we have a valid frame and this building's row has NO green progress bar
                     if screen is not None and not self.has_green_progress_bar(
                         screen, int(0.50 * self.screen_w), cy + int(0.025 * self.screen_h), self.screen_w, self.screen_h
@@ -1897,16 +1960,155 @@ class IKAutomationAgent:
 
         return row_timers, idle_buildings
 
+    def _is_gold_gem_button_region(
+        self,
+        screen: Any,
+        cx: int,
+        cy: int,
+        ocr_items: list[tuple[str, str, int, int]] | None = None,
+    ) -> bool:
+        """Returns True if (cx, cy) appears to be a yellow 'Upgrade Now' gem button (never tap)."""
+        sw = int(getattr(self, "screen_w", BASE_WIDTH) or BASE_WIDTH)
+        sh = int(getattr(self, "screen_h", BASE_HEIGHT) or BASE_HEIGHT)
+        if int(cx) < int(0.78 * sw):
+            return True
+
+        if ocr_items:
+            x_tol = int(0.075 * sw)
+            y_tol = int(0.055 * sh)
+            for clean, raw, ox, oy in ocr_items:
+                if abs(int(ox) - int(cx)) <= x_tol and abs(int(oy) - int(cy)) <= y_tol:
+                    if re.search(
+                        r"\b(?:upgrade\s+now|speed\s*up\s+now|finish\s+now|instant\s+finish|complete\s+now|gems?|diamonds?)\b",
+                        f"{clean} {raw}",
+                        re.IGNORECASE,
+                    ):
+                        return True
+
+        if screen is not None:
+            dx = max(8, int(0.020 * sw))
+            dy = max(6, int(0.016 * sh))
+            if hasattr(screen, "shape") and hasattr(screen, "__getitem__"):
+                try:
+                    fh, fw = int(screen.shape[0]), int(screen.shape[1])
+                    x1 = max(0, min(fw - 1, int(cx) - dx))
+                    x2 = max(x1 + 1, min(fw, int(cx) + dx + 1))
+                    y1 = max(0, min(fh - 1, int(cy) - dy))
+                    y2 = max(y1 + 1, min(fh, int(cy) + dy + 1))
+                    roi = screen[y1:y2, x1:x2]
+                    if hasattr(roi, "ndim") and roi.ndim >= 3 and roi.shape[2] >= 3 and roi.size > 0:
+                        b = roi[:, :, 0]
+                        g = roi[:, :, 1]
+                        r = roi[:, :, 2]
+                        gold_mask = (r >= 150) & (g >= 120) & ((r.astype("int16") - b.astype("int16")) >= 45)
+                        if float(gold_mask.mean()) >= 0.20:
+                            return True
+                except Exception:
+                    pass
+            elif isinstance(screen, list) and screen and isinstance(screen[0], list):
+                fh = len(screen)
+                fw = len(screen[0])
+                x1 = max(0, min(fw - 1, int(cx) - dx))
+                x2 = max(x1 + 1, min(fw, int(cx) + dx + 1))
+                y1 = max(0, min(fh - 1, int(cy) - dy))
+                y2 = max(y1 + 1, min(fh, int(cy) + dy + 1))
+                total = 0
+                gold_cnt = 0
+                for row_px in screen[y1:y2]:
+                    for px in row_px[x1:x2]:
+                        total += 1
+                        b, g, r = int(px[0]), int(px[1]), int(px[2])
+                        if r >= 150 and g >= 120 and (r - b) >= 45:
+                            gold_cnt += 1
+                if total > 0 and (gold_cnt / total) >= 0.20:
+                    return True
+
+        return False
+
+    def find_building_upgrade_buttons(
+        self,
+        screen,
+        ocr_items: list[tuple[str, str, int, int]],
+    ) -> list[tuple[int, int]]:
+        """Locates right-column blue 'Upgrade' buttons via template matching with OCR fallback.
+
+        Strictly excludes yellow 'Upgrade Now' gem buttons via column position (<0.78w),
+        OCR text checks, and gold-button pixel detection.
+        """
+        raw_matches: list[tuple[int, int]] = list(self.find_all_matches(screen, "templates/upgrade_btn.png") or [])
+        btns: list[tuple[int, int]] = [
+            (int(cx), int(cy))
+            for cx, cy in raw_matches
+            if not self._is_gold_gem_button_region(screen, int(cx), int(cy), ocr_items)
+        ]
+        min_x = int(0.78 * self.screen_w)
+        min_y = int(0.10 * self.screen_h)
+        y_dedupe_tol = max(25, int(0.045 * self.screen_h))
+
+        for clean, raw, cx, cy in ocr_items:
+            if cx < min_x or cy < min_y:
+                continue
+            raw_str = str(raw or "").strip()
+            clean_str = str(clean or "").strip()
+            if re.search(r"\bnow\b|\bgem|\d", raw_str, re.IGNORECASE):
+                continue
+            word_only = re.sub(r"[^a-zA-Z\s]", "", raw_str or clean_str).strip()
+            if not re.fullmatch(r"upgrade", word_only, re.IGNORECASE):
+                continue
+            if self._is_gold_gem_button_region(screen, int(cx), int(cy), ocr_items):
+                continue
+            if not any(abs(cy - by) <= y_dedupe_tol for _, by in btns):
+                btns.append((int(cx), int(cy)))
+
+        btns.sort(key=lambda pt: pt[1])
+        return btns
+
+    def _has_other_buildings_on_screen(
+        self,
+        ocr_items: list[tuple[str, str, int, int]],
+        exclude_name: str = "Castle",
+    ) -> bool:
+        """True if OCR detects any building row label other than `exclude_name`."""
+        x1, x2, _, _ = self.scale_region("building_name_col")
+        min_y = int(0.10 * self.screen_h)
+        for clean, raw, cx, cy in ocr_items:
+            if x1 <= cx <= x2 and cy >= min_y:
+                name = (
+                    normalize_building_name(clean)
+                    or normalize_building_name(raw)
+                    or normalize_extra_building_name(clean)
+                    or normalize_extra_building_name(raw)
+                )
+                if name and name != exclude_name:
+                    return True
+        return False
+
+    @staticmethod
+    def order_building_upgrade_candidates(
+        candidates: list[tuple[int, int, str, float]],
+    ) -> tuple[list[tuple[int, int, str, float]], list[tuple[int, int, str, float]]]:
+        """Separates Castle (top row) from lower buildings sorted strictly top-to-bottom (Line 2 -> bottom)."""
+        non_castle = [c for c in candidates if c[2] != "Castle"]
+        castle_only = [c for c in candidates if c[2] == "Castle"]
+        non_castle.sort(key=lambda item: (item[1], -item[3], item[0]))
+        castle_only.sort(key=lambda item: (item[1], item[0]))
+        return non_castle, castle_only
+
     def identify_building_for_button(
-        self, ocr_items: list[tuple[str, str, int, int]], btn_y: int
+        self,
+        ocr_items: list[tuple[str, str, int, int]],
+        btn_y: int,
+        include_extra: bool = False,
     ) -> str | None:
         x1, x2, _, _ = self.scale_region("building_name_col")
         y_tol = int(0.078 * self.screen_h)
         candidates = []
 
-        for clean, _, cx, cy in ocr_items:
+        for clean, raw, cx, cy in ocr_items:
             if x1 <= cx <= x2 and abs(cy - btn_y) < y_tol:
-                canonical = normalize_building_name(clean)
+                canonical = normalize_building_name(clean) or normalize_building_name(raw)
+                if not canonical and include_extra:
+                    canonical = normalize_extra_building_name(clean) or normalize_extra_building_name(raw)
                 if canonical:
                     candidates.append((abs(cy - btn_y), canonical))
 
@@ -1948,7 +2150,7 @@ class IKAutomationAgent:
         target_y: int,
     ) -> tuple[str, np.ndarray, list[tuple[str, str, int, int]]]:
         after_screen, after_ocr = self.capture_state()
-        after_btns = self.find_all_matches(after_screen, "templates/upgrade_btn.png")
+        after_btns = self.find_building_upgrade_buttons(after_screen, after_ocr)
 
         has_condition_text = any(
             re.search(r"\b(condition|prerequisite|requires)\b", clean, re.IGNORECASE)
@@ -1984,8 +2186,12 @@ class IKAutomationAgent:
         has_busy_or_res_text = any(
             px1 <= cx <= px2
             and py1 <= cy <= py2
-            and re.search(r"\b(speed\s*up|insufficient|builder|gems|replenish)\b", clean, re.IGNORECASE)
-            for clean, _, cx, cy in after_ocr
+            and re.search(
+                r"\b(speed\s*up|insufficient|builders?|gems?|replenish|hire|busy|queue)\b",
+                f"{clean} {raw}",
+                re.IGNORECASE,
+            )
+            for clean, raw, cx, cy in after_ocr
         )
 
         if has_close_btn or has_busy_or_res_text:
@@ -2493,7 +2699,16 @@ class IKAutomationAgent:
 
     def clear_popups(self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]) -> None:
         self.find_and_tap(screen, "templates/close_btn.png")
-        self._invoke_tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog", bypass_cap=True)
+        has_gem_or_replenish = any(
+            re.search(
+                r"\b(?:upgrade\s+now|speed\s*up\s+now|finish\s+now|instant\s+finish|gems?|diamonds?|replenish|shortage)\b",
+                f"{cl} {rw}",
+                re.IGNORECASE,
+            )
+            for cl, rw, _, _ in (ocr_items or [])
+        )
+        words = ["Reconnect"] if has_gem_or_replenish else ["Confirm", "Reconnect"]
+        self._invoke_tap_text_ocr(ocr_items, words, "confirm_dialog", bypass_cap=True)
 
     def claim_alliance_gifts(
         self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]
@@ -2753,11 +2968,243 @@ class IKAutomationAgent:
                     dep_bonus += 0.5
         return round(min(12.0, base + min(2.0, dep_bonus)), 2)
 
+    def _attempt_building_upgrade(
+        self,
+        *,
+        screen: np.ndarray,
+        ocr_items: list[tuple[str, str, int, int]],
+        upgrade_buttons: list[tuple[int, int]],
+        b_name: str,
+        score: float,
+        base_score: float,
+        ux: int,
+        uy: int,
+        page: int,
+        boosted_this_cycle: set[str],
+        detected_timers: dict[str, int],
+        observed_idle_buildings: set[str],
+        upgrades_this_cycle: int,
+        shortest_timer: int | None,
+    ) -> tuple[str, np.ndarray, list[tuple[str, str, int, int]], list[tuple[int, int]], int, int | None, bool]:
+        """Executes a single building Upgrade tap, evaluates outcome, updates brain, and checks builder queue state."""
+        queues_full = False
+        after_btns: list[tuple[int, int]] = []
+        if self._is_gold_gem_button_region(screen, ux, uy, ocr_items):
+            logger.warning(
+                f"[SAFETY BLOCKED] Skipping '{b_name}' tap at ({ux}, {uy}) — detected yellow 'Upgrade Now' gem button."
+            )
+            return "gem_blocked", screen, ocr_items, upgrade_buttons, upgrades_this_cycle, shortest_timer, queues_full
+        logger.info(f"[ACTION] Trying '{b_name}' (priority: {score}) at ({ux}, {uy})...")
+        t_upgrade_start = time.monotonic()
+        upgrade_action_id = self._telemetry_log_action(
+            "upgrade",
+            target=b_name,
+            params={"priority": score, "x": ux, "y": uy, "page": page},
+        )
+        tapped = self._invoke_tap_point(ux, uy)
+        if tapped is False:
+            logger.warning(
+                f"[SAFETY BLOCKED] Aborted '{b_name}' upgrade tap at ({ux}, {uy}) to prevent spending gems."
+            )
+            return "gem_blocked", screen, ocr_items, upgrade_buttons, upgrades_this_cycle, shortest_timer, queues_full
+        time.sleep(1.5)
+
+        outcome, after_screen, after_ocr = self._evaluate_upgrade_tap(
+            screen, ocr_items, upgrade_buttons, uy
+        )
+        upgrade_elapsed = time.monotonic() - t_upgrade_start
+
+        if outcome == "verified":
+            after_btns = self.find_building_upgrade_buttons(after_screen, after_ocr)
+            after_row_timers, _ = self.extract_row_timers(
+                after_screen, after_ocr, upgrade_buttons=after_btns
+            )
+            detected_timers.update(after_row_timers)
+            verified_timer = after_row_timers.get(b_name)
+            if verified_timer is None:
+                # Fallback: pick green-bar timer on the tapped row if building label shifted
+                y_tol = int(0.078 * self.screen_h)
+                for _, raw_t, tx, ty in after_ocr:
+                    if abs(ty - uy) < y_tol and not self._is_static_cost_timer_row(after_ocr, raw_t, tx, ty):
+                        has_green = self.has_green_progress_bar(
+                            after_screen, tx, ty, self.screen_w, self.screen_h
+                        )
+                        parsed_t = self._parse_timer_seconds(raw_t, allow_mmss=has_green)
+                        if parsed_t is not None and (
+                            has_green or not any(abs(ty - aby) <= int(0.05 * self.screen_h) for _, aby in after_btns)
+                        ):
+                            verified_timer = parsed_t
+                            break
+            self._telemetry_log_outcome(
+                upgrade_action_id,
+                True,
+                upgrade_elapsed,
+                f"verified timer={verified_timer or 0}s",
+            )
+            timer_update = {b_name: verified_timer} if (verified_timer and normalize_building_name(b_name)) else None
+            if verified_timer:
+                detected_timers[b_name] = verified_timer
+                observed_idle_buildings.discard(b_name)
+                if shortest_timer is None or verified_timer < shortest_timer:
+                    shortest_timer = verified_timer
+            unlocked_deps = {
+                dep: 0.0
+                for dep, reqs in (self.brain.get("prerequisites", {}) or {}).items()
+                if isinstance(reqs, list) and b_name in reqs and dep in (self.brain.get("cooldowns", {}) or {})
+            }
+            idle_since = getattr(self, "_builder_idle_since", None)
+            idle_secs = max(0.0, time.time() - idle_since) if idle_since else 0.0
+            verified_reward = compute_progress_reward(
+                "verified",
+                verified_timer_sec=verified_timer or 600,
+                idle_builder_seconds=idle_secs,
+            )
+            self._builder_idle_since = None
+            reward_note = f"Upgrade verified ({verified_reward:+.2f})"
+            self.brain = save_brain(
+                building_deltas={b_name: verified_reward} if b_name in BUILDING_WHITELIST else None,
+                stat_deltas={"upgrades_started": 1},
+                cooldowns_update=unlocked_deps or None,
+                active_timers_update=timer_update,
+                learned_events_append=[
+                    {"name": b_name, "kind": "building", "note": reward_note}
+                ],
+            )
+            if unlocked_deps:
+                logger.info(
+                    f"[UNLOCKED] '{b_name}' upgraded -> cleared cooldowns for dependents: {sorted(unlocked_deps)}"
+                )
+            new_score = self.brain["building_scores"].get(b_name, score)
+            self._last_completed_action = f"upgrade:{b_name}"
+            logger.info(f"[REWARD] Verified upgrade for '{b_name}' ({verified_reward:+.2f})! New score: {new_score}")
+            diary(f"Upgrade started: {b_name} (verified)")
+            self._capture_first_seen_building(
+                after_screen, b_name, tap_point=(ux, uy), ocr_items=after_ocr
+            )
+            time.sleep(0.8)
+            help_screen, help_ocr = self.capture_state()
+            help_btns = self.find_building_upgrade_buttons(help_screen, help_ocr)
+            help_timers, _ = self.extract_row_timers(
+                help_screen, help_ocr, upgrade_buttons=help_btns
+            )
+            detected_timers.update(help_timers)
+            self.find_and_tap(help_screen, "templates/alliance_help.png")
+            time.sleep(0.8)
+            upgrades_this_cycle += 1
+
+        elif outcome == "blocked_popup":
+            prereq_deltas, prereq_list = self.extract_prereq_deltas(
+                after_ocr, b_name, boosted_this_cycle
+            )
+            self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, f"blocked_popup prereqs={prereq_list}")
+            learned_prereqs = [
+                {"name": p_name, "kind": "building", "note": f"Needed by {b_name} (+2.5)"}
+                for p_name in prereq_deltas
+            ]
+            self.brain = save_brain(
+                building_deltas=prereq_deltas,
+                prerequisites_update={b_name: prereq_list} if (prereq_list and b_name in BUILDING_WHITELIST) else None,
+                cooldowns_update={b_name: time.time() + BLOCKED_COOLDOWN_SECONDS} if b_name in BUILDING_WHITELIST else None,
+                learned_events_append=learned_prereqs or None,
+            )
+            score_note = (
+                f"score unchanged: {base_score}, effective priority: {score}"
+                if score != base_score
+                else f"score unchanged: {base_score}"
+            )
+            logger.info(
+                f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m ({score_note})."
+            )
+            if prereq_list:
+                req_text = (
+                    " and ".join(prereq_list)
+                    if len(prereq_list) == 2
+                    else ", ".join(prereq_list)
+                )
+                log_learned(f"[LEARNED] {b_name} needs {req_text} first.", logger_obj=logger)
+            prereq_label = learned_prereqs[0]["name"] if learned_prereqs else b_name
+            prereq_note = learned_prereqs[0]["note"] if learned_prereqs else f"{b_name} prerequisite popup"
+            capture_learned_knowledge_async(
+                after_screen,
+                label=prereq_label,
+                kind="popup",
+                reason="prerequisite-popup",
+                note=prereq_note,
+                source="bot_prereq",
+                ocr_items=after_ocr,
+                save_crop=True,
+                use_vision=False,
+            )
+            self.find_and_tap(after_screen, "templates/close_btn.png")
+            time.sleep(1.0)
+
+        elif outcome == "busy_or_resources":
+            self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, "busy_or_resources")
+            logger.info(
+                f"[INFO] '{b_name}' opened busy-builder or resource modal; closing without penalty."
+            )
+            self.find_and_tap(after_screen, "templates/close_btn.png")
+            time.sleep(1.0)
+            px1, px2, py1, py2 = self.scale_region("popup_modal")
+            modal_busy_builder = any(
+                px1 <= cx <= px2
+                and py1 <= cy <= py2
+                and re.search(
+                    r"\b(speed\s*up|builders?|hire|busy|queue)\b",
+                    f"{clean} {raw}",
+                    re.IGNORECASE,
+                )
+                for clean, raw, cx, cy in after_ocr
+            )
+            modal_insufficient_res = any(
+                px1 <= cx <= px2
+                and py1 <= cy <= py2
+                and re.search(r"\b(insufficient|replenish|lack)\b", f"{clean} {raw}", re.IGNORECASE)
+                for clean, raw, cx, cy in after_ocr
+            )
+            if modal_busy_builder or (not modal_insufficient_res and upgrades_this_cycle >= 1):
+                queues_full = True
+
+        else:
+            self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, "no_effect")
+            capture_event_photo_async(
+                after_screen,
+                reason="upgrade-failed",
+                label=b_name,
+                kind="building",
+                note=f"Upgrade {outcome}",
+                source="bot",
+                tap_point=(ux, uy),
+                ocr_items=after_ocr,
+                save_crop=True,
+            )
+            diary(f"Upgrade failed: {b_name} (no effect; photo saved)")
+            if getattr(self, "debug", False):
+                self.save_debug_snapshot(
+                    after_screen,
+                    after_ocr,
+                    reason=f"no_effect_{b_name}",
+                    tap_point=(ux, uy),
+                    extra={"building": b_name, "priority": score},
+                )
+            idle_since = getattr(self, "_builder_idle_since", None)
+            idle_secs = max(0.0, time.time() - idle_since) if idle_since else 0.0
+            penalty_delta = compute_progress_reward("no_effect", idle_builder_seconds=idle_secs)
+            self.brain = save_brain(
+                building_deltas={b_name: penalty_delta} if b_name in BUILDING_WHITELIST else None
+            )
+            new_score = self.brain["building_scores"].get(b_name, score)
+            logger.info(f"[PENALTY] Tap had no effect on '{b_name}' ({penalty_delta:+.2f}). Score -> {new_score}")
+            time.sleep(0.8)
+
+        return outcome, after_screen, after_ocr, after_btns, upgrades_this_cycle, shortest_timer, queues_full
+
     def check_buildings(self, city_screen: np.ndarray) -> int | None:
         logger.info("--- 2. Checking Building Management (RL Agent) ---")
         shortest_timer: int | None = None
         boosted_this_cycle: set[str] = set()
         logged_cooldowns: set[str] = set()
+        blocked_names_cycle: set[str] = set()
         detected_timers: dict[str, int] = {}
         observed_idle_buildings: set[str] = set()
 
@@ -2768,15 +3215,26 @@ class IKAutomationAgent:
         self.brain = load_brain()
         upgrades_this_cycle = 0
         queues_full = False
+        deferred_castle_seen = False
+        castle_done = False
+        swipes_down = 0
+        prev_page_sig: tuple | None = None
 
+        # Phase 1: Always upgrade below-Castle buildings first (Line 2 -> bottom across pages),
+        # filling ALL free builder slots (1, 2, 3, or 4) until queues are full or no lower targets remain.
         for page in range(4):
-            attempted_on_page: set[str] = set()
+            attempted_failed_rows_on_page: set[tuple[str, int]] = set()
+            attempted_exact_on_page: set[tuple[str, int, int]] = set()
+            page_iters = 0
+            page_has_other_buildings = False
+            cur_page_sig: tuple | None = None
 
-            while True:
+            while page_iters < 8:
+                page_iters += 1
                 screen, ocr_items = self.capture_state()
-                if page == 0 and not attempted_on_page:
+                if page == 0 and page_iters == 1:
                     self._capture_first_seen_screen(screen, "builder_menu", ocr_items)
-                upgrade_buttons = self.find_all_matches(screen, "templates/upgrade_btn.png")
+                upgrade_buttons = self.find_building_upgrade_buttons(screen, ocr_items)
 
                 # Only capture active upgrading timers shown on a green progress line
                 page_active_timers, page_idle = self.extract_row_timers(
@@ -2794,20 +3252,45 @@ class IKAutomationAgent:
                     if shortest_timer is None or page_min < shortest_timer:
                         shortest_timer = page_min
 
+                page_has_other_buildings = page_has_other_buildings or self._has_other_buildings_on_screen(
+                    ocr_items, exclude_name="Castle"
+                )
+                if page_iters == 1:
+                    x1_col, x2_col, _, _ = self.scale_region("building_name_col")
+                    col_labels = tuple(
+                        (str(raw or clean), cy)
+                        for clean, raw, cx, cy in ocr_items
+                        if x1_col <= cx <= x2_col
+                    )
+                    cur_page_sig = (col_labels, tuple(upgrade_buttons))
+                    if page > 0 and prev_page_sig is not None and cur_page_sig == prev_page_sig:
+                        break
+
                 if not upgrade_buttons:
                     break
 
                 now = time.time()
                 cooldowns = self.brain.get("cooldowns", {})
+                row_bucket_h = max(1.0, 0.08 * self.screen_h)
 
-                scored_targets: list[tuple[float, str, int, int]] = []
+                eligible_candidates: list[tuple[int, int, str, float]] = []
                 for ux, uy in upgrade_buttons:
-                    b_name = self.identify_building_for_button(ocr_items, uy)
-                    if not b_name or b_name in attempted_on_page:
+                    b_name = self.identify_building_for_button(ocr_items, uy, include_extra=True)
+                    if not b_name:
                         continue
                     self._capture_first_seen_building(
                         screen, b_name, tap_point=(ux, uy), ocr_items=ocr_items
                     )
+
+                    row_bucket = int(round(uy / row_bucket_h))
+                    if (
+                        b_name in blocked_names_cycle
+                        or (b_name, row_bucket) in attempted_failed_rows_on_page
+                        or (b_name, ux, uy) in attempted_exact_on_page
+                    ):
+                        continue
+                    if b_name == "Castle" and castle_done:
+                        continue
 
                     cd_until = cooldowns.get(b_name, 0.0)
                     if now < cd_until:
@@ -2815,223 +3298,162 @@ class IKAutomationAgent:
                             remaining_min = int((cd_until - now) / 60) + 1
                             logger.info(f"[COOLDOWN] Skipping '{b_name}' ({remaining_min}m remaining).")
                             logged_cooldowns.add(b_name)
-                        attempted_on_page.add(b_name)
+                        blocked_names_cycle.add(b_name)
                         continue
 
-                    base_score = self.brain["building_scores"].get(b_name, 0.0)
-                    score = self.compute_effective_building_priority(b_name, self.brain)
-                    try:
-                        tie_bonus = compute_pattern_tiebreaker_bonus(
-                            getattr(self, "_last_completed_action", None),
-                            f"upgrade:{b_name}",
-                        )
-                        score = round(score + min(MAX_PATTERN_TIEBREAKER_BONUS, max(0.0, tie_bonus)), 4)
-                    except Exception:
-                        pass
-                    if base_score <= -3.0 and random.random() > 0.15:
-                        logger.info(f"[SKIP] '{b_name}' (score: {base_score})")
-                        attempted_on_page.add(b_name)
-                        continue
+                    if b_name in BUILDING_WHITELIST:
+                        base_score = self.brain["building_scores"].get(b_name, 0.0)
+                        score = self.compute_effective_building_priority(b_name, self.brain)
+                        try:
+                            tie_bonus = compute_pattern_tiebreaker_bonus(
+                                getattr(self, "_last_completed_action", None),
+                                f"upgrade:{b_name}",
+                            )
+                            score = round(score + min(MAX_PATTERN_TIEBREAKER_BONUS, max(0.0, tie_bonus)), 4)
+                        except Exception:
+                            pass
+                        if base_score <= -3.0 and random.random() > 0.15:
+                            logger.info(f"[SKIP] '{b_name}' (score: {base_score})")
+                            blocked_names_cycle.add(b_name)
+                            continue
+                    else:
+                        base_score = 6.0
+                        score = 6.0
 
-                    scored_targets.append((score, b_name, ux, uy))
+                    eligible_candidates.append((ux, uy, b_name, score))
 
-                if not scored_targets:
+                if not eligible_candidates:
                     break
 
-                scored_targets.sort(key=lambda item: item[0], reverse=True)
-                chosen_target, explored = select_epsilon_greedy(scored_targets, epsilon=EPSILON_EXPLORE)
-                score, b_name, ux, uy = chosen_target
-                if explored:
-                    logger.info(f"[RL EXPLORE] Trying exploratory building '{b_name}' (epsilon={EPSILON_EXPLORE}).")
-                attempted_on_page.add(b_name)
-
-                logger.info(f"[ACTION] Trying '{b_name}' (priority: {score}) at ({ux}, {uy})...")
-                t_upgrade_start = time.monotonic()
-                upgrade_action_id = self._telemetry_log_action(
-                    "upgrade",
-                    target=b_name,
-                    params={"priority": score, "x": ux, "y": uy, "page": page},
+                non_castle_ordered, castle_ordered = self.order_building_upgrade_candidates(
+                    eligible_candidates
                 )
-                self.tap_point(ux, uy)
-                time.sleep(1.5)
 
-                outcome, after_screen, after_ocr = self._evaluate_upgrade_tap(
-                    screen, ocr_items, upgrade_buttons, uy
-                )
-                upgrade_elapsed = time.monotonic() - t_upgrade_start
-
-                if outcome == "verified":
-                    after_btns = self.find_all_matches(after_screen, "templates/upgrade_btn.png")
-                    after_row_timers, _ = self.extract_row_timers(
-                        after_screen, after_ocr, upgrade_buttons=after_btns
-                    )
-                    detected_timers.update(after_row_timers)
-                    verified_timer = after_row_timers.get(b_name)
-                    if verified_timer is None:
-                        # Fallback: pick green-bar timer on the tapped row if building label shifted
-                        y_tol = int(0.078 * self.screen_h)
-                        for _, raw_t, tx, ty in after_ocr:
-                            if abs(ty - uy) < y_tol:
-                                has_green = self.has_green_progress_bar(
-                                    after_screen, tx, ty, self.screen_w, self.screen_h
-                                )
-                                parsed_t = self._parse_timer_seconds(raw_t, allow_mmss=has_green)
-                                if parsed_t is not None and (
-                                    has_green or not any(abs(ty - aby) <= int(0.05 * self.screen_h) for _, aby in after_btns)
-                                ):
-                                    verified_timer = parsed_t
-                                    break
-                    self._telemetry_log_outcome(
-                        upgrade_action_id,
-                        True,
-                        upgrade_elapsed,
-                        f"verified timer={verified_timer or 0}s",
-                    )
-                    timer_update = {b_name: verified_timer} if verified_timer else None
-                    if verified_timer:
-                        detected_timers[b_name] = verified_timer
-                        observed_idle_buildings.discard(b_name)
-                        if shortest_timer is None or verified_timer < shortest_timer:
-                            shortest_timer = verified_timer
-                    unlocked_deps = {
-                        dep: 0.0
-                        for dep, reqs in (self.brain.get("prerequisites", {}) or {}).items()
-                        if isinstance(reqs, list) and b_name in reqs and dep in (self.brain.get("cooldowns", {}) or {})
-                    }
-                    idle_since = getattr(self, "_builder_idle_since", None)
-                    idle_secs = max(0.0, time.time() - idle_since) if idle_since else 0.0
-                    verified_reward = compute_progress_reward(
-                        "verified",
-                        verified_timer_sec=verified_timer or 600,
-                        idle_builder_seconds=idle_secs,
-                    )
-                    self._builder_idle_since = None
-                    reward_note = f"Upgrade verified ({verified_reward:+.2f})"
-                    self.brain = save_brain(
-                        building_deltas={b_name: verified_reward},
-                        stat_deltas={"upgrades_started": 1},
-                        cooldowns_update=unlocked_deps or None,
-                        active_timers_update=timer_update,
-                        learned_events_append=[
-                            {"name": b_name, "kind": "building", "note": reward_note}
-                        ],
-                    )
-                    if unlocked_deps:
+                if non_castle_ordered:
+                    if castle_ordered and not castle_done:
+                        deferred_castle_seen = True
+                    ux, uy, b_name, score = non_castle_ordered[0]
+                elif castle_ordered and not castle_done:
+                    if page == 0 and swipes_down == 0 and not page_has_other_buildings:
+                        ux, uy, b_name, score = castle_ordered[0]
+                    else:
+                        deferred_castle_seen = True
                         logger.info(
-                            f"[UNLOCKED] '{b_name}' upgraded -> cleared cooldowns for dependents: {sorted(unlocked_deps)}"
+                            "[PRIORITY] Deferring 'Castle' until lower buildings are checked first."
                         )
-                    new_score = self.brain["building_scores"].get(b_name, score)
-                    self._last_completed_action = f"upgrade:{b_name}"
-                    logger.info(f"[REWARD] Verified upgrade for '{b_name}' ({verified_reward:+.2f})! New score: {new_score}")
-                    diary(f"Upgrade started: {b_name} (verified)")
-                    self._capture_first_seen_building(
-                        after_screen, b_name, tap_point=(ux, uy), ocr_items=after_ocr
-                    )
-                    time.sleep(0.8)
-                    help_screen, help_ocr = self.capture_state()
-                    help_btns = self.find_all_matches(help_screen, "templates/upgrade_btn.png")
-                    help_timers, _ = self.extract_row_timers(
-                        help_screen, help_ocr, upgrade_buttons=help_btns
-                    )
-                    detected_timers.update(help_timers)
-                    self.find_and_tap(help_screen, "templates/alliance_help.png")
-                    time.sleep(0.8)
-                    upgrades_this_cycle += 1
-                    if upgrades_this_cycle >= 2:
                         break
-
-                elif outcome == "blocked_popup":
-                    prereq_deltas, prereq_list = self.extract_prereq_deltas(
-                        after_ocr, b_name, boosted_this_cycle
-                    )
-                    self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, f"blocked_popup prereqs={prereq_list}")
-                    learned_prereqs = [
-                        {"name": p_name, "kind": "building", "note": f"Needed by {b_name} (+2.5)"}
-                        for p_name in prereq_deltas
-                    ]
-                    self.brain = save_brain(
-                        building_deltas=prereq_deltas,
-                        prerequisites_update={b_name: prereq_list} if prereq_list else None,
-                        cooldowns_update={b_name: time.time() + BLOCKED_COOLDOWN_SECONDS},
-                        learned_events_append=learned_prereqs or None,
-                    )
-                    score_note = (
-                        f"score unchanged: {base_score}, effective priority: {score}"
-                        if score != base_score
-                        else f"score unchanged: {base_score}"
-                    )
-                    logger.info(
-                        f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m ({score_note})."
-                    )
-                    if prereq_list:
-                        req_text = (
-                            " and ".join(prereq_list)
-                            if len(prereq_list) == 2
-                            else ", ".join(prereq_list)
-                        )
-                        log_learned(f"[LEARNED] {b_name} needs {req_text} first.", logger_obj=logger)
-                    prereq_label = learned_prereqs[0]["name"] if learned_prereqs else b_name
-                    prereq_note = learned_prereqs[0]["note"] if learned_prereqs else f"{b_name} prerequisite popup"
-                    capture_learned_knowledge_async(
-                        after_screen,
-                        label=prereq_label,
-                        kind="popup",
-                        reason="prerequisite-popup",
-                        note=prereq_note,
-                        source="bot_prereq",
-                        ocr_items=after_ocr,
-                        save_crop=True,
-                        use_vision=False,
-                    )
-                    self.find_and_tap(after_screen, "templates/close_btn.png")
-                    time.sleep(1.0)
-
-                elif outcome == "busy_or_resources":
-                    self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, "busy_or_resources")
-                    logger.info(
-                        f"[INFO] '{b_name}' opened busy-builder or resource modal; closing without penalty."
-                    )
-                    self.find_and_tap(after_screen, "templates/close_btn.png")
-                    time.sleep(1.0)
-                    if any(re.search(r"\b(speed\s*up|builder)\b", c, re.IGNORECASE) for c, _, _, _ in after_ocr):
-                        queues_full = True
-                        break
-
                 else:
-                    self._telemetry_log_outcome(upgrade_action_id, False, upgrade_elapsed, "no_effect")
-                    capture_event_photo_async(
-                        after_screen,
-                        reason="upgrade-failed",
-                        label=b_name,
-                        kind="building",
-                        note=f"Upgrade {outcome}",
-                        source="bot",
-                        tap_point=(ux, uy),
-                        ocr_items=after_ocr,
-                        save_crop=True,
-                    )
-                    diary(f"Upgrade failed: {b_name} (no effect; photo saved)")
-                    if getattr(self, "debug", False):
-                        self.save_debug_snapshot(
-                            after_screen,
-                            after_ocr,
-                            reason=f"no_effect_{b_name}",
-                            tap_point=(ux, uy),
-                            extra={"building": b_name, "priority": score},
-                        )
-                    idle_since = getattr(self, "_builder_idle_since", None)
-                    idle_secs = max(0.0, time.time() - idle_since) if idle_since else 0.0
-                    penalty_delta = compute_progress_reward("no_effect", idle_builder_seconds=idle_secs)
-                    self.brain = save_brain(building_deltas={b_name: penalty_delta})
-                    new_score = self.brain["building_scores"].get(b_name, score)
-                    logger.info(f"[PENALTY] Tap had no effect on '{b_name}' ({penalty_delta:+.2f}). Score -> {new_score}")
-                    time.sleep(0.8)
+                    break
 
-            if upgrades_this_cycle >= 2 or queues_full:
+                base_score = self.brain["building_scores"].get(b_name, 6.0)
+                (
+                    outcome,
+                    after_screen,
+                    after_ocr,
+                    after_btns,
+                    upgrades_this_cycle,
+                    shortest_timer,
+                    queues_full,
+                ) = self._attempt_building_upgrade(
+                    screen=screen,
+                    ocr_items=ocr_items,
+                    upgrade_buttons=upgrade_buttons,
+                    b_name=b_name,
+                    score=score,
+                    base_score=base_score,
+                    ux=ux,
+                    uy=uy,
+                    page=page,
+                    boosted_this_cycle=boosted_this_cycle,
+                    detected_timers=detected_timers,
+                    observed_idle_buildings=observed_idle_buildings,
+                    upgrades_this_cycle=upgrades_this_cycle,
+                    shortest_timer=shortest_timer,
+                )
+
+                row_bucket = int(round(uy / row_bucket_h))
+                if b_name == "Castle":
+                    castle_done = True
+                if outcome == "verified":
+                    if after_btns == upgrade_buttons and len(after_ocr) == len(ocr_items):
+                        attempted_exact_on_page.add((b_name, ux, uy))
+                    if upgrades_this_cycle >= MAX_BUILDERS_PER_CYCLE:
+                        break
+                elif outcome == "blocked_popup":
+                    blocked_names_cycle.add(b_name)
+                elif outcome == "gem_blocked":
+                    attempted_exact_on_page.add((b_name, ux, uy))
+                else:
+                    if queues_full:
+                        break
+                    attempted_failed_rows_on_page.add((b_name, row_bucket))
+                    attempted_exact_on_page.add((b_name, ux, uy))
+
+            if cur_page_sig is not None:
+                prev_page_sig = cur_page_sig
+
+            if upgrades_this_cycle >= MAX_BUILDERS_PER_CYCLE or queues_full:
                 break
 
             if page < 3:
+                if not upgrade_buttons and not page_has_other_buildings and castle_done:
+                    break
+                if page > 0 and not upgrade_buttons and not page_has_other_buildings:
+                    break
                 self.swipe_down_list()
+                swipes_down += 1
+
+        # Phase 2: All lower buildings finished/checked — if builders are STILL idle, upgrade Castle last!
+        if (
+            deferred_castle_seen
+            and not castle_done
+            and not queues_full
+            and upgrades_this_cycle < MAX_BUILDERS_PER_CYCLE
+            and "Castle" not in blocked_names_cycle
+        ):
+            cooldowns = self.brain.get("cooldowns", {})
+            now = time.time()
+            if now < cooldowns.get("Castle", 0.0):
+                remaining_min = int((cooldowns.get("Castle", 0.0) - now) / 60) + 1
+                if "Castle" not in logged_cooldowns:
+                    logger.info(f"[COOLDOWN] Skipping 'Castle' ({remaining_min}m remaining).")
+            else:
+                if swipes_down > 0:
+                    logger.info("[PRIORITY] Returning to top row for deferred 'Castle' upgrade...")
+                    for _ in range(swipes_down):
+                        self.swipe_up_list()
+                screen, ocr_items = self.capture_state()
+                upgrade_buttons = self.find_building_upgrade_buttons(screen, ocr_items)
+                for ux, uy in upgrade_buttons:
+                    b_name = self.identify_building_for_button(ocr_items, uy, include_extra=True)
+                    if b_name == "Castle":
+                        base_score = self.brain["building_scores"].get("Castle", 10.0)
+                        score = self.compute_effective_building_priority("Castle", self.brain)
+                        (
+                            _outcome,
+                            _after_screen,
+                            _after_ocr,
+                            _after_btns,
+                            upgrades_this_cycle,
+                            shortest_timer,
+                            queues_full,
+                        ) = self._attempt_building_upgrade(
+                            screen=screen,
+                            ocr_items=ocr_items,
+                            upgrade_buttons=upgrade_buttons,
+                            b_name="Castle",
+                            score=score,
+                            base_score=base_score,
+                            ux=ux,
+                            uy=uy,
+                            page=0,
+                            boosted_this_cycle=boosted_this_cycle,
+                            detected_timers=detected_timers,
+                            observed_idle_buildings=observed_idle_buildings,
+                            upgrades_this_cycle=upgrades_this_cycle,
+                            shortest_timer=shortest_timer,
+                        )
+                        break
 
         # Sync active green-bar timers AND clear stale timers for buildings observed idle
         existing_timers = self.brain.get("active_timers", {})
@@ -3754,17 +4176,6 @@ class IKAutomationAgent:
                         self._was_paused_for_human = False
                         logger.info("[RESUME] You stopped playing - bot is playing again.")
                         self.recover_to_city()
-
-                    guard = self._get_safety_guard()
-                    cap_ok, used_cnt, cap_limit = guard.can_perform_action()
-                    low_headroom = cap_ok and cap_limit >= 20 and (cap_limit - used_cnt) < 6
-                    if not cap_ok or low_headroom:
-                        logger.warning(
-                            f"[SAFETY] Hourly action cap reached ({used_cnt}/{cap_limit} in last 60m) — waiting 60s."
-                        )
-                        if self._interruptible_sleep(60):
-                            continue
-                        continue
 
                     if not self.ensure_game_foreground():
                         time.sleep(15)
