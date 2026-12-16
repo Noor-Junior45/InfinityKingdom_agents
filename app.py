@@ -1310,6 +1310,121 @@ def filter_log_lines(
     return [e for e in entries if e[1] == level_filter]
 
 
+ERROR_CODE_GUIDE: tuple[dict[str, Any], ...] = (
+    {
+        "code": "Code 1",
+        "title": "Bot / Startup Error",
+        "meaning": "Bot process stopped due to a runtime exception or startup failure.",
+        "fix": "Read red [ERROR] lines on left, click Connect BlueStacks ADB, then click Start Bot.",
+        "tokens": ("exited with code 1", "exit code 1", "return code 1", "failed to start bot"),
+    },
+    {
+        "code": "Code 2",
+        "title": "Invalid Command / Flag",
+        "meaning": "Wrong CLI flag or broken script argument was passed at launch.",
+        "fix": "Launch IK-Agent normally via IK-Agent.exe or python app.py without custom arguments.",
+        "tokens": ("exited with code 2", "exit code 2", "unrecognized arguments"),
+    },
+    {
+        "code": "Code 130",
+        "title": "Manual Interrupt (Ctrl+C)",
+        "meaning": "Bot or terminal worker was stopped manually via Ctrl+C interrupt.",
+        "fix": "Normal manual stop. Click Start Bot whenever you want 24/7 automation back.",
+        "tokens": ("exited with code 130", "exit code 130", "keyboardinterrupt"),
+    },
+    {
+        "code": "0xC000013A",
+        "title": "Code 3221225786 (Closed)",
+        "meaning": "Windows closed the background console or killed the process externally.",
+        "fix": "Click Start Bot again; avoid closing console windows while the agent runs.",
+        "tokens": ("3221225786", "0xc000013a", "-1073741510"),
+    },
+    {
+        "code": "0xC0000005",
+        "title": "Code 3221225477 (Native Crash)",
+        "meaning": "OpenCV or ONNX graphics/OCR runtime hit a Windows memory access fault.",
+        "fix": "Switch BlueStacks graphics to OpenGL, update GPU drivers, or reinstall deps.",
+        "tokens": ("3221225477", "0xc0000005", "-1073741819", "access violation"),
+    },
+    {
+        "code": "WinError 10061",
+        "title": "Ollama Vision Offline",
+        "meaning": "Local Ollama Vision server (port 11434) is not running or refused connection.",
+        "fix": "Start Ollama ('ollama serve') or wait for auto-start; OCR + template matching still run.",
+        "tokens": ("10061", "actively refused", "ollama is offline", "make sure ollama is running"),
+    },
+    {
+        "code": "TIMED OUT",
+        "title": "Ollama / ADB Timeout",
+        "meaning": "Vision AI inference or ADB shell command took longer than 15-20s.",
+        "fix": "Pick lighter 'moondream' model in Vision Eyes or restart frozen BlueStacks.",
+        "tokens": ("timed out", "timeout"),
+    },
+    {
+        "code": "ADB Offline",
+        "title": "BlueStacks Disconnected",
+        "meaning": "Cannot connect to BlueStacks emulator on the configured ADB port.",
+        "fix": "In BlueStacks Settings -> Advanced, enable ADB, verify port (5555), click Connect ADB.",
+        "tokens": (
+            "no active adb",
+            "adb disconnected",
+            "cannot connect",
+            "unable to connect",
+            "failed to connect",
+            "device offline",
+        ),
+    },
+    {
+        "code": "BS Retry 3/3",
+        "title": "Emulator Launch Limit",
+        "meaning": "Watchdog failed to relaunch BlueStacks after 3 consecutive attempts.",
+        "fix": "Open BlueStacks manually once to City screen, then click Start Bot.",
+        "tokens": ("retry limit", "failed after 3", "hd-player.exe"),
+    },
+    {
+        "code": "Circuit Breaker",
+        "title": "Repeated Recovery Fails",
+        "meaning": "Game screen stayed stuck across multiple consecutive recovery attempts.",
+        "fix": "Return to Infinity Kingdom City screen inside BlueStacks and click Start Bot.",
+        "tokens": ("circuit breaker", "repeated failure"),
+    },
+    {
+        "code": "Safety Blocked",
+        "title": "No-Gem / Hourly Cap Guard",
+        "meaning": "Safety rule blocked a gem spend, occupied PvP tile, or hit the hourly cap.",
+        "fix": "Built-in account safety protection — automation resumes automatically.",
+        "tokens": ("safety blocked", "no-gems", "hourly action cap", "occupied"),
+    },
+    {
+        "code": "Logged Out",
+        "title": "Game Session Expired",
+        "meaning": "Infinity Kingdom logged out or detected a login from another device.",
+        "fix": "Sign back into your account inside BlueStacks; bot detects City screen and resumes.",
+        "tokens": ("logged out", "other device", "session expired"),
+    },
+    {
+        "code": "Learner Error",
+        "title": "Touch Stream Lost",
+        "meaning": "Auto Learner lost its ADB getevent listener (often after emulator restart).",
+        "fix": "Click Connect BlueStacks ADB if offline, then click Start Learner.",
+        "tokens": ("failed to start gameplay learner", "getevent", "[learner] [error]"),
+    },
+)
+
+
+def match_error_guide_codes(entries: list[tuple[str, str]] | collections.deque[tuple[str, str]]) -> set[str]:
+    """Returns ERROR_CODE_GUIDE codes matched by any recorded error/warning log line."""
+    matched: set[str] = set()
+    relevant_lines = [text.lower() for text, lvl in entries if lvl in ("error", "warning")]
+    if not relevant_lines:
+        return matched
+    for item in ERROR_CODE_GUIDE:
+        tokens = item.get("tokens", ())
+        if any(tok in line for line in relevant_lines for tok in tokens):
+            matched.add(str(item["code"]))
+    return matched
+
+
 def pick_fonts() -> tuple[str, str]:
     """Selects crisp native UI and monospace font families per platform."""
     if sys.platform.startswith("win"):
@@ -3101,8 +3216,11 @@ class IKAgentDashboard:
         console_row = tk.Frame(parent, bg=THEME["bg_recessed"])
         console_row.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
+        self._log_console_wrap = tk.Frame(console_row, bg=THEME["bg_recessed"])
+        self._log_console_wrap.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
         self.log_box = tk.Text(
-            console_row,
+            self._log_console_wrap,
             bg=THEME["bg_recessed"],
             fg=THEME["text_primary"],
             insertbackground=THEME["text_primary"],
@@ -3118,7 +3236,7 @@ class IKAgentDashboard:
             state=tk.DISABLED,
         )
         log_scroll = ttk.Scrollbar(
-            console_row,
+            self._log_console_wrap,
             orient=tk.VERTICAL,
             command=self.log_box.yview,
             style="Dark.Vertical.TScrollbar",
@@ -3134,6 +3252,81 @@ class IKAgentDashboard:
         self.log_box.tag_configure("learned", foreground="#2DD4BF")
         self.log_box.tag_configure("warning", foreground="#FBBF24")
         self.log_box.tag_configure("error", foreground="#F87171")
+
+        # Dedicated right-side Error Code Reference (packed beside _log_console_wrap only when Err filter is active)
+        self._error_guide_frame = tk.Frame(
+            console_row,
+            bg=THEME["bg_surface"],
+            width=self._s(265),
+        )
+        self._error_guide_frame.pack_propagate(False)
+        tk.Frame(self._error_guide_frame, bg=THEME["border"], width=1).pack(side=tk.LEFT, fill=tk.Y)
+
+        guide_inner = tk.Frame(self._error_guide_frame, bg=THEME["bg_surface"])
+        guide_inner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        guide_hdr = tk.Frame(
+            guide_inner,
+            bg=THEME["bg_header"],
+            padx=self._s(9),
+            pady=self._s(6),
+        )
+        guide_hdr.pack(side=tk.TOP, fill=tk.X)
+        tk.Frame(guide_inner, bg=THEME["border"], height=1).pack(side=tk.TOP, fill=tk.X)
+
+        tk.Label(
+            guide_hdr,
+            text="ERROR CODE MEANING",
+            font=(self.ui_font, 8, "bold"),
+            fg=THEME["text_primary"],
+            bg=THEME["bg_header"],
+            anchor="w",
+        ).pack(side=tk.LEFT)
+
+        self._error_guide_badge_var = tk.StringVar(value=f"{len(ERROR_CODE_GUIDE)} codes")
+        tk.Label(
+            guide_hdr,
+            textvariable=self._error_guide_badge_var,
+            font=(self.ui_font, 7, "bold"),
+            fg="#FCA5A5",
+            bg="#3A1D24",
+            padx=self._s(5),
+            pady=self._s(1),
+        ).pack(side=tk.RIGHT)
+
+        guide_body = tk.Frame(guide_inner, bg=THEME["bg_surface"])
+        guide_body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        self.error_guide_box = tk.Text(
+            guide_body,
+            bg=THEME["bg_surface"],
+            fg=THEME["text_secondary"],
+            font=(self.ui_font, 8),
+            width=32,
+            relief=tk.FLAT,
+            bd=0,
+            padx=self._s(9),
+            pady=self._s(7),
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+        )
+        guide_scroll = ttk.Scrollbar(
+            guide_body,
+            orient=tk.VERTICAL,
+            command=self.error_guide_box.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.error_guide_box.configure(yscrollcommand=guide_scroll.set)
+        self.error_guide_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        guide_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.error_guide_box.tag_configure("guide_code", foreground="#F87171", font=(self.mono_font, 8, "bold"))
+        self.error_guide_box.tag_configure("guide_match", foreground="#FECACA", font=(self.ui_font, 7, "bold"))
+        self.error_guide_box.tag_configure("guide_title", foreground=THEME["text_primary"], font=(self.ui_font, 8, "bold"))
+        self.error_guide_box.tag_configure("guide_meaning", foreground=THEME["text_secondary"], font=(self.ui_font, 8))
+        self.error_guide_box.tag_configure("guide_fix", foreground="#93C5FD", font=(self.ui_font, 8))
+        self._render_error_guide()
+        self._sync_error_guide_visibility()
 
     def _build_priority_page_contents(self, parent: Any) -> None:
         # Pack footer FIRST at bottom so it is never clipped at medium/compact heights
@@ -3575,11 +3768,14 @@ class IKAgentDashboard:
         added_visible: list[tuple[str, str]] = []
         show_in_view = self._active_log_source in ("all", source)
         adb_connected_seen: bool | None = None
+        saw_issue = False
         for ln in lines:
             level = classify_log_line(ln)
             entry = (ln, level)
             buf.append(entry)
             unified_buf.append(entry)
+            if level in ("error", "warning"):
+                saw_issue = True
             if self._is_adb_connected_message(ln):
                 adb_connected_seen = True
             elif self._is_adb_disconnected_message(ln):
@@ -3594,6 +3790,8 @@ class IKAgentDashboard:
 
         if show_in_view and added_visible:
             self._insert_log_entries(added_visible)
+        if self._active_log_level == "error" and saw_issue:
+            self._render_error_guide()
         if adb_connected_seen is not None:
             self._set_adb_button_connected(adb_connected_seen)
 
@@ -3665,6 +3863,46 @@ class IKAgentDashboard:
         visible = filter_log_lines(self._log_buffers[self._active_log_source], self._active_log_level)
         if visible:
             self._insert_log_entries(visible)
+        if self._active_log_level == "error":
+            self._render_error_guide()
+
+    def _render_error_guide(self) -> None:
+        if not hasattr(self, "error_guide_box"):
+            return
+        all_entries = self._log_buffers.get(self._active_log_source, ())
+        matched = match_error_guide_codes(all_entries)
+        ordered = sorted(
+            ERROR_CODE_GUIDE,
+            key=lambda item: (0 if item["code"] in matched else 1),
+        )
+        if hasattr(self, "_error_guide_badge_var"):
+            badge = f"{len(matched)} in log" if matched else f"{len(ERROR_CODE_GUIDE)} codes"
+            self._error_guide_badge_var.set(badge)
+
+        self.error_guide_box.configure(state=tk.NORMAL)
+        self.error_guide_box.delete("1.0", tk.END)
+        for idx, item in enumerate(ordered):
+            code = str(item["code"])
+            is_match = code in matched
+            self.error_guide_box.insert(tk.END, f"{code}: ", "guide_code")
+            self.error_guide_box.insert(tk.END, f"{item['title']}", "guide_title")
+            if is_match:
+                self.error_guide_box.insert(tk.END, "  [IN LOG]", "guide_match")
+            self.error_guide_box.insert(tk.END, "\n")
+            self.error_guide_box.insert(tk.END, f"{item['meaning']}\n", "guide_meaning")
+            self.error_guide_box.insert(tk.END, f"Fix: {item['fix']}\n", "guide_fix")
+            if idx < len(ordered) - 1:
+                self.error_guide_box.insert(tk.END, "\n", "guide_meaning")
+        self.error_guide_box.configure(state=tk.DISABLED)
+
+    def _sync_error_guide_visibility(self) -> None:
+        if not hasattr(self, "_error_guide_frame"):
+            return
+        if self._active_log_level == "error":
+            self._render_error_guide()
+            self._error_guide_frame.pack(side=tk.RIGHT, fill=tk.Y, before=self._log_console_wrap)
+        else:
+            self._error_guide_frame.pack_forget()
 
     def _switch_log_source(self, source: str) -> None:
         if source not in self._log_buffers or source == self._active_log_source:
@@ -3678,12 +3916,21 @@ class IKAgentDashboard:
         self._active_log_level = level
         for key, btn in self._level_buttons.items():
             active = key == level
-            btn._normal_bg = THEME["bg_selected"] if active else THEME["bg_recessed"]
+            if active and key == "error":
+                btn._normal_bg = "#3A1D24"
+                fg_color = "#FCA5A5"
+            elif active:
+                btn._normal_bg = THEME["bg_selected"]
+                fg_color = THEME["text_primary"]
+            else:
+                btn._normal_bg = THEME["bg_recessed"]
+                fg_color = THEME["text_muted"]
             btn.configure(
                 bg=btn._normal_bg,
-                fg=THEME["text_primary"] if active else THEME["text_muted"],
+                fg=fg_color,
                 font=(self.ui_font, 8, "bold" if active else "normal"),
             )
+        self._sync_error_guide_visibility()
         self._rerender_log_box()
 
     def clear_logs(self) -> None:

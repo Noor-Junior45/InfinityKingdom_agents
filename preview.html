@@ -864,6 +864,10 @@
 
     .mini-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
     .mini-btn.active { background: var(--bg-selected); color: var(--text-primary); }
+    .mini-btn[data-level="error"].active {
+      background: rgba(239, 68, 68, 0.18);
+      color: #FCA5A5;
+    }
 
     input.mini-search {
       height: 29px;
@@ -906,6 +910,183 @@
       display: flex;
       flex-direction: column;
       min-height: 0;
+    }
+
+    .slide-page.slide-page-logs {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr) auto;
+    }
+
+    .slide-page.slide-page-logs.has-error-guide {
+      grid-template-columns: minmax(0, 1fr) clamp(238px, 38%, 296px);
+    }
+
+    .slide-page.slide-page-logs > #logBox {
+      grid-column: 1;
+      grid-row: 1;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .slide-page.slide-page-logs > .page-footer {
+      grid-column: 1 / -1;
+      grid-row: 2;
+    }
+
+    .error-guide {
+      grid-column: 2;
+      grid-row: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .error-guide.hidden { display: none; }
+
+    .error-guide-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .error-guide-title {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .error-guide-count {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      color: #FCA5A5;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .error-guide-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .error-guide-card {
+      background: var(--bg-recessed);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .error-guide-card.matched {
+      border-color: rgba(248, 113, 113, 0.55);
+      border-left: 3px solid #F87171;
+      background: rgba(239, 68, 68, 0.08);
+    }
+
+    .error-guide-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .error-code-badge {
+      display: inline-block;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(248, 113, 113, 0.32);
+      color: #FCA5A5;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .error-code-name {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      flex: 1;
+      text-align: right;
+    }
+
+    .error-code-meaning {
+      font-size: 11px;
+      line-height: 1.38;
+      color: var(--text-secondary);
+    }
+
+    .error-code-fix {
+      font-size: 10.5px;
+      line-height: 1.35;
+      color: #93C5FD;
+    }
+
+    .error-matched-tag {
+      display: inline-block;
+      align-self: flex-start;
+      margin-top: 1px;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: rgba(248, 113, 113, 0.2);
+      color: #FECACA;
+    }
+
+    .log-empty-note {
+      color: var(--text-muted);
+      font-size: 11.5px;
+      padding: 4px 2px;
+    }
+
+    @media (max-width: 540px) {
+      .slide-page.slide-page-logs.has-error-guide {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: minmax(110px, 1fr) minmax(120px, 46%) auto;
+      }
+      .slide-page.slide-page-logs.has-error-guide > .error-guide {
+        grid-column: 1;
+        grid-row: 2;
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+      .slide-page.slide-page-logs.has-error-guide > .page-footer {
+        grid-row: 3;
+      }
     }
 
     .log-console {
@@ -1201,13 +1382,13 @@
     }
 
     /* Dark Scrollbar */
-    .log-console::-webkit-scrollbar, .table-scroll::-webkit-scrollbar { width: 9px; }
-    .log-console::-webkit-scrollbar-track, .table-scroll::-webkit-scrollbar-track { background: var(--bg-recessed); }
-    .log-console::-webkit-scrollbar-thumb, .table-scroll::-webkit-scrollbar-thumb {
+    .log-console::-webkit-scrollbar, .table-scroll::-webkit-scrollbar, .error-guide-list::-webkit-scrollbar { width: 9px; }
+    .log-console::-webkit-scrollbar-track, .table-scroll::-webkit-scrollbar-track, .error-guide-list::-webkit-scrollbar-track { background: var(--bg-recessed); }
+    .log-console::-webkit-scrollbar-thumb, .table-scroll::-webkit-scrollbar-thumb, .error-guide-list::-webkit-scrollbar-thumb {
       background: #2B3447;
       border-radius: 5px;
     }
-    .log-console::-webkit-scrollbar-thumb:hover, .table-scroll::-webkit-scrollbar-thumb:hover { background: #3D4B66; }
+    .log-console::-webkit-scrollbar-thumb:hover, .table-scroll::-webkit-scrollbar-thumb:hover, .error-guide-list::-webkit-scrollbar-thumb:hover { background: #3D4B66; }
 
     /* Modals */
     .modal-backdrop {
@@ -1367,8 +1548,15 @@
         <section id="slideViewport" class="slide-viewport" aria-label="Active workspace view">
           <div id="slideTrack" class="slide-track">
             <!-- Slide 1: Live Logs -->
-            <div class="slide-page" aria-label="Live Logs Panel">
+            <div id="logsSlidePage" class="slide-page slide-page-logs" aria-label="Live Logs Panel">
               <div id="logBox" class="log-console mono" role="log" aria-live="polite"></div>
+              <aside id="errorGuidePanel" class="error-guide hidden" aria-label="Error Code Meaning">
+                <div class="error-guide-header">
+                  <span class="error-guide-title">Error Code Meaning</span>
+                  <span id="errorGuideBadge" class="error-guide-count mono">13 codes</span>
+                </div>
+                <div id="errorGuideList" class="error-guide-list"></div>
+              </aside>
               <div class="page-footer">
                 <div class="footer-actions">
                   <button id="btnClearLogs" type="button" class="btn-footer-clear" title="Clear console logs">
@@ -1671,6 +1859,175 @@
       return `${nowStamp()} [OLLAMA] Pulling ${model.name} [${bar}] ${pctText}% · ${model.size}`;
     }
 
+    const ERROR_CODE_GUIDE = [
+      {
+        code: "Code 1",
+        title: "Bot / Startup Error",
+        meaning: "Bot process stopped due to a runtime exception or startup failure.",
+        fix: "Fix: Read red [ERROR] lines on left, click Connect BlueStacks ADB, then Start Bot.",
+        tokens: ["exited with code 1", "exit code 1", "return code 1", "failed to start bot"],
+      },
+      {
+        code: "Code 2",
+        title: "Invalid Command / Flag",
+        meaning: "Wrong CLI flag or broken script argument was passed at launch.",
+        fix: "Fix: Launch IK-Agent normally via IK-Agent.exe or python app.py.",
+        tokens: ["exited with code 2", "exit code 2", "unrecognized arguments"],
+      },
+      {
+        code: "Code 130",
+        title: "Manual Interrupt (Ctrl+C)",
+        meaning: "Bot or terminal worker was stopped manually via Ctrl+C interrupt.",
+        fix: "Fix: Normal manual stop. Click Start Bot to resume 24/7 automation.",
+        tokens: ["exited with code 130", "exit code 130", "keyboardinterrupt"],
+      },
+      {
+        code: "0xC000013A",
+        title: "Code 3221225786 (Closed)",
+        meaning: "Windows closed the background console or killed the process externally.",
+        fix: "Fix: Click Start Bot again; avoid closing console windows mid-run.",
+        tokens: ["3221225786", "0xc000013a", "-1073741510"],
+      },
+      {
+        code: "0xC0000005",
+        title: "Code 3221225477 (Native Crash)",
+        meaning: "OpenCV or ONNX graphics/OCR runtime hit a Windows memory access fault.",
+        fix: "Fix: Switch BlueStacks graphics to OpenGL, update GPU drivers, or reinstall deps.",
+        tokens: ["3221225477", "0xc0000005", "-1073741819", "access violation"],
+      },
+      {
+        code: "WinError 10061",
+        title: "Ollama Vision Offline",
+        meaning: "Local Ollama Vision server (port 11434) is not running or refused connection.",
+        fix: "Fix: Start Ollama ('ollama serve') or wait for auto-start; OCR still runs.",
+        tokens: ["10061", "actively refused", "ollama is offline", "make sure ollama is running"],
+      },
+      {
+        code: "TIMED OUT",
+        title: "Ollama / ADB Timeout",
+        meaning: "Vision AI inference or ADB shell command took longer than 15-20s.",
+        fix: "Fix: Pick lighter 'moondream' model in Vision Eyes or restart frozen BlueStacks.",
+        tokens: ["timed out", "timeout"],
+      },
+      {
+        code: "ADB Offline",
+        title: "BlueStacks Disconnected",
+        meaning: "Cannot connect to BlueStacks emulator on the configured ADB port.",
+        fix: "Fix: Enable ADB in BlueStacks Settings -> Advanced, verify port (5555), click Connect ADB.",
+        tokens: ["no active adb", "adb disconnected", "cannot connect", "unable to connect", "failed to connect", "device offline"],
+      },
+      {
+        code: "BS Retry 3/3",
+        title: "Emulator Launch Limit",
+        meaning: "Watchdog failed to relaunch BlueStacks after 3 consecutive attempts.",
+        fix: "Fix: Open BlueStacks manually once to City screen, then click Start Bot.",
+        tokens: ["retry limit", "failed after 3", "hd-player.exe"],
+      },
+      {
+        code: "Circuit Breaker",
+        title: "Repeated Recovery Fails",
+        meaning: "Game screen stayed stuck across multiple consecutive recovery attempts.",
+        fix: "Fix: Return to Infinity Kingdom City screen inside BlueStacks and click Start Bot.",
+        tokens: ["circuit breaker", "repeated failure"],
+      },
+      {
+        code: "Safety Blocked",
+        title: "No-Gem / Hourly Cap Guard",
+        meaning: "Safety rule blocked a gem spend, occupied PvP tile, or hit the hourly cap.",
+        fix: "Fix: Built-in account safety protection — automation resumes automatically.",
+        tokens: ["safety blocked", "no-gems", "hourly action cap", "occupied"],
+      },
+      {
+        code: "Logged Out",
+        title: "Game Session Expired",
+        meaning: "Infinity Kingdom logged out or detected a login from another device.",
+        fix: "Fix: Sign back into your account inside BlueStacks; bot detects City screen and resumes.",
+        tokens: ["logged out", "other device", "session expired"],
+      },
+      {
+        code: "Learner Error",
+        title: "Touch Stream Lost",
+        meaning: "Auto Learner lost its ADB getevent listener (often after emulator restart).",
+        fix: "Fix: Click Connect BlueStacks ADB if offline, then click Start Learner.",
+        tokens: ["failed to start gameplay learner", "getevent", "[learner] [error]"],
+      },
+    ];
+
+    function matchErrorGuideCodes(entries) {
+      const matched = new Set();
+      const issueLines = entries
+        .filter((e) => e.level === "error" || e.level === "warning")
+        .map((e) => String(e.text || "").toLowerCase());
+      if (issueLines.length === 0) return matched;
+      for (const item of ERROR_CODE_GUIDE) {
+        if (item.tokens.some((tok) => issueLines.some((line) => line.includes(tok)))) {
+          matched.add(item.code);
+        }
+      }
+      return matched;
+    }
+
+    function renderErrorGuide() {
+      const panel = $("errorGuidePanel");
+      const slidePage = $("logsSlidePage");
+      const list = $("errorGuideList");
+      const badge = $("errorGuideBadge");
+      if (!panel || !slidePage || !list) return;
+
+      const isErr = state.logLevel === "error";
+      panel.classList.toggle("hidden", !isErr);
+      slidePage.classList.toggle("has-error-guide", isErr);
+      if (!isErr) return;
+
+      const matched = matchErrorGuideCodes(state.logs);
+      const ordered = [...ERROR_CODE_GUIDE].sort((a, b) => {
+        const am = matched.has(a.code) ? 0 : 1;
+        const bm = matched.has(b.code) ? 0 : 1;
+        return am - bm;
+      });
+      if (badge) {
+        badge.textContent = matched.size > 0 ? `${matched.size} in log` : `${ERROR_CODE_GUIDE.length} codes`;
+      }
+
+      list.innerHTML = "";
+      for (const item of ordered) {
+        const isMatch = matched.has(item.code);
+        const card = document.createElement("div");
+        card.className = isMatch ? "error-guide-card matched" : "error-guide-card";
+
+        const top = document.createElement("div");
+        top.className = "error-guide-card-top";
+
+        const codeBadge = document.createElement("span");
+        codeBadge.className = "error-code-badge mono";
+        codeBadge.textContent = item.code;
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "error-code-name";
+        nameEl.textContent = item.title;
+        nameEl.title = item.title;
+
+        top.append(codeBadge, nameEl);
+
+        const meaningEl = document.createElement("div");
+        meaningEl.className = "error-code-meaning";
+        meaningEl.textContent = item.meaning;
+
+        const fixEl = document.createElement("div");
+        fixEl.className = "error-code-fix";
+        fixEl.textContent = item.fix;
+
+        card.append(top, meaningEl, fixEl);
+        if (isMatch) {
+          const tagEl = document.createElement("span");
+          tagEl.className = "error-matched-tag";
+          tagEl.textContent = "Detected in log";
+          card.append(tagEl);
+        }
+        list.append(card);
+      }
+    }
+
     function filterLogs(entries) {
       if (state.logLevel === "all") return entries;
       if (state.logLevel === "info") return entries.filter((e) => ["info", "success", "system", "learned"].includes(e.level));
@@ -1682,6 +2039,12 @@
       const all = state.logs;
       const visible = filterLogs(all);
       box.innerHTML = "";
+      if (visible.length === 0 && state.logLevel === "error") {
+        const empty = document.createElement("div");
+        empty.className = "log-empty-note";
+        empty.textContent = "No errors recorded yet. Runtime [ERROR] lines and exit codes appear here without hiding behind the Error Code guide.";
+        box.append(empty);
+      }
       for (const entry of visible) {
         const div = document.createElement("div");
         div.className = entry.inlineProgress ? "log-line log-inline-progress" : "log-line";
@@ -1703,6 +2066,7 @@
         }
         box.append(div);
       }
+      renderErrorGuide();
       if ($("autoScrollCheck").checked) box.scrollTop = box.scrollHeight;
     }
 

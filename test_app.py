@@ -53,13 +53,16 @@ class _FakeWidget:
     def cget(self, key):
         return self.config.get(key)
 
-    def pack(self, **_kwargs):
+    def pack(self, **kwargs):
+        self.packed = True
+        self.pack_kwargs = dict(kwargs)
         return self
 
     def pack_propagate(self, _flag):
         pass
 
     def pack_forget(self):
+        self.packed = False
         return self
 
     def place(self, **_kwargs):
@@ -3983,13 +3986,21 @@ class TestDashboardJourneys(unittest.TestCase):
         dash._apply_adb_feedback("cannot connect to 127.0.0.1:5565: refused")
         self.assertEqual(dash.btn_connect_adb.cget("text"), "Connect BlueStacks ADB")
 
-        # 5. Verify Log filtering, source switching, and truncation recovery
-        dash.append_log("2026-12-13 06:00:00 [ERROR] Sample error", source="bot")
+        # 5. Verify Log filtering, Error Code Reference visibility/non-overlap, source switching, and truncation recovery
+        self.assertFalse(getattr(dash._error_guide_frame, "packed", True))
+        dash.append_log("2026-12-16 23:00:56 [WARNING] Farming Bot exited with code 1.", source="bot")
+        dash.append_log("2026-12-13 06:00:00 [ERROR] Sample error: WinError 10061", source="bot")
         dash._switch_log_level("error")
         self.assertIn("Sample error", dash.log_box.content)
+        self.assertTrue(dash._error_guide_frame.packed)
+        self.assertEqual(dash._error_guide_frame.pack_kwargs.get("side"), self.fake_tk.RIGHT)
+        self.assertIs(dash._error_guide_frame.pack_kwargs.get("before"), dash._log_console_wrap)
+        self.assertIn("Code 1: Bot / Startup Error", dash.error_guide_box.content)
+        self.assertIn("[IN LOG]", dash.error_guide_box.content)
         dash._switch_log_source("learner")
         dash.append_log("2026-12-13 06:01:00 [LEARNED BUILDING] 'Wall' -> Priority: 9.5", source="learner")
         dash._switch_log_level("all")
+        self.assertFalse(dash._error_guide_frame.packed)
         self.assertIn("LEARNED BUILDING", dash.log_box.content)
 
         with tempfile.NamedTemporaryFile("w+", delete=False, encoding="utf-8") as tmp:
@@ -6728,6 +6739,37 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
                 m_plan.assert_not_called()
                 self.assertEqual(decision["fallback_reason"], "ollama_offline_cooldown")
                 self.assertEqual(plan[1], "buildings")
+
+    def test_error_code_guide_catalog_matching_and_preview_sync(self):
+        codes = {item["code"]: item for item in app.ERROR_CODE_GUIDE}
+        for required in ("Code 1", "Code 2", "Code 130", "WinError 10061", "TIMED OUT", "ADB Offline", "Logged Out"):
+            self.assertIn(required, codes)
+            self.assertTrue(codes[required]["meaning"])
+            self.assertTrue(codes[required]["fix"])
+
+        sample_entries = [
+            ("2026-12-16 23:00:56 [WARNING] Farming Bot exited with code 1.", "warning"),
+            ("2026-12-16 23:11:43 [ERROR] Ollama HTTP error: WinError 10061", "error"),
+            ("2026-12-16 23:12:00 [INFO] Normal city idle heartbeat", "info"),
+        ]
+        matched = app.match_error_guide_codes(sample_entries)
+        self.assertIn("Code 1", matched)
+        self.assertIn("WinError 10061", matched)
+        self.assertNotIn("Code 2", matched)
+
+        with open(os.path.join(app.BASE_DIR, "preview.html"), "r", encoding="utf-8") as fh:
+            preview_src = fh.read()
+        for token in (
+            'id="errorGuidePanel"',
+            'id="errorGuideList"',
+            "has-error-guide",
+            "ERROR_CODE_GUIDE",
+            "Code 1",
+            "WinError 10061",
+            "grid-column: 1;",
+            "grid-column: 2;",
+        ):
+            self.assertIn(token, preview_src)
 
 
 if __name__ == "__main__":
