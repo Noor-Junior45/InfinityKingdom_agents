@@ -3,7 +3,9 @@ import logging
 import math
 import os
 import re
+import shutil
 import socket
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -25,7 +27,7 @@ _DEFAULT_DATA_DIR = get_data_dir()
 DATA_DIR = _DEFAULT_DATA_DIR
 
 OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
-DEFAULT_PLANNER_TIMEOUT = 90.0
+DEFAULT_PLANNER_TIMEOUT = 20.0
 DEFAULT_PLANNER_TEMPERATURE = 0.2
 MIN_PLAN_CONFIDENCE = 0.5
 MAX_REASON_LENGTH = 200
@@ -58,6 +60,57 @@ _EST_BUILDING_SECONDS = {
 }
 
 _logger = logging.getLogger("IKPlanner")
+
+
+_LAST_OLLAMA_LAUNCH_AT = 0.0
+_OLLAMA_LAUNCH_COOLDOWN_SECONDS = 300.0
+
+
+def ensure_ollama_running(
+    *,
+    now: float | None = None,
+    popen_fn: Any = subprocess.Popen,
+    which_fn: Any = shutil.which,
+    path_exists: Any = os.path.exists,
+    os_name: str | None = None,
+) -> bool:
+    """Attempts to start local `ollama serve` silently once per cooldown when WinError 10061 occurs."""
+    global _LAST_OLLAMA_LAUNCH_AT
+    cur_now = float(now if now is not None else time.time())
+    if (cur_now - _LAST_OLLAMA_LAUNCH_AT) < _OLLAMA_LAUNCH_COOLDOWN_SECONDS:
+        return False
+    _LAST_OLLAMA_LAUNCH_AT = cur_now
+
+    exe = which_fn("ollama")
+    active_os = os.name if os_name is None else os_name
+    if not exe and active_os == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        candidates = [
+            os.path.join(local_app, "Programs", "Ollama", "ollama.exe") if local_app else "",
+            os.path.join(prog_files, "Ollama", "ollama.exe"),
+        ]
+        for cand in candidates:
+            if cand and path_exists(cand):
+                exe = cand
+                break
+    if not exe:
+        return False
+
+    try:
+        kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+        }
+        if active_os == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        _logger.warning("[OLLAMA] Local Ollama server refused connection — starting 'ollama serve' automatically...")
+        popen_fn([exe, "serve"], **kwargs)
+        return True
+    except Exception as exc:
+        _logger.debug(f"[OLLAMA] Auto-start skipped: {exc}")
+        return False
 
 
 def _sanitize_model_name(raw: str | None, default: str = "moondream") -> str:

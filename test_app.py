@@ -6636,9 +6636,103 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
             agent.use_ollama_planner = False
             self.assertFalse(agent.is_ollama_planner_enabled())
 
+    def test_log_fixes_cap_240_startup_offline_and_ollama_autostart(self):
+        import shutil
+        import urllib.error as _uerr
+
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+            import brain_lock
+            import planner as pl
+            import reliability as rel
+
+            # 1. Default cap 240 & shorter 20s planner timeout
+            self.assertEqual(rel.DEFAULT_HOURLY_ACTION_CAP, 240)
+            self.assertEqual(pl.DEFAULT_PLANNER_TIMEOUT, 20.0)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                self.assertEqual(rel.read_reliability_config(cfg_path)["hourly_action_cap"], 240)
+                self.assertEqual(app.load_launcher_config(cfg_path)["hourly_action_cap"], 240)
+
+            # 2. Safe __init__ when AdbClient.devices() fails during BlueStacks cold boot
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
+                shutil.copyfile(os.path.join(app.BASE_DIR, "agent_brain.default.json"), tmp_default)
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain))
+                    stack.enter_context(mock.patch.object(brain_lock, "DEFAULT_BRAIN_FILE", tmp_default))
+                    stack.enter_context(mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock))
+                    stack.enter_context(mock.patch.object(bot, "RapidOCR", return_value=mock.MagicMock()))
+                    stack.enter_context(mock.patch.object(bot, "AdbClient", side_effect=RuntimeError("ADB server not running")))
+                    stack.enter_context(mock.patch.object(bot, "diary"))
+                    stack.enter_context(mock.patch.object(bot, "archive_old_days"))
+                    stack.enter_context(mock.patch.object(bot, "check_photos_folder_size_warning"))
+                    m_wd = stack.enter_context(mock.patch.object(bot, "WatchdogManager"))
+                    m_wd.return_value.ensure_bluestacks_running.return_value = (True, "bluestacks_launched")
+                    m_wd.return_value.reconnect_adb.return_value = (None, "adb_reconnect_failed")
+                    stack.enter_context(mock.patch("time.sleep"))
+
+                    agent_boot = bot.IKAutomationAgent()
+                    self.assertIsNone(agent_boot.device)
+
+            # 3. ensure_ollama_running auto-starts ollama serve once per cooldown
+            pl._LAST_OLLAMA_LAUNCH_AT = 0.0
+            spawned = []
+            self.assertTrue(
+                pl.ensure_ollama_running(
+                    now=1000.0,
+                    which_fn=lambda name: r"C:\Ollama\ollama.exe" if name == "ollama" else None,
+                    popen_fn=lambda cmd, **_kw: spawned.append(cmd) or mock.MagicMock(),
+                    os_name="nt",
+                )
+            )
+            self.assertEqual(spawned, [[r"C:\Ollama\ollama.exe", "serve"]])
+            # Second call inside cooldown does not double-spawn
+            self.assertFalse(
+                pl.ensure_ollama_running(
+                    now=1020.0,
+                    which_fn=lambda name: r"C:\Ollama\ollama.exe",
+                    popen_fn=lambda cmd, **_kw: spawned.append(cmd),
+                )
+            )
+
+            # 4. WinError 10061 fast-skips for 25s even under force=True & triggers auto-start
+            class _FakeFrame:
+                shape = (1080, 1920, 3)
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.use_vision = True
+            agent.vision_model = "moondream"
+            agent._ollama_offline_until = 0.0
+            agent._last_ollama_conn_refused_at = 0.0
+            with mock.patch.object(bot.cv2, "resize", return_value=_FakeFrame(), create=True), mock.patch.object(
+                bot.cv2, "imencode", return_value=(True, b"jpg"), create=True
+            ), mock.patch.object(
+                bot.urllib.request, "urlopen", side_effect=_uerr.URLError("WinError 10061 connection refused")
+            ) as m_open, mock.patch.object(bot, "ensure_ollama_running") as m_start_ol:
+                self.assertIsNone(agent.ask_ollama_vision(_FakeFrame(), "freeze check", force=True))
+                self.assertIsNone(agent.ask_ollama_vision(_FakeFrame(), "freeze check 2", force=True))
+                self.assertEqual(m_open.call_count, 1)
+                m_start_ol.assert_called_once()
+
+            # 5. Offline planner fast-skips plan_next_action during offline cooldown
+            agent.brain = {"building_scores": {"Castle": 10.0}, "task_scores": {}, "cooldowns": {}}
+            agent.use_ollama_planner = True
+            agent._ollama_offline_until = time.time() + 120.0
+            with mock.patch.object(agent, "_refresh_ollama_availability", return_value=False), mock.patch.object(
+                bot, "enumerate_legal_actions", return_value=[{"id": "upgrade:Castle", "type": "builders", "target": "Castle", "est_seconds": 100, "cost_summary": "0"}]
+            ), mock.patch.object(bot, "plan_next_action") as m_plan:
+                plan, decision = agent.select_planner_stage_order(None, base_plan=["city_claims", "buildings", "world"])
+                m_plan.assert_not_called()
+                self.assertEqual(decision["fallback_reason"], "ollama_offline_cooldown")
+                self.assertEqual(plan[1], "buildings")
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

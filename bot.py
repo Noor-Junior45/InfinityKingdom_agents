@@ -44,9 +44,11 @@ from data_store import (
 )
 from planner import (
     discover_installed_ollama_model,
+    ensure_ollama_running,
     enumerate_legal_actions,
     plan_next_action,
     read_planner_config,
+    select_fallback_action,
 )
 from memory import (
     detect_and_store_skills_from_history,
@@ -63,6 +65,7 @@ from game_state import (
     log_state,
 )
 from reliability import (
+    DEFAULT_HOURLY_ACTION_CAP,
     AlertManager,
     CircuitBreaker,
     DailyScheduler,
@@ -762,9 +765,11 @@ class IKAutomationAgent:
         self._current_diary_date: str = date_str_for()
         self._session_recoveries: int = 0
         self._ollama_offline_until: float = 0.0
+        self._last_ollama_conn_refused_at: float = 0.0
         self._resolved_vision_model: str | None = None
         self._resolved_planner_model: str | None = None
         self._ollama_tags_checked_at: float = 0.0
+        self._bs_retry_limit_at: float = 0.0
         self._last_unknown_screen_sig: str = ""
         self._last_cycle_frame: Any = None
         self._last_cycle_ocr: list[tuple[str, str, int, int]] = []
@@ -781,17 +786,26 @@ class IKAutomationAgent:
             logger.debug(f"[ARCHIVE] Startup archive skipped: {exc}")
         diary("Bot started")
 
-        client = AdbClient(host=host, port=port)
-        devices = client.devices()
+        devices: list[Any] = []
+        try:
+            client = AdbClient(host=host, port=port)
+            devices = list(client.devices() or [])
+        except Exception as exc:
+            logger.warning(f"[WATCHDOG] Initial ADB client query skipped ({exc}); launching/reconnecting...")
+
         if not devices:
-            wd = self._get_watchdog()
-            wd.ensure_bluestacks_running()
-            for _attempt in range(3):
-                reconnected, _ = wd.reconnect_adb()
-                if reconnected is not None:
-                    devices = [reconnected]
-                    break
-                time.sleep(5)
+            try:
+                wd = self._get_watchdog()
+                wd.ensure_bluestacks_running()
+                for _attempt in range(3):
+                    reconnected, _ = wd.reconnect_adb()
+                    if reconnected is not None:
+                        devices = [reconnected]
+                        break
+                    time.sleep(5)
+            except Exception as exc:
+                logger.warning(f"[WATCHDOG] Startup BlueStacks/ADB wait encountered error ({exc}); continuing 24/7 loop...")
+
         if not devices:
             logger.warning(
                 "[WATCHDOG] No BlueStacks ADB device found at startup — staying active 24/7 and waiting for ADB..."
@@ -800,7 +814,10 @@ class IKAutomationAgent:
             return
 
         self.device = devices[0]
-        self._verify_resolution()
+        try:
+            self._verify_resolution()
+        except Exception as exc:
+            logger.warning(f"[WATCHDOG] Resolution check deferred during cold boot ({exc}); continuing 24/7 loop...")
         logger.info(
             f"Connected to {self.device.serial} ({self.screen_w}x{self.screen_h}) - "
             f"Agent Ready (Ollama Vision: {'ON [' + self.vision_model + ']' if self.use_vision else 'OFF'}"
@@ -810,7 +827,11 @@ class IKAutomationAgent:
     def _verify_resolution(self) -> None:
         if self.device is None:
             return
-        wm_out = self.device.shell("wm size")
+        try:
+            wm_out = self.device.shell("wm size")
+        except Exception as exc:
+            logger.warning(f"Skipping resolution check ({exc}); keeping default {BASE_WIDTH}x{BASE_HEIGHT}.")
+            return
         match = re.search(r"(\d+)x(\d+)", wm_out)
         if not match:
             logger.warning(f"Could not read screen resolution from 'wm size': {wm_out.strip()}")
@@ -864,13 +885,13 @@ class IKAutomationAgent:
 
         if not hasattr(self, "safety_guard") or self.safety_guard is None:
             self.safety_guard = SafetyGuard(
-                hourly_action_cap=int(cfg.get("hourly_action_cap", 60)),
+                hourly_action_cap=int(cfg.get("hourly_action_cap", DEFAULT_HOURLY_ACTION_CAP)),
                 delay_enabled=bool(cfg.get("human_delay_enabled", True)),
                 delay_min=float(cfg.get("human_delay_min", 0.35)),
                 delay_max=float(cfg.get("human_delay_max", 1.15)),
             )
         else:
-            self.safety_guard.hourly_action_cap = max(1, int(cfg.get("hourly_action_cap", 60)))
+            self.safety_guard.hourly_action_cap = max(1, int(cfg.get("hourly_action_cap", DEFAULT_HOURLY_ACTION_CAP)))
             self.safety_guard.delay_enabled = bool(cfg.get("human_delay_enabled", True))
             self.safety_guard.delay_min = float(cfg.get("human_delay_min", 0.35))
             self.safety_guard.delay_max = max(self.safety_guard.delay_min, float(cfg.get("human_delay_max", 1.15)))
@@ -978,6 +999,32 @@ class IKAutomationAgent:
         legal = enumerate_legal_actions(game_state, self.brain)
         if not legal:
             return plan, None
+        stage_map = {
+            "builders": "buildings",
+            "troops": "military",
+            "research": "research",
+            "world": "world",
+        }
+        now = time.time()
+        offline_until = float(getattr(self, "_ollama_offline_until", 0.0) or 0.0)
+        if offline_until > now and not self._refresh_ollama_availability(force=False):
+            fb = select_fallback_action(legal, self.brain)
+            fb_type = str((fb or {}).get("type") or "")
+            if fb_type in stage_map and stage_map[fb_type] in plan:
+                stg = stage_map[fb_type]
+                plan = [s for s in plan if s != stg]
+                insert_at = 1 if ("city_claims" in plan and plan[0] == "city_claims") else 0
+                plan.insert(insert_at, stg)
+            return plan, {
+                "chosen": str((fb or {}).get("id") or ""),
+                "chosen_type": fb_type,
+                "chosen_target": str((fb or {}).get("target") or ""),
+                "reason": "ollama_offline_cooldown",
+                "confidence": 0.0,
+                "fallback_used": True,
+                "fallback_reason": "ollama_offline_cooldown",
+            }
+
         resolved_model = getattr(self, "_resolved_planner_model", None)
         plan_kwargs: dict[str, Any] = {
             "legal_actions": legal,
@@ -995,6 +1042,11 @@ class IKAutomationAgent:
         cfg = getattr(self, "_reliability_cfg", None) or read_reliability_config()
         low_thresh = float(cfg.get("planner_low_confidence_threshold", 0.65))
         fb_reason = str(decision.get("fallback_reason") or "")
+        if fb_reason.startswith("ollama_offline:") or fb_reason.startswith("ollama_timeout:"):
+            self._ollama_offline_until = time.time() + OLLAMA_OFFLINE_COOLDOWN_SECONDS
+            if fb_reason.startswith("ollama_offline:"):
+                self._last_ollama_conn_refused_at = time.time()
+                ensure_ollama_running()
         conf_val = float(decision.get("confidence") or 0.0)
         if fb_reason.startswith("validation_failed:confidence_below_threshold") or (0.0 < conf_val < low_thresh):
             self._get_alert_manager().send_alert(
@@ -1002,12 +1054,6 @@ class IKAutomationAgent:
                 "Planner Low-Confidence Decision",
                 f"chosen={chosen_id}, confidence={conf_val:.2f} (< {low_thresh:.2f}), reason={decision.get('reason')}",
             )
-        stage_map = {
-            "builders": "buildings",
-            "troops": "military",
-            "research": "research",
-            "world": "world",
-        }
         promoted_stages: list[str] = []
         if chosen_id.startswith("skill:"):
             sk = get_skill_by_id(chosen_id)
@@ -1059,7 +1105,20 @@ class IKAutomationAgent:
         if not wd._probe_device(dev):
             bs_ok, bs_reason = wd.ensure_bluestacks_running()
             if not bs_ok and bs_reason == "bluestacks_retry_limit_reached":
-                logger.error("[WATCHDOG] BlueStacks retry limit reached; cannot start emulator.")
+                now = time.time()
+                limit_at = float(getattr(self, "_bs_retry_limit_at", 0.0) or 0.0)
+                if limit_at <= 0.0:
+                    self._bs_retry_limit_at = now
+                elif (now - limit_at) >= 600.0:
+                    logger.info("[WATCHDOG] 10m cooldown elapsed — resetting BlueStacks relaunch counter for 24/7 recovery.")
+                    wd.bs_retry_count = 0
+                    wd.next_bs_retry_at = 0.0
+                    self._bs_retry_limit_at = 0.0
+                    bs_ok, bs_reason = wd.ensure_bluestacks_running()
+            if bs_ok:
+                self._bs_retry_limit_at = 0.0
+            if not bs_ok and bs_reason == "bluestacks_retry_limit_reached":
+                logger.warning("[WATCHDOG] BlueStacks retry limit reached; waiting 10m before next relaunch cycle.")
                 return False
             new_dev, adb_status = wd.reconnect_adb(current_device=dev)
             if new_dev is None:
@@ -1494,6 +1553,9 @@ class IKAutomationAgent:
             return None
         now = time.time()
         offline_until = float(getattr(self, "_ollama_offline_until", 0.0) or 0.0)
+        last_refused = float(getattr(self, "_last_ollama_conn_refused_at", 0.0) or 0.0)
+        if (now - last_refused) < 25.0:
+            return None
         if not force and offline_until > now:
             return None
         if not callable(getattr(cv2, "resize", None)) or not callable(getattr(cv2, "imencode", None)):
@@ -1526,8 +1588,9 @@ class IKAutomationAgent:
             OLLAMA_URL, data=payload, headers={"Content-Type": "application/json"}
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 self._ollama_offline_until = 0.0
+                self._last_ollama_conn_refused_at = 0.0
                 body = json.loads(resp.read().decode("utf-8"))
                 raw_reply = body.get("response", "{}")
                 match = re.search(r"\{.*\}", raw_reply, re.DOTALL)
@@ -1539,7 +1602,16 @@ class IKAutomationAgent:
                     logger.debug(f"[VISION] Rejected placeholder/empty VLM reply: {raw_reply[:160]}")
                 return cleaned
         except Exception as e:
+            err_txt = str(e).lower()
+            is_refused = (
+                isinstance(e, ConnectionRefusedError)
+                or "10061" in err_txt
+                or "refused" in err_txt
+            )
             self._ollama_offline_until = time.time() + OLLAMA_OFFLINE_COOLDOWN_SECONDS
+            if is_refused:
+                self._last_ollama_conn_refused_at = time.time()
+                ensure_ollama_running()
             logger.warning(
                 f"[VISION] Ollama request skipped/unavailable (cooldown {int(OLLAMA_OFFLINE_COOLDOWN_SECONDS)}s): {e}"
             )
@@ -2883,8 +2955,13 @@ class IKAutomationAgent:
                         cooldowns_update={b_name: time.time() + BLOCKED_COOLDOWN_SECONDS},
                         learned_events_append=learned_prereqs or None,
                     )
+                    score_note = (
+                        f"score unchanged: {base_score}, effective priority: {score}"
+                        if score != base_score
+                        else f"score unchanged: {base_score}"
+                    )
                     logger.info(
-                        f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m (score unchanged: {score})."
+                        f"[COOLDOWN SET] '{b_name}' blocked by prerequisites; skipped for 30m ({score_note})."
                     )
                     if prereq_list:
                         req_text = (
@@ -3680,7 +3757,8 @@ class IKAutomationAgent:
 
                     guard = self._get_safety_guard()
                     cap_ok, used_cnt, cap_limit = guard.can_perform_action()
-                    if not cap_ok:
+                    low_headroom = cap_ok and cap_limit >= 20 and (cap_limit - used_cnt) < 6
+                    if not cap_ok or low_headroom:
                         logger.warning(
                             f"[SAFETY] Hourly action cap reached ({used_cnt}/{cap_limit} in last 60m) — waiting 60s."
                         )

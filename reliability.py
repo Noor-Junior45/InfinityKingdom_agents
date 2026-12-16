@@ -26,7 +26,7 @@ DATA_DIR = _DEFAULT_DATA_DIR
 
 _logger = logging.getLogger("IKAgent")
 
-DEFAULT_HOURLY_ACTION_CAP = 60
+DEFAULT_HOURLY_ACTION_CAP = 240
 DEFAULT_MAX_FAILED_RECOVERIES = 5
 DEFAULT_SERVER_RESET_HOUR = 0
 DEFAULT_SERVER_TIMEZONE = "UTC"
@@ -179,7 +179,7 @@ def read_reliability_config(config_path: str | None = None) -> dict[str, Any]:
 
     try:
         cap = int(raw.get("hourly_action_cap", DEFAULT_HOURLY_ACTION_CAP))
-        cfg["hourly_action_cap"] = max(1, min(1000, cap))
+        cfg["hourly_action_cap"] = max(1, min(2000, cap))
     except (TypeError, ValueError):
         cfg["hourly_action_cap"] = DEFAULT_HOURLY_ACTION_CAP
 

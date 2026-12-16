@@ -1357,7 +1357,7 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         "bluestacks_path": "",
         "server_timezone": "UTC",
         "server_reset_hour": 0,
-        "hourly_action_cap": 60,
+        "hourly_action_cap": 240,
         "human_delay_enabled": True,
         "human_delay_min": 0.35,
         "human_delay_max": 1.15,
@@ -1405,7 +1405,7 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
             "bluestacks_path": str(raw.get("bluestacks_path") or "").strip(),
             "server_timezone": str(raw.get("server_timezone") or "UTC").strip() or "UTC",
             "server_reset_hour": _clamp_int_cfg(raw.get("server_reset_hour", 0), 0, 0, 23),
-            "hourly_action_cap": _clamp_int_cfg(raw.get("hourly_action_cap", 60), 60, 1, 1000),
+            "hourly_action_cap": _clamp_int_cfg(raw.get("hourly_action_cap", 240), 240, 1, 2000),
             "human_delay_enabled": bool(raw.get("human_delay_enabled", True)),
             "human_delay_min": d_min,
             "human_delay_max": d_max,
@@ -1464,7 +1464,7 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
             "bluestacks_path": str(merged.get("bluestacks_path") or "").strip(),
             "server_timezone": str(merged.get("server_timezone") or "UTC").strip() or "UTC",
             "server_reset_hour": _clamp_int_cfg(merged.get("server_reset_hour", 0), 0, 0, 23),
-            "hourly_action_cap": _clamp_int_cfg(merged.get("hourly_action_cap", 60), 60, 1, 1000),
+            "hourly_action_cap": _clamp_int_cfg(merged.get("hourly_action_cap", 240), 240, 1, 2000),
             "human_delay_enabled": bool(merged.get("human_delay_enabled", True)),
             "human_delay_min": d_min,
             "human_delay_max": d_max,
@@ -2354,7 +2354,7 @@ class IKAgentDashboard:
         self.bluestacks_path_var = tk.StringVar(value=str(prefs.get("bluestacks_path") or ""))
         self.server_tz_var = tk.StringVar(value=str(prefs.get("server_timezone") or "UTC"))
         self.server_reset_hour_var = tk.StringVar(value=str(prefs.get("server_reset_hour", 0)))
-        self.hourly_action_cap_var = tk.StringVar(value=str(prefs.get("hourly_action_cap", 60)))
+        self.hourly_action_cap_var = tk.StringVar(value=str(prefs.get("hourly_action_cap", 240)))
         self.human_delay_enabled_var = tk.BooleanVar(value=prefs.get("human_delay_enabled", True))
         self.stop_on_failure_var = tk.BooleanVar(value=prefs.get("stop_on_repeated_failure", False))
         self.max_failed_recoveries_var = tk.StringVar(value=str(prefs.get("max_failed_recoveries", 5)))
@@ -2467,7 +2467,7 @@ class IKAgentDashboard:
                 "bluestacks_path": self.bluestacks_path_var.get().strip(),
                 "server_timezone": self.server_tz_var.get().strip() or "UTC",
                 "server_reset_hour": _clamp_int_cfg(self.server_reset_hour_var.get(), 0, 0, 23),
-                "hourly_action_cap": _clamp_int_cfg(self.hourly_action_cap_var.get(), 60, 1, 1000),
+                "hourly_action_cap": _clamp_int_cfg(self.hourly_action_cap_var.get(), 240, 1, 2000),
                 "human_delay_enabled": self.human_delay_enabled_var.get(),
                 "stop_on_repeated_failure": self.stop_on_failure_var.get(),
                 "max_failed_recoveries": _clamp_int_cfg(self.max_failed_recoveries_var.get(), 5, 1, 50),
