@@ -868,6 +868,10 @@
       background: rgba(239, 68, 68, 0.18);
       color: #FCA5A5;
     }
+    .mini-btn[data-level="recovery"].active {
+      background: rgba(56, 189, 248, 0.16);
+      color: #7DD3FC;
+    }
 
     input.mini-search {
       height: 29px;
@@ -1533,6 +1537,7 @@
               <button type="button" class="mini-btn" data-level="info">Info</button>
               <button type="button" class="mini-btn" data-level="warning">Warn</button>
               <button type="button" class="mini-btn" data-level="error">Err</button>
+              <button type="button" class="mini-btn" data-level="recovery" title="Isolate 1-minute freeze detections and automatic home screen recovery events">Freeze/Home</button>
             </div>
             <label class="check-wrap" style="font-size:12px;">
               <input id="autoScrollCheck" type="checkbox" checked />
@@ -1782,6 +1787,34 @@
       return [true, mins > 0 ? `Cooldown ${mins}m ${String(secs).padStart(2, "0")}s` : `Cooldown ${secs}s`];
     }
 
+    const PAUSED_TIMER_REGEX = /\[PAUSED TIMER\]\s*Bot start in\s+(\d+)s/i;
+    const FREEZE_RECOVERY_LOG_TOKENS = [
+      "[ollama watchdog]",
+      "[freeze",
+      "freeze detected",
+      "frozen_same_screen",
+      "no active task performing",
+      "60s page inactivity",
+      "[recovery",
+      "[vision recovery]",
+      "[24/7 recovery]",
+      "[overlay exit]",
+      "return to city",
+      "returning to city home screen",
+      "returned to home screen",
+      "recovered to city",
+      "recovery to city",
+      "restarted into foreground",
+      "cleanly on city screen",
+      "to the city home screen",
+      "back to city home screen",
+    ];
+
+    function isFreezeOrRecoveryLog(line) {
+      const low = String(line || "").toLowerCase();
+      return FREEZE_RECOVERY_LOG_TOKENS.some((tok) => low.includes(tok));
+    }
+
     function classifyLog(line) {
       const up = line.toUpperCase();
       if (up.includes("[TESTER]")) {
@@ -1792,7 +1825,14 @@
       }
       if (up.includes("[ERROR]") || up.includes("FAILED") || up.includes("EXCEPTION")) return "error";
       if (up.includes("[LEARNED]") || up.includes("[LEARNED ")) return "learned";
-      if (up.includes("[WARNING]") || up.includes("[WARN]") || up.includes("COOLDOWN") || up.includes("[PAUSED]")) return "warning";
+      if (
+        up.includes("[WARNING]")
+        || up.includes("[WARN]")
+        || up.includes("COOLDOWN")
+        || up.includes("[PAUSED]")
+        || up.includes("[PAUSED TIMER]")
+        || up.includes("[HUMAN PAUSE]")
+      ) return "warning";
       if (up.includes("[RESUME]") || up.includes("[UNLOCKED]") || up.includes("[ADAPTIVE]") || up.includes("[VISION") || up.includes("[KNOWLEDGE]") || up.includes("UPGRADE STARTED") || up.includes("CONNECTED TO") || up.includes("READY")) return "success";
       if (up.includes("[UI]") || up.includes("[ADB]") || up.includes("[SETUP]") || up.includes("[DEBUG") || up.includes("[DIAG]")) return "system";
       return "info";
@@ -1815,9 +1855,26 @@
       const formatted = source === "learner" && !line.includes("[LEARNER]")
         ? line.replace(/(\[INFO\]|\[WARNING\]|\[ERROR\])/, "[LEARNER]")
         : line;
+      const timerMatch = formatted.match(PAUSED_TIMER_REGEX);
+      if (timerMatch) {
+        const secs = Math.max(0, Math.min(60, Number(timerMatch[1])));
+        state.humanPauseActive = secs > 0;
+        state.humanPauseRemaining = secs;
+        state.humanPauseLastTickMs = Date.now();
+        upsertLog("human_pause_timer", formatted, source, true);
+        return;
+      }
       const entry = { text: formatted, level: classifyLog(formatted), key: null, inlineProgress: false };
       state.logs.push(entry);
       if (state.logs.length > 2000) state.logs.shift();
+      if (formatted.toUpperCase().includes("[RESUME]")) {
+        const hadTimer = Boolean(state.humanPauseActive) || state.logs.some((e) => e.key === "human_pause_timer");
+        state.humanPauseActive = false;
+        state.humanPauseRemaining = 0;
+        if (hadTimer) {
+          upsertLog("human_pause_timer", `${nowStamp()} [PAUSED TIMER] Bot start in 0s (resumed).`, source, true);
+        }
+      }
       renderLogs();
       if (isAdbConnectedLogLine(formatted)) {
         setAdbButtonConnected(true);
@@ -2031,6 +2088,7 @@
     function filterLogs(entries) {
       if (state.logLevel === "all") return entries;
       if (state.logLevel === "info") return entries.filter((e) => ["info", "success", "system", "learned"].includes(e.level));
+      if (state.logLevel === "recovery") return entries.filter((e) => isFreezeOrRecoveryLog(e.text));
       return entries.filter((e) => e.level === state.logLevel);
     }
 
@@ -2043,6 +2101,11 @@
         const empty = document.createElement("div");
         empty.className = "log-empty-note";
         empty.textContent = "No errors recorded yet. Runtime [ERROR] lines and exit codes appear here without hiding behind the Error Code guide.";
+        box.append(empty);
+      } else if (visible.length === 0 && state.logLevel === "recovery") {
+        const empty = document.createElement("div");
+        empty.className = "log-empty-note";
+        empty.textContent = "No 1-minute freeze detections or automatic home-screen recovery events recorded yet.";
         box.append(empty);
       }
       for (const entry of visible) {
@@ -2565,6 +2628,8 @@
       appendLog(`${nowStamp()} [INFO] --- 3. Checking Troop Training & Hospital Healing ---`, "bot");
       appendLog(`${nowStamp()} [INFO] Tapped templates/military_menu.png at (53, 361) [conf: 0.99]`, "bot");
       appendLog(`${nowStamp()} [INFO] --- 4. Checking Academy Research ---`, "bot");
+      appendLog(`${nowStamp()} [WARNING] [OLLAMA WATCHDOG] No active task performing on 'missions:alliance' for 60s — returning to City home screen.`, "bot");
+      appendLog(`${nowStamp()} [INFO] [RECOVERY] Returned to City home screen cleanly via templates/back_arrow.png.`, "bot");
       appendLog(`${nowStamp()} [WARNING] Skipping templates/research_menu.png: template larger than screen frame.`, "bot");
       appendLog(`${nowStamp()} [INFO] --- 5. Checking World Map (Resource Farming & Gnome Hunting) ---`, "bot");
       appendLog(`${nowStamp()} [INFO] [SMART SLEEP] Shortest builder timer: 840s. Sleeping 480s...`, "bot");
@@ -2575,6 +2640,12 @@
       setInterval(() => {
         renderPriorities();
         syncLearnerButton();
+        if (state.humanPauseActive && Number(state.humanPauseRemaining || 0) > 0) {
+          const nextRem = Math.max(0, Number(state.humanPauseRemaining) - 1);
+          state.humanPauseRemaining = nextRem;
+          upsertLog("human_pause_timer", `${nowStamp()} [PAUSED TIMER] Bot start in ${nextRem}s (resets on your tap).`, "bot", true);
+          if (nextRem <= 0) state.humanPauseActive = false;
+        }
       }, 1000);
     }
 
@@ -2870,6 +2941,8 @@
     });
 
     $("btnClearLogs").addEventListener("click", () => {
+      state.humanPauseActive = false;
+      state.humanPauseRemaining = 0;
       state.logs = [];
       renderLogs();
     });

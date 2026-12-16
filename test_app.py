@@ -3996,6 +3996,17 @@ class TestDashboardJourneys(unittest.TestCase):
         self.assertIn("[IN LOG]", dash.error_guide_box.content)
         dash._switch_log_source("learner")
         dash.append_log("2026-12-13 06:01:00 [LEARNED BUILDING] 'Wall' -> Priority: 9.5", source="learner")
+        dash._switch_log_source("all")
+        dash.append_log(
+            "2026-12-16 01:55:00 [WARNING] [OLLAMA WATCHDOG] No active task performing on 'missions:alliance' for 60s — returning to City home screen.",
+            source="bot",
+        )
+        dash._switch_log_level("recovery")
+        self.assertIn("recovery", dash._level_buttons)
+        self.assertEqual(dash._level_buttons["recovery"].cget("text"), "Freeze/Home")
+        self.assertIn("[OLLAMA WATCHDOG]", dash.log_box.content)
+        self.assertNotIn("Sample error", dash.log_box.content)
+        self.assertFalse(dash._error_guide_frame.packed)
         dash._switch_log_level("all")
         self.assertFalse(dash._error_guide_frame.packed)
         self.assertIn("LEARNED BUILDING", dash.log_box.content)
@@ -7534,6 +7545,151 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
                 # Tab selection used left_sidebar_tabs so 'Rileybg ... Activity Chest' at x=1067 could never be tapped
                 tab_calls = [rk for words, rk, _ in ocr_tap_calls if "Activity" in words or "Golden" in words]
                 self.assertTrue(all(rk == "left_sidebar_tabs" for rk in tab_calls))
+
+    def test_freeze_home_log_filter_and_60s_human_pause_countdown(self):
+        import collections as _col
+
+        # 1. Pure filter isolates 1-min freeze detections & automatic home recovery events only
+        sample_lines = [
+            "2026-12-17 01:47:48 [INFO] --- 1. Checking City Claims ---",
+            "2026-12-17 01:48:00 [ADB] already connected to 127.0.0.1:5555",
+            "2026-12-17 01:49:10 [WARNING] [OLLAMA WATCHDOG] No active task performing on 'missions:alliance' for 60s — returning to City home screen.",
+            "2026-12-17 01:49:12 [INFO] [RECOVERY] Returned to City home screen cleanly via templates/back_arrow.png.",
+            "2026-12-17 01:50:00 [WARNING] [FREEZE RECOVERY] Restarting com.gtarcade.ioe.global (frozen_same_screen)...",
+            "2026-12-17 01:51:00 [WARNING] [PAUSED] You are playing - bot stepped aside.",
+            "2026-12-17 01:51:00 [INFO] [PAUSED TIMER] Bot start in 60s (resets on your tap).",
+        ]
+        entries = [(ln, app.classify_log_line(ln)) for ln in sample_lines]
+        self.assertEqual(app.classify_log_line(sample_lines[-1]), "warning")
+        isolated = app.filter_log_lines(entries, "recovery")
+        self.assertEqual(len(isolated), 3)
+        self.assertTrue(all("[OLLAMA WATCHDOG]" in txt or "[RECOVERY]" in txt or "[FREEZE RECOVERY]" in txt for txt, _ in isolated))
+
+        # 2. preview.html contains exact synchronized Freeze/Home filter tab & PAUSED TIMER in-place upserting
+        preview_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "preview.html")
+        with open(preview_path, "r", encoding="utf-8") as fh:
+            preview_html = fh.read()
+        self.assertIn('data-level="recovery"', preview_html)
+        self.assertIn(">Freeze/Home<", preview_html)
+        self.assertIn("isFreezeOrRecoveryLog", preview_html)
+        self.assertIn("PAUSED_TIMER_REGEX", preview_html)
+
+        # 3. app.IKAgentDashboard.append_log updates [PAUSED TIMER] in-place cleanly and finalizes on [RESUME]
+        inserted_batches = []
+        dash = app.IKAgentDashboard.__new__(app.IKAgentDashboard)
+        dash._closing = False
+        dash._log_data_dir = None
+        dash._active_log_source = "all"
+        dash._active_log_level = "all"
+        dash._log_buffers = {
+            "all": _col.deque(maxlen=100),
+            "bot": _col.deque(maxlen=100),
+            "learner": _col.deque(maxlen=100),
+        }
+        dash._inline_log_texts = {}
+        dash._human_pause_active = False
+        dash._human_pause_secs = 0
+        dash._human_pause_updated_mono = 0.0
+        dash._human_pause_source = "bot"
+        dash._human_pause_tick_pending = False
+        dash._insert_log_entries = lambda items: inserted_batches.extend(items)
+        dash._set_adb_button_connected = lambda _connected: None
+
+        dash.append_log("2026-12-17 01:51:00 [PAUSED] You are playing - bot stepped aside.", source="bot")
+        dash.append_log("2026-12-17 01:51:00 [INFO] [PAUSED TIMER] Bot start in 58s (resets on your tap).", source="bot")
+        dash.append_log("2026-12-17 01:51:05 [INFO] [PAUSED TIMER] Bot start in 53s (resets on your tap).", source="bot")
+        dash.append_log("2026-12-17 01:51:07 [INFO] [PAUSED TIMER] Bot start in 60s (resets on your tap).", source="bot")
+
+        timer_lines_in_buf = [txt for txt, _ in dash._log_buffers["all"] if "[PAUSED TIMER]" in txt]
+        self.assertEqual(len(timer_lines_in_buf), 1)
+        self.assertIn("Bot start in 60s (resets on your tap).", timer_lines_in_buf[0])
+        self.assertTrue(dash._human_pause_active)
+        self.assertEqual(dash._human_pause_secs, 60)
+
+        # Simulated 1s tick decreases 60s -> 57s when Learner activity file is absent (fallback)
+        dash._human_pause_updated_mono = time.monotonic() - 3.1
+        dash._tick_human_pause_countdown()
+        self.assertEqual(dash._human_pause_secs, 57)
+        timer_lines_after_tick = [txt for txt, _ in dash._log_buffers["all"] if "[PAUSED TIMER]" in txt]
+        self.assertEqual(len(timer_lines_after_tick), 1)
+        self.assertIn("Bot start in 57s (resets on your tap).", timer_lines_after_tick[0])
+
+        dash.append_log("2026-12-17 01:52:07 [RESUME] You stopped playing - bot is playing again.", source="bot")
+        self.assertFalse(dash._human_pause_active)
+        self.assertEqual(dash._human_pause_secs, 0)
+        timer_lines_resumed = [txt for txt, _ in dash._log_buffers["all"] if "[PAUSED TIMER]" in txt]
+        self.assertEqual(len(timer_lines_resumed), 1)
+        self.assertIn("Bot start in 0s (resumed).", timer_lines_resumed[0])
+
+        # 4. bot.get_human_pause_remaining_seconds & bot.run() follow the exact 60s rules + reset on tap
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ha_path = os.path.join(tmpdir, "human_activity.json")
+                with open(ha_path, "w", encoding="utf-8") as fh:
+                    json.dump({"heartbeat_ts": 1000.0, "last_human_tap_ts": 985.0}, fh)
+                paused, rem, reason = bot.get_human_pause_remaining_seconds(now=1000.0, data_dir=tmpdir)
+                self.assertTrue(paused)
+                self.assertEqual(reason, "human_tap")
+                self.assertAlmostEqual(rem, 45.0, places=2)
+
+                # New user tap resets remaining time back toward 60s
+                with open(ha_path, "w", encoding="utf-8") as fh:
+                    json.dump({"heartbeat_ts": 1005.0, "last_human_tap_ts": 1004.5}, fh)
+                paused2, rem2, _ = bot.get_human_pause_remaining_seconds(now=1005.0, data_dir=tmpdir)
+                self.assertTrue(paused2)
+                self.assertAlmostEqual(rem2, 59.5, places=2)
+
+                # Past 60s -> no longer paused
+                paused3, rem3, _ = bot.get_human_pause_remaining_seconds(now=1066.0, data_dir=tmpdir)
+                self.assertFalse(paused3)
+                self.assertEqual(rem3, 0.0)
+
+            # bot.run() emits reducing [PAUSED TIMER] lines alongside [PAUSED] while sleeping 5s
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.use_vision = False
+            agent.debug = False
+            agent._current_diary_date = "2026-12-17"
+            agent._session_recoveries = 0
+            agent._last_bot_action_ts = None
+            agent._sync_reliability_settings = lambda: {}
+            agent.is_ollama_planner_enabled = lambda: False
+            agent.ensure_game_foreground = lambda: False
+
+            class _StopLoop(BaseException):
+                pass
+
+            pause_seq = [(True, 58.0, "human_tap"), (True, 58.0, "human_tap"), (True, 53.0, "human_tap"), (True, 53.0, "human_tap")]
+
+            def _seq_pause(**_kw):
+                return pause_seq.pop(0) if pause_seq else (False, 0.0, "human_idle")
+
+            sleep_calls = []
+
+            def _fake_sleep(sec):
+                sleep_calls.append(sec)
+                if len(sleep_calls) >= 2:
+                    raise _StopLoop()
+
+            logged_infos = []
+            with mock.patch.object(bot, "load_brain", return_value={}), mock.patch.object(
+                bot, "get_human_pause_remaining_seconds", side_effect=_seq_pause
+            ), mock.patch.object(
+                bot, "reflect_daily", return_value=None
+            ), mock.patch.object(
+                bot.logger, "info", side_effect=lambda m, *_a, **_kw: logged_infos.append(str(m))
+            ), mock.patch("time.sleep", side_effect=_fake_sleep):
+                with self.assertRaises(_StopLoop):
+                    agent.run()
+
+            self.assertEqual(sleep_calls, [5, 5])
+            self.assertEqual(sum(1 for m in logged_infos if "[PAUSED] You are playing" in m), 1)
+            timer_msgs = [m for m in logged_infos if "[PAUSED TIMER]" in m]
+            self.assertEqual(timer_msgs, [
+                "[PAUSED TIMER] Bot start in 58s (resets on your tap).",
+                "[PAUSED TIMER] Bot start in 53s (resets on your tap).",
+            ])
 
 
 if __name__ == "__main__":

@@ -198,6 +198,41 @@ def record_bot_tap(
             return False
 
 
+def get_human_pause_remaining_seconds(
+    *,
+    now: float | None = None,
+    data_dir: str | None = None,
+    idle_fn: Callable[[], float | None] | None = None,
+) -> tuple[bool, float, str]:
+    """
+    Returns (paused, remaining_seconds, reason) using the 60s human-intervention rules:
+      - If human_activity.json heartbeat is fresh (<= 30s old), pauses while
+        (now - last_human_tap_ts) < 60s and returns remaining seconds until 60s.
+      - If heartbeat is missing or > 30s old (Learner not running), falls back to
+        PC-input idle check with the same 60s threshold and returns remaining seconds.
+    """
+    cur_now = float(now if now is not None else time.time())
+    activity = read_human_activity(data_dir)
+    if activity is not None:
+        hb = float(activity.get("heartbeat_ts", 0.0) or 0.0)
+        if hb > 0.0 and (cur_now - hb) <= HUMAN_HEARTBEAT_MAX_AGE_SECONDS:
+            last_tap = float(activity.get("last_human_tap_ts", 0.0) or 0.0)
+            if last_tap > 0.0:
+                elapsed = cur_now - last_tap
+                if 0.0 <= elapsed < HUMAN_PAUSE_WINDOW_SECONDS:
+                    return True, max(0.0, HUMAN_PAUSE_WINDOW_SECONDS - elapsed), "human_tap"
+            return False, 0.0, "human_idle"
+
+    probe = idle_fn if callable(idle_fn) else get_user_idle_seconds
+    try:
+        idle_sec = probe()
+    except Exception:
+        idle_sec = None
+    if idle_sec is not None and float(idle_sec) < HUMAN_PAUSE_WINDOW_SECONDS:
+        return True, max(0.0, HUMAN_PAUSE_WINDOW_SECONDS - max(0.0, float(idle_sec))), "pc_input_fallback"
+    return False, 0.0, "pc_idle"
+
+
 def should_pause_for_human_play(
     *,
     now: float | None = None,
@@ -211,24 +246,10 @@ def should_pause_for_human_play(
       - If heartbeat is missing or > 30s old (Learner not running), falls back to
         PC-input idle check with a 60-second threshold.
     """
-    cur_now = float(now if now is not None else time.time())
-    activity = read_human_activity(data_dir)
-    if activity is not None:
-        hb = float(activity.get("heartbeat_ts", 0.0) or 0.0)
-        if hb > 0.0 and (cur_now - hb) <= HUMAN_HEARTBEAT_MAX_AGE_SECONDS:
-            last_tap = float(activity.get("last_human_tap_ts", 0.0) or 0.0)
-            if last_tap > 0.0 and 0.0 <= (cur_now - last_tap) < HUMAN_PAUSE_WINDOW_SECONDS:
-                return True, "human_tap"
-            return False, "human_idle"
-
-    probe = idle_fn if callable(idle_fn) else get_user_idle_seconds
-    try:
-        idle_sec = probe()
-    except Exception:
-        idle_sec = None
-    if idle_sec is not None and float(idle_sec) < HUMAN_PAUSE_WINDOW_SECONDS:
-        return True, "pc_input_fallback"
-    return False, "pc_idle"
+    paused, _, reason = get_human_pause_remaining_seconds(
+        now=now, data_dir=data_dir, idle_fn=idle_fn
+    )
+    return paused, reason
 
 
 def check_human_takeover(
@@ -4344,6 +4365,23 @@ class IKAutomationAgent:
         time.sleep(2.5)
         return min(march_timers) if march_timers else None
 
+    def _log_human_pause_countdown(self, now: float | None = None) -> int:
+        """Logs the reducing 60s human-intervention resume countdown line."""
+        is_paused, rem, _ = get_human_pause_remaining_seconds(now=now)
+        if is_paused and rem > 0.0:
+            rem_s = max(1, min(int(HUMAN_PAUSE_WINDOW_SECONDS), int(rem + 0.999)))
+        else:
+            started = getattr(self, "_human_pause_started_mono", None)
+            if started is None:
+                started = time.monotonic()
+                self._human_pause_started_mono = started
+            elapsed = max(0.0, time.monotonic() - float(started))
+            rem_s = max(1, min(int(HUMAN_PAUSE_WINDOW_SECONDS), int((HUMAN_PAUSE_WINDOW_SECONDS - elapsed) + 0.999)))
+        if rem_s != getattr(self, "_last_pause_timer_logged", None):
+            self._last_pause_timer_logged = rem_s
+            logger.info(f"[PAUSED TIMER] Bot start in {rem_s}s (resets on your tap).")
+        return rem_s
+
     def _interruptible_sleep(self, total_seconds: float) -> bool:
         """
         Sleeps up to `total_seconds` in 5-second increments so if the user taps
@@ -4362,6 +4400,9 @@ class IKAutomationAgent:
                 if not getattr(self, "_was_paused_for_human", False):
                     logger.info("[PAUSED] You are playing - bot stepped aside.")
                     self._was_paused_for_human = True
+                    self._last_pause_timer_logged = None
+                    self._human_pause_started_mono = time.monotonic()
+                    self._log_human_pause_countdown()
                 return True
         return False
 
@@ -4392,6 +4433,9 @@ class IKAutomationAgent:
                         if not self._was_paused_for_human:
                             logger.info("[PAUSED] You are playing - bot stepped aside.")
                             self._was_paused_for_human = True
+                            self._last_pause_timer_logged = None
+                            self._human_pause_started_mono = time.monotonic()
+                        self._log_human_pause_countdown()
                         try:
                             reflect_daily(last_active_ts=getattr(self, "_last_bot_action_ts", None))
                         except Exception as exc:
@@ -4401,6 +4445,8 @@ class IKAutomationAgent:
 
                     if self._was_paused_for_human:
                         self._was_paused_for_human = False
+                        self._last_pause_timer_logged = None
+                        self._human_pause_started_mono = None
                         logger.info("[RESUME] You stopped playing - bot is playing again.")
                         self.recover_to_city()
 

@@ -1325,6 +1325,79 @@ def build_progress_rows(
     return rows
 
 
+HUMAN_PAUSE_WINDOW_SECONDS = 60.0
+PAUSED_TIMER_RE = re.compile(r"\[PAUSED TIMER\]\s*Bot start in\s+(\d+)s", re.IGNORECASE)
+FREEZE_RECOVERY_LOG_TOKENS: tuple[str, ...] = (
+    "[ollama watchdog]",
+    "[freeze",
+    "freeze detected",
+    "frozen_same_screen",
+    "no active task performing",
+    "60s page inactivity",
+    "[recovery",
+    "[vision recovery]",
+    "[24/7 recovery]",
+    "[overlay exit]",
+    "return to city",
+    "returning to city home screen",
+    "returned to home screen",
+    "recovered to city",
+    "recovery to city",
+    "restarted into foreground",
+    "cleanly on city screen",
+    "to the city home screen",
+    "back to city home screen",
+)
+
+
+def is_freeze_or_recovery_log(line: str) -> bool:
+    """Returns True for 1-minute freeze detection and automatic home-screen recovery log lines."""
+    low = str(line or "").lower()
+    return any(tok in low for tok in FREEZE_RECOVERY_LOG_TOKENS)
+
+
+def format_human_pause_timer_line(
+    seconds_left: int,
+    stamp: str | None = None,
+    resumed: bool = False,
+) -> str:
+    """Formats the single updating 60s human-intervention countdown log line."""
+    ts = stamp or time.strftime("%Y-%m-%d %H:%M:%S")
+    if resumed:
+        return f"{ts} [PAUSED TIMER] Bot start in 0s (resumed)."
+    sec = max(0, min(int(HUMAN_PAUSE_WINDOW_SECONDS), int(seconds_left)))
+    return f"{ts} [PAUSED TIMER] Bot start in {sec}s (resets on your tap)."
+
+
+def read_live_human_pause_remaining(
+    data_dir: str | None = None,
+    now: float | None = None,
+) -> tuple[bool, float]:
+    """Reads remaining seconds from human_activity.json when heartbeat is fresh (<= 30s)."""
+    base = data_dir or DATA_DIR
+    path = os.path.join(base, "human_activity.json")
+    cur_now = float(now if now is not None else time.time())
+    try:
+        if not os.path.isfile(path):
+            return False, 0.0
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return False, 0.0
+        hb = float(data.get("heartbeat_ts", 0.0) or 0.0)
+        if hb <= 0.0 or (cur_now - hb) > 30.0:
+            return False, 0.0
+        last_tap = float(data.get("last_human_tap_ts", 0.0) or 0.0)
+        if last_tap <= 0.0:
+            return False, 0.0
+        elapsed = cur_now - last_tap
+        if 0.0 <= elapsed < HUMAN_PAUSE_WINDOW_SECONDS:
+            return True, max(0.0, HUMAN_PAUSE_WINDOW_SECONDS - elapsed)
+    except Exception:
+        pass
+    return False, 0.0
+
+
 def classify_log_line(line: str) -> str:
     """Classifies a log line for semantic highlighting and level filtering."""
     upper = line.upper()
@@ -1338,7 +1411,20 @@ def classify_log_line(line: str) -> str:
         return "system"
     if any(tok in upper for tok in ("[ERROR]", "[CRITICAL]", "TRACEBACK", "EXCEPTION", "FAILED")):
         return "error"
-    if any(tok in upper for tok in ("[WARNING]", "[WARN]", "COOLDOWN", "NO ACTIVE ADB", "[PAUSED]", "PAUSED: USER ACTIVE", "[PLANNER FALLBACK]")):
+    if any(
+        tok in upper
+        for tok in (
+            "[WARNING]",
+            "[WARN]",
+            "COOLDOWN",
+            "NO ACTIVE ADB",
+            "[PAUSED]",
+            "[PAUSED TIMER]",
+            "[HUMAN PAUSE]",
+            "PAUSED: USER ACTIVE",
+            "[PLANNER FALLBACK]",
+        )
+    ):
         return "warning"
     if "[LEARNED]" in upper or "[LEARNED " in upper:
         return "learned"
@@ -1352,16 +1438,24 @@ def classify_log_line(line: str) -> str:
     return "info"
 
 
+def _entry_matches_log_level(text: str, level: str, level_filter: str) -> bool:
+    if level_filter == "all":
+        return True
+    if level_filter == "info":
+        return level in ("info", "success", "learned", "system")
+    if level_filter == "recovery":
+        return is_freeze_or_recovery_log(text)
+    return level == level_filter
+
+
 def filter_log_lines(
     entries: list[tuple[str, str]] | collections.deque[tuple[str, str]],
     level_filter: str,
 ) -> list[tuple[str, str]]:
-    """Filters buffered (text, level) log entries by active severity filter."""
+    """Filters buffered (text, level) log entries by active severity or Freeze/Home filter."""
     if level_filter == "all":
         return list(entries)
-    if level_filter == "info":
-        return [e for e in entries if e[1] in ("info", "success", "learned", "system")]
-    return [e for e in entries if e[1] == level_filter]
+    return [e for e in entries if _entry_matches_log_level(e[0], e[1], level_filter)]
 
 
 ERROR_CODE_GUIDE: tuple[dict[str, Any], ...] = (
@@ -2506,6 +2600,11 @@ class IKAgentDashboard:
         self._inline_log_texts: dict[str, str] = {}
         self._active_log_source = "all"
         self._active_log_level = "all"
+        self._human_pause_active = False
+        self._human_pause_secs = 0
+        self._human_pause_updated_mono = 0.0
+        self._human_pause_source = "bot"
+        self._human_pause_tick_pending = False
 
         # Sliding viewport & Progress Log state (fixed #1-#22 order + #23+ unique learned rows)
         self._active_view = "logs"  # "logs" | "priority"
@@ -3157,7 +3256,13 @@ class IKAgentDashboard:
         self._level_buttons: dict[str, Any] = {}
         lvl_seg = tk.Frame(self._log_toolbar, bg=THEME["bg_recessed"], padx=2, pady=2)
         lvl_seg.pack(side=tk.LEFT, padx=(0, self._s(8)))
-        for lvl_key, lvl_label in [("all", "All"), ("info", "Info"), ("warning", "Warn"), ("error", "Err")]:
+        for lvl_key, lvl_label in [
+            ("all", "All"),
+            ("info", "Info"),
+            ("warning", "Warn"),
+            ("error", "Err"),
+            ("recovery", "Freeze/Home"),
+        ]:
             active = lvl_key == self._active_log_level
             btn = self._make_mini_button(
                 lvl_seg,
@@ -3818,6 +3923,49 @@ class IKAgentDashboard:
 
     # --- Logging Helpers ---
 
+    def _schedule_human_pause_tick(self) -> None:
+        if (
+            not getattr(self, "_human_pause_active", False)
+            or getattr(self, "_closing", False)
+            or getattr(self, "_human_pause_tick_pending", False)
+            or not hasattr(self, "_safe_after")
+        ):
+            return
+        self._human_pause_tick_pending = True
+        self._safe_after(1000, self._tick_human_pause_countdown)
+
+    def _tick_human_pause_countdown(self) -> None:
+        self._human_pause_tick_pending = False
+        if not getattr(self, "_human_pause_active", False) or getattr(self, "_closing", False):
+            return
+        live_paused, live_rem = read_live_human_pause_remaining(getattr(self, "_log_data_dir", None))
+        cur_sec = int(getattr(self, "_human_pause_secs", 0))
+        if live_paused and live_rem > 0.0:
+            new_sec = max(0, min(int(HUMAN_PAUSE_WINDOW_SECONDS), int(live_rem + 0.999)))
+            self._human_pause_updated_mono = time.monotonic()
+        else:
+            now_mono = time.monotonic()
+            last_mono = float(getattr(self, "_human_pause_updated_mono", now_mono) or now_mono)
+            elapsed = max(0.0, now_mono - last_mono)
+            if elapsed < 1.0:
+                self._schedule_human_pause_tick()
+                return
+            step = int(elapsed)
+            new_sec = max(0, cur_sec - step)
+            self._human_pause_updated_mono = now_mono
+
+        if new_sec != cur_sec:
+            self._human_pause_secs = new_sec
+            self.upsert_log_line(
+                "human_pause_timer",
+                format_human_pause_timer_line(new_sec),
+                source=getattr(self, "_human_pause_source", "bot"),
+            )
+        if new_sec <= 0:
+            self._human_pause_active = False
+        else:
+            self._schedule_human_pause_tick()
+
     def append_log(self, msg: str, source: str = "bot") -> None:
         if not msg:
             return
@@ -3832,6 +3980,21 @@ class IKAgentDashboard:
         adb_connected_seen: bool | None = None
         saw_issue = False
         for ln in lines:
+            timer_match = PAUSED_TIMER_RE.search(ln)
+            if timer_match:
+                if show_in_view and added_visible:
+                    self._insert_log_entries(added_visible)
+                    added_visible.clear()
+                rem_sec = max(0, min(int(HUMAN_PAUSE_WINDOW_SECONDS), int(timer_match.group(1))))
+                self._human_pause_active = rem_sec > 0
+                self._human_pause_secs = rem_sec
+                self._human_pause_updated_mono = time.monotonic()
+                self._human_pause_source = source
+                self.upsert_log_line("human_pause_timer", ln, source=source)
+                if rem_sec > 0:
+                    self._schedule_human_pause_tick()
+                continue
+
             level = classify_log_line(ln)
             entry = (ln, level)
             buf.append(entry)
@@ -3842,13 +4005,20 @@ class IKAgentDashboard:
                 adb_connected_seen = True
             elif self._is_adb_disconnected_message(ln):
                 adb_connected_seen = False
-            if show_in_view:
-                if (
-                    self._active_log_level == "all"
-                    or (self._active_log_level == "info" and level in ("info", "success", "learned", "system"))
-                    or level == self._active_log_level
-                ):
-                    added_visible.append(entry)
+            if show_in_view and _entry_matches_log_level(ln, level, self._active_log_level):
+                added_visible.append(entry)
+
+            if "[RESUME]" in ln.upper():
+                was_paused = getattr(self, "_human_pause_active", False)
+                self._human_pause_active = False
+                self._human_pause_secs = 0
+                inline_map = getattr(self, "_inline_log_texts", None)
+                if was_paused or (isinstance(inline_map, dict) and "human_pause_timer" in inline_map):
+                    self.upsert_log_line(
+                        "human_pause_timer",
+                        format_human_pause_timer_line(0, resumed=True),
+                        source=getattr(self, "_human_pause_source", source),
+                    )
 
         if show_in_view and added_visible:
             self._insert_log_entries(added_visible)
@@ -3864,7 +4034,11 @@ class IKAgentDashboard:
             return
         level = classify_log_line(single_line)
         entry = (single_line, level)
-        prev_text = self._inline_log_texts.get(key)
+        inline_map = getattr(self, "_inline_log_texts", None)
+        if inline_map is None:
+            inline_map = {}
+            self._inline_log_texts = inline_map
+        prev_text = inline_map.get(key)
 
         buf = self._log_buffers.get(source, self._log_buffers["bot"])
         unified_buf = self._log_buffers["all"]
@@ -3881,18 +4055,15 @@ class IKAgentDashboard:
             buf.append(entry)
             unified_buf.append(entry)
 
-        self._inline_log_texts[key] = single_line
+        inline_map[key] = single_line
 
         show_in_view = self._active_log_source in ("all", source)
         if not show_in_view:
             return
         if replaced:
-            self._rerender_log_box()
-        elif (
-            self._active_log_level == "all"
-            or (self._active_log_level == "info" and level in ("info", "success", "learned", "system"))
-            or level == self._active_log_level
-        ):
+            if hasattr(self, "log_box"):
+                self._rerender_log_box()
+        elif _entry_matches_log_level(single_line, level, self._active_log_level):
             self._insert_log_entries([entry])
 
     def _insert_log_entries(self, entries: list[tuple[str, str]]) -> None:
@@ -3981,6 +4152,9 @@ class IKAgentDashboard:
             if active and key == "error":
                 btn._normal_bg = "#3A1D24"
                 fg_color = "#FCA5A5"
+            elif active and key == "recovery":
+                btn._normal_bg = "#172B42"
+                fg_color = "#7DD3FC"
             elif active:
                 btn._normal_bg = THEME["bg_selected"]
                 fg_color = THEME["text_primary"]
@@ -3996,6 +4170,8 @@ class IKAgentDashboard:
         self._rerender_log_box()
 
     def clear_logs(self) -> None:
+        self._human_pause_active = False
+        self._human_pause_secs = 0
         if self._active_log_source == "all":
             for buf in self._log_buffers.values():
                 buf.clear()
@@ -4623,6 +4799,8 @@ class IKAgentDashboard:
                 if terminate_bot_pid(ext_pid, getattr(self, "_bot_pid_file", None)):
                     was_running = True
         self._starting_bot = False
+        self._human_pause_active = False
+        self._human_pause_secs = 0
         self._set_bot_button_running(False)
         self._set_badge("OFFLINE", THEME["danger"], THEME["danger_soft"])
         self.append_log(log_message or "[UI] Stopped Farming Bot.")
