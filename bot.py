@@ -43,6 +43,7 @@ from data_store import (
     log_learned,
 )
 from planner import (
+    discover_installed_ollama_model,
     enumerate_legal_actions,
     plan_next_action,
     read_planner_config,
@@ -85,6 +86,9 @@ DEBUG_DIR = os.path.join(DATA_DIR, "debug_captures")
 MAX_DEBUG_CAPTURES = 20
 DECAY_INTERVAL_CYCLES = 25
 BLOCKED_COOLDOWN_SECONDS = 30 * 60
+TASK_RESTORE_INTERVAL_SECONDS = 300
+OLLAMA_OFFLINE_COOLDOWN_SECONDS = 180.0
+FREEZE_THRESHOLD_CYCLES = 2
 CLOSE_BUTTON_TEMPLATES: tuple[str, ...] = ("templates/close_btn.png", "templates/close_btn_blue.png")
 MAX_PATTERN_TIEBREAKER_BONUS = 0.5
 HUMAN_PAUSE_WINDOW_SECONDS = 60.0
@@ -92,6 +96,7 @@ HUMAN_HEARTBEAT_MAX_AGE_SECONDS = 30.0
 HUMAN_TAKEOVER_WINDOW_SECONDS = 5.0
 BOT_ACTIVITY_WRITE_MIN_INTERVAL = 1.0
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
+OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
 
 _BOT_ACTIVITY_LOCK = threading.Lock()
 _LAST_BOT_ACTIVITY_WRITE_TS = 0.0
@@ -700,6 +705,24 @@ def select_open_research_candidates(
 
 
 class IKAutomationAgent:
+    _ESCAPE_TEMPLATES: frozenset[str] = frozenset(
+        CLOSE_BUTTON_TEMPLATES + ("templates/back_arrow.png", "templates/city_btn.png")
+    )
+    _CITY_HUD_TEMPLATES: tuple[str, ...] = (
+        "templates/builder_menu.png",
+        "templates/world_btn.png",
+        "templates/alliance_help.png",
+        "templates/military_menu.png",
+        "templates/research_menu.png",
+    )
+    _NON_CITY_OCR_BLOCKLIST = re.compile(
+        r"\b(?:"
+        r"condition|prerequisite|requires|claim\s*all|activity\s*gifts|golden\s*gifts|"
+        r"growth\s*mission|exit\s*game|reconnect|logged\s*out"
+        r")\b",
+        re.IGNORECASE,
+    )
+
     def __init__(
         self,
         host: str = "127.0.0.1",
@@ -738,6 +761,15 @@ class IKAutomationAgent:
         self._daily_resource_idx: int = 0
         self._current_diary_date: str = date_str_for()
         self._session_recoveries: int = 0
+        self._ollama_offline_until: float = 0.0
+        self._resolved_vision_model: str | None = None
+        self._resolved_planner_model: str | None = None
+        self._ollama_tags_checked_at: float = 0.0
+        self._last_unknown_screen_sig: str = ""
+        self._last_cycle_frame: Any = None
+        self._last_cycle_ocr: list[tuple[str, str, int, int]] = []
+        self._same_screen_count: int = 0
+        self._last_full_task_restore_ts: float = 0.0
         self._sync_reliability_settings()
         try:
             check_photos_folder_size_warning(logger)
@@ -754,11 +786,18 @@ class IKAutomationAgent:
         if not devices:
             wd = self._get_watchdog()
             wd.ensure_bluestacks_running()
-            reconnected, _ = wd.reconnect_adb()
-            devices = [reconnected] if reconnected is not None else []
+            for _attempt in range(3):
+                reconnected, _ = wd.reconnect_adb()
+                if reconnected is not None:
+                    devices = [reconnected]
+                    break
+                time.sleep(5)
         if not devices:
-            logger.error("No BlueStacks ADB device found! Enable ADB in BlueStacks and connect first.")
-            sys.exit(1)
+            logger.warning(
+                "[WATCHDOG] No BlueStacks ADB device found at startup — staying active 24/7 and waiting for ADB..."
+            )
+            self.device = None
+            return
 
         self.device = devices[0]
         self._verify_resolution()
@@ -769,19 +808,20 @@ class IKAutomationAgent:
         )
 
     def _verify_resolution(self) -> None:
+        if self.device is None:
+            return
         wm_out = self.device.shell("wm size")
         match = re.search(r"(\d+)x(\d+)", wm_out)
         if not match:
-            logger.error(f"Could not read screen resolution from 'wm size': {wm_out.strip()}")
-            sys.exit(1)
+            logger.warning(f"Could not read screen resolution from 'wm size': {wm_out.strip()}")
+            return
 
         w, h = int(match.group(1)), int(match.group(2))
         if (w, h) != (BASE_WIDTH, BASE_HEIGHT):
-            logger.error(
-                f"Unsupported resolution {w}x{h}. Please set BlueStacks display resolution to "
-                f"1920x1080 (Landscape) and restart the agent."
+            logger.warning(
+                f"Detected resolution {w}x{h} (recommended 1920x1080 Landscape)."
             )
-            sys.exit(1)
+            return
         self.screen_w, self.screen_h = w, h
 
     def scale_region(self, region_key: str) -> tuple[int, int, int, int]:
@@ -840,11 +880,11 @@ class IKAutomationAgent:
 
         if not hasattr(self, "circuit_breaker") or self.circuit_breaker is None:
             self.circuit_breaker = CircuitBreaker(
-                enabled=bool(cfg.get("stop_on_repeated_failure", True)),
+                enabled=bool(cfg.get("stop_on_repeated_failure", False)),
                 max_failed_recoveries=int(cfg.get("max_failed_recoveries", 5)),
             )
         else:
-            self.circuit_breaker.enabled = bool(cfg.get("stop_on_repeated_failure", True))
+            self.circuit_breaker.enabled = bool(cfg.get("stop_on_repeated_failure", False))
             self.circuit_breaker.max_failed_recoveries = max(1, int(cfg.get("max_failed_recoveries", 5)))
         return cfg
 
@@ -893,11 +933,40 @@ class IKAutomationAgent:
             logger.debug(f"[TELEMETRY] log_action skipped: {exc}")
             return None
 
+    def _refresh_ollama_availability(self, force: bool = False) -> bool:
+        now = time.time()
+        if not force and (now - float(getattr(self, "_ollama_tags_checked_at", 0.0) or 0.0)) < 60.0:
+            return float(getattr(self, "_ollama_offline_until", 0.0) or 0.0) <= now
+        self._ollama_tags_checked_at = now
+        pref = getattr(self, "vision_model", None) or "moondream"
+        online, vis_model, installed = discover_installed_ollama_model(
+            preferred=pref,
+            prefer_vision=True,
+            tags_url=OLLAMA_TAGS_URL,
+            timeout=1.0,
+        )
+        if online:
+            self._ollama_offline_until = 0.0
+            if vis_model:
+                self._resolved_vision_model = vis_model
+            _, plan_model, _ = discover_installed_ollama_model(
+                preferred=pref,
+                prefer_vision=False,
+                tags_url=OLLAMA_TAGS_URL,
+                timeout=1.0,
+            )
+            if plan_model:
+                self._resolved_planner_model = plan_model
+            elif installed:
+                self._resolved_planner_model = installed[0]
+            return True
+        return False
+
     def is_ollama_planner_enabled(self) -> bool:
         override = getattr(self, "use_ollama_planner", None)
         if override is not None:
             return bool(override)
-        return bool(read_planner_config().get("use_ollama_planner", False))
+        return bool(read_planner_config().get("use_ollama_planner", True))
 
     def select_planner_stage_order(
         self, game_state: Any, base_plan: list[str] | None = None
@@ -909,11 +978,17 @@ class IKAutomationAgent:
         legal = enumerate_legal_actions(game_state, self.brain)
         if not legal:
             return plan, None
+        resolved_model = getattr(self, "_resolved_planner_model", None)
+        plan_kwargs: dict[str, Any] = {
+            "legal_actions": legal,
+            "state_id": getattr(self, "current_state_id", None),
+        }
+        if resolved_model:
+            plan_kwargs["model"] = resolved_model
         decision = plan_next_action(
             game_state,
             self.brain,
-            legal_actions=legal,
-            state_id=getattr(self, "current_state_id", None),
+            **plan_kwargs,
         )
         chosen_type = str(decision.get("chosen_type") or "")
         chosen_id = str(decision.get("chosen") or "")
@@ -1050,23 +1125,63 @@ class IKAutomationAgent:
         return template_path
 
     def _get_template(self, template_path: str) -> np.ndarray | None:
-        if template_path not in self.template_cache:
+        cache = getattr(self, "template_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self.template_cache = cache
+        if template_path not in cache:
             resolved_path = self._resolve_template_path(template_path)
             tpl = None
             if os.path.exists(resolved_path):
                 try:
                     raw = np.fromfile(resolved_path, dtype=np.uint8)
-                    if raw.size > 0:
+                    if getattr(raw, "size", 0) > 0:
                         tpl = cv2.imdecode(raw, cv2.IMREAD_COLOR)
                 except OSError:
                     tpl = None
             if tpl is None:
                 logger.warning(f"Missing template file: {resolved_path}")
                 return None
-            self.template_cache[template_path] = tpl
-        return self.template_cache[template_path]
+            cache[template_path] = tpl
+        return cache[template_path]
 
-    def tap_point(self, x: int, y: int) -> None:
+    def _invoke_tap_point(self, x: int, y: int, bypass_cap: bool = False) -> bool:
+        if bypass_cap:
+            try:
+                res = self.tap_point(x, y, bypass_cap=True)
+            except TypeError:
+                res = self.tap_point(x, y)
+        else:
+            res = self.tap_point(x, y)
+        return True if res is None else bool(res)
+
+    def _invoke_tap(self, x: int, y: int, bypass_cap: bool = False) -> bool:
+        if bypass_cap:
+            try:
+                res = self.tap(x, y, bypass_cap=True)
+            except TypeError:
+                res = self.tap(x, y)
+        else:
+            res = self.tap(x, y)
+        return True if res is None else bool(res)
+
+    def _invoke_tap_text_ocr(
+        self,
+        ocr_items: list[tuple[str, str, int, int]],
+        target_words: list[str],
+        region_key: str | None = None,
+        bypass_cap: bool = False,
+    ) -> bool:
+        if bypass_cap:
+            try:
+                res = self.tap_text_ocr(ocr_items, target_words, region_key, bypass_cap=True)
+            except TypeError:
+                res = self.tap_text_ocr(ocr_items, target_words, region_key)
+        else:
+            res = self.tap_text_ocr(ocr_items, target_words, region_key)
+        return bool(res)
+
+    def tap_point(self, x: int, y: int, bypass_cap: bool = False) -> bool:
         check_human_takeover()
         guard = self._get_safety_guard()
         safe, block_reason = guard.check_tap_safe(
@@ -1078,11 +1193,14 @@ class IKAutomationAgent:
         )
         if not safe:
             logger.warning(f"[SAFETY BLOCKED] Refused tap at ({x}, {y}) — hard no-gems rule ({block_reason}).")
-            return
-        cap_ok, used_cnt, cap_limit = guard.can_perform_action()
-        if not cap_ok:
-            logger.warning(f"[SAFETY] Hourly action cap reached ({used_cnt}/{cap_limit}) — skipping tap at ({x}, {y}).")
-            return
+            return False
+        if not bypass_cap:
+            cap_ok, used_cnt, cap_limit = guard.can_perform_action()
+            if not cap_ok:
+                logger.warning(
+                    f"[SAFETY] Hourly action cap reached ({used_cnt}/{cap_limit}) — skipping tap at ({x}, {y})."
+                )
+                return False
         guard.human_delay(
             min_s=min(guard.delay_min, 0.25),
             max_s=min(guard.delay_max, 0.55),
@@ -1093,9 +1211,10 @@ class IKAutomationAgent:
         record_bot_tap()
         self.device.shell(f"input tap {rx} {ry}")
         guard.record_action()
+        return True
 
-    def tap(self, x: int, y: int) -> None:
-        self.tap_point(x, y)
+    def tap(self, x: int, y: int, bypass_cap: bool = False) -> bool:
+        return self._invoke_tap_point(x, y, bypass_cap=bypass_cap)
 
     def swipe_down_list(self) -> None:
         check_human_takeover()
@@ -1126,12 +1245,12 @@ class IKAutomationAgent:
     def find_and_tap(
         self, screen: np.ndarray, template_path: str, threshold: float = 0.82
     ) -> bool:
-        if screen is None:
+        if screen is None or not hasattr(screen, "shape") or not callable(getattr(cv2, "matchTemplate", None)):
             return False
         candidates = CLOSE_BUTTON_TEMPLATES if template_path == "templates/close_btn.png" else (template_path,)
         for cand_path in candidates:
             template = self._get_template(cand_path)
-            if template is None:
+            if template is None or not hasattr(template, "shape"):
                 continue
             if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
                 logger.warning(f"Skipping {cand_path}: template larger than screen frame.")
@@ -1145,20 +1264,28 @@ class IKAutomationAgent:
                 h, w = template.shape[:2]
                 cx = max_loc[0] + w // 2
                 cy = max_loc[1] + h // 2
-                self.tap_point(cx, cy)
-                logger.info(f"Tapped {cand_path} at ({cx}, {cy}) [conf: {max_val:.2f}]")
-                return True
+                is_escape = template_path in self._ESCAPE_TEMPLATES or cand_path in self._ESCAPE_TEMPLATES
+                if self._invoke_tap_point(cx, cy, bypass_cap=is_escape):
+                    logger.info(f"Tapped {cand_path} at ({cx}, {cy}) [conf: {max_val:.2f}]")
+                    return True
+                logger.debug(f"[CAP SKIPPED] Did not tap {cand_path} at ({cx}, {cy}).")
+                return False
         return False
 
     def find_all_matches(
         self, screen: np.ndarray, template_path: str, threshold: float = 0.82
     ) -> list[tuple[int, int]]:
-        if screen is None:
+        if (
+            screen is None
+            or not hasattr(screen, "shape")
+            or not callable(getattr(cv2, "matchTemplate", None))
+            or not callable(getattr(np, "where", None))
+        ):
             return []
         candidates = CLOSE_BUTTON_TEMPLATES if template_path == "templates/close_btn.png" else (template_path,)
         for cand_path in candidates:
             template = self._get_template(cand_path)
-            if template is None:
+            if template is None or not hasattr(template, "shape"):
                 continue
             if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
                 logger.warning(f"Skipping {cand_path}: template larger than screen frame.")
@@ -1197,6 +1324,7 @@ class IKAutomationAgent:
         ocr_items: list[tuple[str, str, int, int]],
         target_words: list[str],
         region_key: str | None = None,
+        bypass_cap: bool = False,
     ) -> bool:
         guard = self._get_safety_guard()
         safe_words, word_reason = guard.check_tap_safe(ocr_items, target_words=target_words)
@@ -1213,9 +1341,10 @@ class IKAutomationAgent:
                 if not (x1 <= cx <= x2 and y1 <= cy <= y2):
                     continue
             if any(pat.search(clean) for pat in patterns):
-                self.tap_point(cx, cy)
-                logger.info(f"[OCR TAP] '{raw}' (matched '{clean}') at ({cx}, {cy})")
-                return True
+                if self._invoke_tap_point(cx, cy, bypass_cap=bypass_cap):
+                    logger.info(f"[OCR TAP] '{raw}' (matched '{clean}') at ({cx}, {cy})")
+                    return True
+                return False
         return False
 
     def get_top_template_matches(
@@ -1357,9 +1486,17 @@ class IKAutomationAgent:
             out["scaled_y"] = scaled_y
         return out
 
-    def ask_ollama_vision(self, screen: np.ndarray, instruction: str) -> dict | None:
+    def ask_ollama_vision(
+        self, screen: np.ndarray, instruction: str, force: bool = False
+    ) -> dict | None:
         """Queries local Ollama VLM on a 960x540 resized frame and scales coordinates back to 1920x1080."""
-        if not self.use_vision or screen is None:
+        if not getattr(self, "use_vision", True) or screen is None:
+            return None
+        now = time.time()
+        offline_until = float(getattr(self, "_ollama_offline_until", 0.0) or 0.0)
+        if not force and offline_until > now:
+            return None
+        if not callable(getattr(cv2, "resize", None)) or not callable(getattr(cv2, "imencode", None)):
             return None
 
         small = cv2.resize(screen, (960, 540))
@@ -1376,8 +1513,9 @@ class IKAutomationAgent:
             '"x" (integer 0-960 or null), "y" (integer 0-540 or null), "button_text" (exact visible label or null).'
         )
 
+        model_name = getattr(self, "_resolved_vision_model", None) or getattr(self, "vision_model", "moondream")
         payload = json.dumps({
-            "model": self.vision_model,
+            "model": model_name,
             "prompt": prompt,
             "images": [img_b64],
             "stream": False,
@@ -1389,6 +1527,7 @@ class IKAutomationAgent:
         )
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
+                self._ollama_offline_until = 0.0
                 body = json.loads(resp.read().decode("utf-8"))
                 raw_reply = body.get("response", "{}")
                 match = re.search(r"\{.*\}", raw_reply, re.DOTALL)
@@ -1400,7 +1539,10 @@ class IKAutomationAgent:
                     logger.debug(f"[VISION] Rejected placeholder/empty VLM reply: {raw_reply[:160]}")
                 return cleaned
         except Exception as e:
-            logger.warning(f"[VISION] Ollama request skipped/unavailable: {e}")
+            self._ollama_offline_until = time.time() + OLLAMA_OFFLINE_COOLDOWN_SECONDS
+            logger.warning(
+                f"[VISION] Ollama request skipped/unavailable (cooldown {int(OLLAMA_OFFLINE_COOLDOWN_SECONDS)}s): {e}"
+            )
             return None
 
     @staticmethod
@@ -1922,28 +2064,223 @@ class IKAutomationAgent:
             logger.debug(f"[PHOTOS] First-seen building capture skipped: {exc}")
         return False
 
+    def is_on_city_screen(
+        self, screen: Any, ocr_items: list[tuple[str, str, int, int]] | None = None
+    ) -> bool:
+        """Returns True if HUD templates confirm City view and no blocking popup/modal OCR is visible."""
+        if screen is None:
+            return False
+        for clean, raw, _, _ in (ocr_items or []):
+            combined = f"{clean} {raw}".strip()
+            if combined and self._NON_CITY_OCR_BLOCKLIST.search(combined):
+                return False
+        for tpl_chk in self._CITY_HUD_TEMPLATES:
+            if self.find_all_matches(screen, tpl_chk):
+                return True
+        return False
+
+    def _probe_screen_hud_templates(self, screen: Any) -> bool:
+        """Probes persistent HUD & escape templates so normal City idle never registers as template-miss."""
+        if screen is None or getattr(self, "any_template_matched_this_cycle", False):
+            return bool(getattr(self, "any_template_matched_this_cycle", False))
+        for tpl_chk in self._CITY_HUD_TEMPLATES + ("templates/close_btn.png", "templates/back_arrow.png", "templates/city_btn.png"):
+            if self.find_all_matches(screen, tpl_chk):
+                return True
+        return False
+
+    def _frames_unchanged(
+        self,
+        img_a: Any,
+        img_b: Any,
+        ocr_a: list[tuple[str, str, int, int]] | None = None,
+        ocr_b: list[tuple[str, str, int, int]] | None = None,
+    ) -> bool:
+        """Detects unchanged/frozen screens cleanly on both real numpy frames and test stubs."""
+        nd_type = getattr(np, "ndarray", None)
+        both_nd = (
+            isinstance(nd_type, type)
+            and isinstance(img_a, nd_type)
+            and isinstance(img_b, nd_type)
+        )
+        if both_nd:
+            try:
+                if getattr(img_a, "shape", None) != getattr(img_b, "shape", None):
+                    return False
+                if callable(getattr(cv2, "absdiff", None)):
+                    diff = cv2.absdiff(img_a, img_b)
+                    mean_diff = float(diff.mean())
+                    if mean_diff <= 1.2:
+                        return (ocr_a == ocr_b) if (ocr_a or ocr_b) else True
+                    return False
+            except Exception:
+                pass
+        if img_a is None and img_b is None:
+            return bool(ocr_a) and ocr_a == ocr_b
+        if ocr_a is not None and ocr_b is not None and ocr_a == ocr_b and ocr_a:
+            return getattr(img_a, "shape", None) == getattr(img_b, "shape", None)
+        return False
+
+    def _exit_overlay_to_city(self) -> None:
+        """Closes any open overlay menu (Gifts/Missions/Summon/etc.) back toward City view."""
+        exit_screen, _ = self.capture_state()
+        if not self.find_and_tap(exit_screen, "templates/close_btn.png"):
+            if not self.find_and_tap(exit_screen, "templates/back_arrow.png"):
+                self.find_and_tap(exit_screen, "templates/city_btn.png")
+        time.sleep(0.7)
+
+    def _filter_safe_city_claim_ocr(
+        self, ocr_items: list[tuple[str, str, int, int]] | None
+    ) -> list[tuple[str, str, int, int]]:
+        """Filters out 'Repair Help' and corner chat/profile badges before City Help/Claim/Free OCR taps."""
+        safe: list[tuple[str, str, int, int]] = []
+        sw = int(getattr(self, "screen_w", BASE_WIDTH) or BASE_WIDTH)
+        sh = int(getattr(self, "screen_h", BASE_HEIGHT) or BASE_HEIGHT)
+        x_min, x_max = int(0.08 * sw), int(0.92 * sw)
+        y_min, y_max = int(0.14 * sh), int(0.88 * sh)
+        for clean, raw, cx, cy in (ocr_items or []):
+            combined = f"{clean} {raw}".lower()
+            if "repair" in combined:
+                continue
+            if not (x_min <= int(cx) <= x_max and y_min <= int(cy) <= y_max):
+                continue
+            safe.append((clean, raw, cx, cy))
+        return safe
+
+    def _restart_frozen_game(self, reason: str = "game_freeze") -> bool:
+        """Force-stops and relaunches Infinity Kingdom when stuck/frozen on the same screen."""
+        logger.warning(f"[FREEZE RECOVERY] Restarting {GAME_PACKAGE} ({reason})...")
+        diary(f"Game freeze detected ({reason}) — restarting Infinity Kingdom")
+        dev = getattr(self, "device", None)
+        if dev is not None:
+            try:
+                dev.shell(f"am force-stop {GAME_PACKAGE}")
+                time.sleep(2.5)
+            except Exception as exc:
+                logger.warning(f"[FREEZE RECOVERY] force-stop error: {exc}")
+        ok = self.ensure_game_foreground()
+        self._same_screen_count = 0
+        self._last_cycle_frame = None
+        self._last_cycle_ocr = []
+        if ok:
+            logger.info("[FREEZE RECOVERY] Infinity Kingdom restarted into foreground.")
+        else:
+            logger.warning("[FREEZE RECOVERY] Game relaunch pending watchdog reconnect.")
+        return ok
+
+    def _recover_from_freeze(
+        self,
+        screen: Any,
+        ocr_items: list[tuple[str, str, int, int]] | None,
+        *,
+        force_restart: bool = False,
+    ) -> bool:
+        """Uses Ollama AI immediately to inspect/unfreeze a stuck screen, escalating to app restart if still frozen."""
+        logger.warning("[FREEZE] Screen frozen or stalled — invoking Ollama AI agent...")
+        try:
+            self._refresh_ollama_availability(force=False)
+        except Exception:
+            pass
+        if not force_restart and screen is not None:
+            vision = self.ask_ollama_vision(
+                screen,
+                "The game may be frozen, stuck on a loading banner, or blocked by a modal. "
+                "Identify any close, Confirm, Continue, Retry, or menu button to unfreeze the screen.",
+                force=True,
+            )
+            tapped_ai = False
+            if vision:
+                logger.info(
+                    f"[FREEZE AI] Ollama suggested '{vision.get('screen_state')}' -> "
+                    f"{vision.get('action')} '{vision.get('button_text')}'"
+                )
+                btn_txt = vision.get("button_text")
+                if btn_txt and self._invoke_tap_text_ocr(ocr_items or [], [str(btn_txt)], bypass_cap=True):
+                    tapped_ai = True
+                    self._remember_vision_recovery(ocr_items or [], vision)
+                elif vision.get("action") == "tap" and "scaled_x" in vision and "scaled_y" in vision:
+                    sx, sy = int(vision["scaled_x"]), int(vision["scaled_y"])
+                    if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
+                        if self._invoke_tap_point(sx, sy, bypass_cap=True):
+                            tapped_ai = True
+                            self._remember_vision_recovery(ocr_items or [], vision)
+            if tapped_ai:
+                time.sleep(1.5)
+                after_s, after_o = self.capture_state()
+                if not self._frames_unchanged(screen, after_s, ocr_items, after_o):
+                    self._same_screen_count = 0
+                    logger.info("[FREEZE AI] Screen responded after Ollama AI tap.")
+                    return True
+
+            if self.find_and_tap(screen, "templates/close_btn.png") or self.find_and_tap(
+                screen, "templates/back_arrow.png"
+            ):
+                time.sleep(1.2)
+                after_s, after_o = self.capture_state()
+                if not self._frames_unchanged(screen, after_s, ocr_items, after_o):
+                    self._same_screen_count = 0
+                    return True
+
+            dev = getattr(self, "device", None)
+            if dev is not None:
+                try:
+                    record_bot_tap()
+                    dev.shell("input keyevent 4")
+                    time.sleep(1.2)
+                    after_s, after_o = self.capture_state()
+                    has_exit_prompt = any(
+                        re.search(r"\b(exit|quit)\b", f"{cl} {rw}", re.IGNORECASE)
+                        for cl, rw, _, _ in (after_o or [])
+                    )
+                    if has_exit_prompt:
+                        self._invoke_tap_text_ocr(after_o or [], ["Cancel"], bypass_cap=True)
+                        time.sleep(0.8)
+                    elif not self._frames_unchanged(screen, after_s, ocr_items, after_o):
+                        self._same_screen_count = 0
+                        return True
+                except Exception as exc:
+                    logger.debug(f"[FREEZE] KEYCODE_BACK skipped: {exc}")
+
+        return self._restart_frozen_game(reason="frozen_same_screen")
+
     def recover_to_city(self) -> bool:
         logger.warning("Running 'return to city' recovery (with Brain Memory + Ollama Vision fallback)...")
         self._telemetry_log_action("recover", target="city")
         self.brain = load_brain()
         recovered = False
+        prev_frame: Any = None
+        prev_ocr: list[tuple[str, str, int, int]] | None = None
+        frozen_steps = 0
+
         for attempt in range(4):
             screen, ocr_items = self.capture_state()
             if self.find_and_tap(screen, "templates/close_btn.png"):
                 time.sleep(0.8)
+                prev_frame, prev_ocr = screen, ocr_items
                 continue
             if self.find_and_tap(screen, "templates/back_arrow.png"):
                 time.sleep(0.8)
+                prev_frame, prev_ocr = screen, ocr_items
                 continue
-            if self.find_and_tap(screen, "templates/city_btn.png") or self.tap_text_ocr(
-                ocr_items, ["City", "Territory"], "world_city_toggle"
+            if self.find_and_tap(screen, "templates/city_btn.png") or self._invoke_tap_text_ocr(
+                ocr_items, ["City", "Territory"], "world_city_toggle", bypass_cap=True
             ):
                 recovered = True
                 time.sleep(2.0)
                 break
-            if self.tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog"):
+            if self._check_on_city_screen(screen, ocr_items):
+                logger.info("[RECOVERY] Already cleanly on City screen — exiting recovery immediately.")
+                recovered = True
+                break
+            if self._invoke_tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog", bypass_cap=True):
                 time.sleep(1.0)
+                prev_frame, prev_ocr = screen, ocr_items
                 continue
+
+            if attempt > 0 and self._frames_unchanged(prev_frame, screen, prev_ocr, ocr_items):
+                frozen_steps += 1
+            else:
+                frozen_steps = 0
+            prev_frame, prev_ocr = screen, ocr_items
 
             if attempt == 0:
                 top_tpls = self.get_top_template_matches(screen, top_n=5)
@@ -1952,17 +2289,20 @@ class IKAutomationAgent:
                         "[DEBUG TEMPLATES] "
                         + ", ".join(f"{n}={c:.2f}" for n, c, _, _ in top_tpls)
                     )
-                capture_event_photo_async(
-                    screen,
-                    reason="unknown-screen",
-                    label="recover_to_city",
-                    kind="recovery",
-                    note="Unknown screen during recovery",
-                    source="bot",
-                    ocr_items=ocr_items,
-                    save_crop=False,
-                )
-                diary("Unknown screen during recovery (photo saved)")
+                sig = self._ocr_screen_signature(ocr_items)
+                if not sig or sig != getattr(self, "_last_unknown_screen_sig", ""):
+                    self._last_unknown_screen_sig = sig
+                    capture_event_photo_async(
+                        screen,
+                        reason="unknown-screen",
+                        label="recover_to_city",
+                        kind="recovery",
+                        note="Unknown screen during recovery",
+                        source="bot",
+                        ocr_items=ocr_items,
+                        save_crop=False,
+                    )
+                    diary("Unknown screen during recovery (photo saved)")
                 if getattr(self, "debug", False):
                     self.save_debug_snapshot(screen, ocr_items, reason="recover_to_city")
 
@@ -1980,12 +2320,13 @@ class IKAutomationAgent:
                     logger.info(f"[VISION BRAIN] Recalled tap did not clear '{recalled_key}'; recorded failure.")
                 continue
 
-            # Ask Ollama Vision what is blocking the screen and where to tap to close/return
+            # Ask Ollama Vision (bypass cooldown immediately if screen is frozen on same frame)
             vision = self.ask_ollama_vision(
                 screen,
                 "We are stuck on an unknown popup, event banner, or sub-menu and want to close it "
                 "or return to the main City view. Locate the X close button, back arrow, Confirm button, "
                 "or City icon if visible.",
+                force=(frozen_steps >= 1),
             )
             if vision:
                 logger.info(
@@ -1993,7 +2334,7 @@ class IKAutomationAgent:
                     f"Action: {vision.get('action')} | Text: '{vision.get('button_text')}'"
                 )
                 btn_txt = vision.get("button_text")
-                if btn_txt and self.tap_text_ocr(ocr_items, [str(btn_txt)]):
+                if btn_txt and self._invoke_tap_text_ocr(ocr_items, [str(btn_txt)], bypass_cap=True):
                     self._remember_vision_recovery(ocr_items, vision)
                     capture_learned_knowledge_async(
                         screen,
@@ -2012,7 +2353,7 @@ class IKAutomationAgent:
                 if vision.get("action") == "tap" and "scaled_x" in vision and "scaled_y" in vision:
                     sx, sy = vision["scaled_x"], vision["scaled_y"]
                     if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
-                        self.tap_point(sx, sy)
+                        self._invoke_tap_point(sx, sy, bypass_cap=True)
                         self._remember_vision_recovery(ocr_items, vision)
                         capture_learned_knowledge_async(
                             screen,
@@ -2030,23 +2371,57 @@ class IKAutomationAgent:
                         recovered = True
                         time.sleep(1.2)
                         continue
+            else:
+                # Deterministic offline fallbacks when templates & Vision are unavailable
+                if attempt == 0:
+                    safe_x = self.screen_w // 2
+                    safe_y = int(self.screen_h * 0.04)
+                    logger.info(f"[RECOVERY OFFLINE] Tapping safe top margin ({safe_x}, {safe_y}) to dismiss overlay.")
+                    self._invoke_tap_point(safe_x, safe_y, bypass_cap=True)
+                    time.sleep(1.0)
+                    continue
+                if attempt == 1:
+                    dev = getattr(self, "device", None)
+                    if dev is not None:
+                        try:
+                            logger.info("[RECOVERY OFFLINE] Sending Android KEYCODE_BACK (keyevent 4).")
+                            record_bot_tap()
+                            dev.shell("input keyevent 4")
+                            time.sleep(1.2)
+                            back_screen, back_ocr = self.capture_state()
+                            has_exit_prompt = any(
+                                re.search(r"\b(exit|quit)\b", f"{cl} {rw}", re.IGNORECASE)
+                                for cl, rw, _, _ in (back_ocr or [])
+                            )
+                            if has_exit_prompt:
+                                self._invoke_tap_text_ocr(back_ocr, ["Cancel"], bypass_cap=True)
+                                time.sleep(0.8)
+                            continue
+                        except Exception as exc:
+                            logger.debug(f"[RECOVERY OFFLINE] KEYCODE_BACK skipped: {exc}")
             time.sleep(0.8)
+
         if not recovered:
             try:
-                chk_screen, _ = self.capture_state()
-                for tpl_chk in ("templates/builder_menu.png", "templates/world_btn.png", "templates/alliance_help.png"):
-                    if self.find_all_matches(chk_screen, tpl_chk):
-                        recovered = True
-                        break
+                chk_screen, chk_ocr = self.capture_state()
+                recovered = self._check_on_city_screen(chk_screen, chk_ocr)
             except Exception:
                 pass
         self._session_recoveries = int(getattr(self, "_session_recoveries", 0)) + 1
         diary("Recovered to city" if recovered else "Recovery to city attempted (unconfirmed)")
         return recovered
 
+    def _check_on_city_screen(
+        self, screen: Any, ocr_items: list[tuple[str, str, int, int]] | None = None
+    ) -> bool:
+        try:
+            return bool(self.is_on_city_screen(screen, ocr_items))
+        except TypeError:
+            return bool(self.is_on_city_screen(screen))
+
     def clear_popups(self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]) -> None:
         self.find_and_tap(screen, "templates/close_btn.png")
-        self.tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog")
+        self._invoke_tap_text_ocr(ocr_items, ["Confirm", "Reconnect"], "confirm_dialog", bypass_cap=True)
 
     def claim_alliance_gifts(
         self, screen: np.ndarray, ocr_items: list[tuple[str, str, int, int]]
@@ -2078,18 +2453,19 @@ class IKAutomationAgent:
             else:
                 for _ in range(6):
                     row_screen, row_ocr = self.capture_state()
-                    if self.find_and_tap(row_screen, "templates/claim_btn.png") or self.tap_text_ocr(
+                    tapped = self.find_and_tap(row_screen, "templates/claim_btn.png") or self.tap_text_ocr(
                         row_ocr, ["Claim"], "right_action_btns"
-                    ):
-                        claimed += 1
-                        time.sleep(0.6)
-                    else:
+                    )
+                    if not tapped:
+                        break
+                    claimed += 1
+                    time.sleep(0.6)
+                    after_screen, after_ocr = self.capture_state()
+                    if self._frames_unchanged(row_screen, after_screen, row_ocr, after_ocr):
+                        logger.info(f"[GIFTS] Screen unchanged in {tab_label} — stopping repeated Claim taps.")
                         break
 
-        close_screen, _ = self.capture_state()
-        if not self.find_and_tap(close_screen, "templates/close_btn.png"):
-            self.find_and_tap(close_screen, "templates/back_arrow.png")
-        time.sleep(0.7)
+        self._exit_overlay_to_city()
         if claimed:
             logger.info(f"[GIFTS] Claimed {claimed} Alliance Gift batch(es).")
         return claimed
@@ -2126,12 +2502,16 @@ class IKAutomationAgent:
             else:
                 for _ in range(5):
                     row_screen, row_ocr = self.capture_state()
-                    if self.find_and_tap(row_screen, "templates/claim_btn.png") or self.tap_text_ocr(
+                    tapped = self.find_and_tap(row_screen, "templates/claim_btn.png") or self.tap_text_ocr(
                         row_ocr, ["Claim"], "right_action_btns"
-                    ):
-                        claimed += 1
-                        time.sleep(0.6)
-                    else:
+                    )
+                    if not tapped:
+                        break
+                    claimed += 1
+                    time.sleep(0.6)
+                    after_screen, after_ocr = self.capture_state()
+                    if self._frames_unchanged(row_screen, after_screen, row_ocr, after_ocr):
+                        logger.info(f"[MISSIONS] Screen unchanged in {tab_label} — stopping repeated Claim taps.")
                         break
 
         # 2. Alliance Missions tab: Claim Alliance Gift big chest + milestone chests
@@ -2159,10 +2539,7 @@ class IKAutomationAgent:
                     self.tap(self.screen_w // 2, int(self.screen_h * 0.15))
                     time.sleep(0.4)
 
-        exit_screen, _ = self.capture_state()
-        if not self.find_and_tap(exit_screen, "templates/back_arrow.png"):
-            self.find_and_tap(exit_screen, "templates/close_btn.png")
-        time.sleep(0.8)
+        self._exit_overlay_to_city()
         if claimed:
             logger.info(f"[MISSIONS] Claimed {claimed} mission/chest reward(s).")
         return claimed
@@ -2252,9 +2629,11 @@ class IKAutomationAgent:
             time.sleep(0.6)
             screen, ocr_items = self.capture_state()
         if self.find_and_tap(screen, "templates/free_claim_btn.png"):
+            helped = True
             time.sleep(0.6)
             screen, ocr_items = self.capture_state()
-        if self.tap_text_ocr(ocr_items, ["Help", "Claim", "Free"]):
+        safe_ocr = self._filter_safe_city_claim_ocr(ocr_items)
+        if self.tap_text_ocr(safe_ocr, ["Help", "Claim", "Free"]):
             helped = True
             time.sleep(0.6)
             screen, ocr_items = self.capture_state()
@@ -2272,13 +2651,14 @@ class IKAutomationAgent:
             screen, ocr_items = self.capture_state()
 
         if self.check_dragon_upgrade(screen, ocr_items) > 0:
+            helped = True
             self.brain = save_brain(building_deltas={"Dragon Cave": 0.5})
             screen, ocr_items = self.capture_state()
 
         if helped:
             self.brain = save_brain(task_deltas={"Alliance Help": 0.5})
         due_daily = list(getattr(self, "_due_daily_tasks", []) or [])
-        if due_daily:
+        if due_daily and (helped or self.is_on_city_screen(screen, ocr_items)):
             self._get_daily_scheduler().mark_all_completed()
             logger.info(f"[SCHEDULER] Completed daily reset tasks: {', '.join(due_daily)}")
             self._due_daily_tasks = []
@@ -3238,10 +3618,33 @@ class IKAutomationAgent:
         time.sleep(2.5)
         return min(march_timers) if march_timers else None
 
+    def _interruptible_sleep(self, total_seconds: float) -> bool:
+        """
+        Sleeps up to `total_seconds` in 5-second increments so if the user taps
+        during a cycle wait, the bot yields immediately and restores 60s after
+        the user stops playing. Returns True if interrupted by human play.
+        """
+        remaining = max(0.0, float(total_seconds))
+        while remaining > 0.0:
+            chunk = min(5.0, remaining)
+            time.sleep(chunk)
+            remaining -= chunk
+            if remaining <= 0.0:
+                break
+            paused, _ = should_pause_for_human_play()
+            if paused:
+                if not getattr(self, "_was_paused_for_human", False):
+                    logger.info("[PAUSED] You are playing - bot stepped aside.")
+                    self._was_paused_for_human = True
+                return True
+        return False
+
     def run(self) -> None:
         if not getattr(self, "_current_diary_date", None):
             self._current_diary_date = date_str_for()
         self._was_paused_for_human = bool(getattr(self, "_was_paused_for_human", False))
+        self._last_full_task_restore_ts = float(getattr(self, "_last_full_task_restore_ts", 0.0) or 0.0)
+        self._same_screen_count = int(getattr(self, "_same_screen_count", 0) or 0)
         try:
             while True:
                 try:
@@ -3281,12 +3684,20 @@ class IKAutomationAgent:
                         logger.warning(
                             f"[SAFETY] Hourly action cap reached ({used_cnt}/{cap_limit} in last 60m) — waiting 60s."
                         )
-                        time.sleep(60)
+                        if self._interruptible_sleep(60):
+                            continue
                         continue
 
                     if not self.ensure_game_foreground():
                         time.sleep(15)
                         continue
+
+                    # Keep Ollama AI model resolution fresh whenever Ollama planner or vision is enabled
+                    if getattr(self, "use_vision", True) or self.is_ollama_planner_enabled():
+                        try:
+                            self._refresh_ollama_availability(force=False)
+                        except Exception:
+                            pass
 
                     sched_state = self._get_daily_scheduler().refresh_schedule()
                     self._due_daily_tasks = list(sched_state.get("due_tasks") or [])
@@ -3306,6 +3717,15 @@ class IKAutomationAgent:
                         logger.info(f"[ADAPTIVE] Applied periodic score decay toward defaults (cycle {cur_cycles}).")
 
                     city_screen, city_ocr = self.capture_state()
+                    prev_frame = getattr(self, "_last_cycle_frame", None)
+                    prev_ocr = getattr(self, "_last_cycle_ocr", None)
+                    if prev_frame is not None and self._frames_unchanged(prev_frame, city_screen, prev_ocr, city_ocr):
+                        self._same_screen_count = int(getattr(self, "_same_screen_count", 0)) + 1
+                    else:
+                        self._same_screen_count = 0
+                    self._last_cycle_frame = city_screen
+                    self._last_cycle_ocr = list(city_ocr) if isinstance(city_ocr, list) else []
+
                     self.clear_popups(city_screen, city_ocr)
 
                     game_state = build_game_state(
@@ -3320,18 +3740,22 @@ class IKAutomationAgent:
                     self.last_game_state = game_state
                     self.current_state_id = self._telemetry_log_state(game_state)
                     if getattr(game_state, "screen_type", "unknown") == "unknown":
-                        capture_event_photo_async(
-                            city_screen,
-                            reason="unknown-screen",
-                            label="unknown",
-                            kind="screen",
-                            note="Unknown screen detected",
-                            source="bot",
-                            ocr_items=city_ocr,
-                            save_crop=False,
-                        )
-                        log_learned("[LEARNED] New screen seen, photo saved.", logger_obj=logger)
+                        sig = self._ocr_screen_signature(city_ocr)
+                        if not sig or sig != getattr(self, "_last_unknown_screen_sig", ""):
+                            self._last_unknown_screen_sig = sig
+                            capture_event_photo_async(
+                                city_screen,
+                                reason="unknown-screen",
+                                label="unknown",
+                                kind="screen",
+                                note="Unknown screen detected",
+                                source="bot",
+                                ocr_items=city_ocr,
+                                save_crop=False,
+                            )
+                            log_learned("[LEARNED] New screen seen, photo saved.", logger_obj=logger)
                     else:
+                        self._last_unknown_screen_sig = ""
                         self._capture_first_seen_screen(
                             city_screen, str(game_state.screen_type), city_ocr
                         )
@@ -3340,6 +3764,15 @@ class IKAutomationAgent:
                     queue_candidates: list[int] = []
                     next_march_return: int | None = None
                     stage_plan, _ = self.select_planner_stage_order(game_state)
+
+                    # Every 5 minutes (300s), restore & run ALL 5 task stages without skipping
+                    now_restore = time.time()
+                    if (now_restore - float(getattr(self, "_last_full_task_restore_ts", 0.0) or 0.0)) >= TASK_RESTORE_INTERVAL_SECONDS:
+                        for req_stage in ("city_claims", "buildings", "military", "research", "world"):
+                            if req_stage not in stage_plan:
+                                stage_plan.append(req_stage)
+                        self._last_full_task_restore_ts = now_restore
+
                     if getattr(self, "_due_daily_tasks", None) and "city_claims" in stage_plan:
                         stage_plan = ["city_claims"] + [s for s in stage_plan if s != "city_claims"]
                     for stage in stage_plan:
@@ -3365,6 +3798,9 @@ class IKAutomationAgent:
                             if march_ret and march_ret > 0:
                                 next_march_return = march_ret
 
+                    if not self.any_template_matched_this_cycle:
+                        self._probe_screen_hud_templates(city_screen)
+
                     cb = self._get_circuit_breaker()
                     alerts = self._get_alert_manager()
                     stuck_thresh = float(cfg.get("stuck_alert_minutes", 30)) * 60.0
@@ -3380,6 +3816,13 @@ class IKAutomationAgent:
                         self.consecutive_idle_cycles = 0
                         cb.record_healthy_cycle()
                         self._last_progress_ts = time.time()
+                        # Even if HUD templates match, recover via Ollama AI + app restart when pixel+OCR stayed frozen >= 2 cycles
+                        if (
+                            self._same_screen_count >= FREEZE_THRESHOLD_CYCLES
+                            and isinstance(getattr(np, "ndarray", None), type)
+                            and isinstance(city_screen, np.ndarray)
+                        ):
+                            self._recover_from_freeze(city_screen, city_ocr)
                     else:
                         self.consecutive_idle_cycles += 1
                         self.brain = save_brain(telemetry_deltas={"template_miss_cycles": 1})
@@ -3396,7 +3839,7 @@ class IKAutomationAgent:
                                     f"consecutive_recoveries={cb_state['consecutive_recoveries']}, "
                                     f"failed_recoveries={cb_state['failed_recoveries']}",
                                 )
-                            if cb_state["tripped"]:
+                            if cb_state["tripped"] and cb.enabled:
                                 logger.error(
                                     f"[CIRCUIT BREAKER] Stop on repeated failure: {cb_state['failed_recoveries']}/"
                                     f"{cb.max_failed_recoveries} failed recoveries. Stopping bot."
@@ -3409,6 +3852,14 @@ class IKAutomationAgent:
                                 )
                                 self._stopped_by_circuit_breaker = True
                                 break
+                            if (not cb.enabled) and cb_state["failed_recoveries"] >= max(2, int(cb.max_failed_recoveries)):
+                                logger.warning(
+                                    f"[24/7 RECOVERY] {cb_state['failed_recoveries']} failed recoveries on frozen/unknown screen — escalating to Ollama AI + game restart."
+                                )
+                                self._recover_from_freeze(city_screen, city_ocr, force_restart=True)
+                                cb.failed_recoveries = 0
+                            elif self._same_screen_count >= FREEZE_THRESHOLD_CYCLES and not recovered:
+                                self._recover_from_freeze(city_screen, city_ocr)
                             self.consecutive_idle_cycles = 0
                             continue  # Immediately start a fresh cycle after recovering!
 
@@ -3428,18 +3879,20 @@ class IKAutomationAgent:
                         next_queue_timer=next_queue_timer,
                         next_march_return=next_march_return,
                         brain=self.brain,
+                        max_sleep=TASK_RESTORE_INTERVAL_SECONDS,
+                        fallback_sleep=TASK_RESTORE_INTERVAL_SECONDS,
                     )
                     if soonest_secs is not None:
                         logger.info(
                             f"[WAKEUP] Next {wake_source} timer: {soonest_secs}s -> "
-                            f"sleeping {int(sleep_seconds)}s (max 600s).\n"
+                            f"sleeping {int(sleep_seconds)}s (max {TASK_RESTORE_INTERVAL_SECONDS}s).\n"
                         )
                     else:
                         logger.info(
-                            f"[WAKEUP] No active timers; sleeping {int(sleep_seconds)}s (max 600s).\n"
+                            f"[WAKEUP] No active timers; sleeping {int(sleep_seconds)}s (max {TASK_RESTORE_INTERVAL_SECONDS}s).\n"
                         )
 
-                    time.sleep(sleep_seconds)
+                    self._interruptible_sleep(sleep_seconds)
 
                 except UserTookOver:
                     self._was_paused_for_human = True

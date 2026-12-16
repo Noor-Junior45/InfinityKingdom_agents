@@ -129,14 +129,21 @@ function readDefaultBrain() {
   };
 }
 
-function sendJson(res, statusCode, payload) {
+function finishHeadOrBody(req, res, body) {
+  if (req.method === "HEAD") {
+    return res.end();
+  }
+  return res.end(body);
+}
+
+function sendJson(req, res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
   });
-  res.end(body);
+  return finishHeadOrBody(req, res, body);
 }
 
 async function inspectLocalOllama() {
@@ -158,55 +165,56 @@ async function inspectLocalOllama() {
 }
 
 const server = http.createServer(async (req, res) => {
+  const isRead = req.method === "GET" || req.method === "HEAD";
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
-  if (req.method === "GET" && url.pathname === "/healthz") {
-    return sendJson(res, 200, { ok: true, service: "ik-agent-preview" });
+  if (isRead && url.pathname === "/healthz") {
+    return sendJson(req, res, 200, { ok: true, service: "ik-agent-preview" });
   }
 
-  if (req.method === "GET" && url.pathname === "/api/brain") {
-    return sendJson(res, 200, readDefaultBrain());
+  if (isRead && url.pathname === "/api/brain") {
+    return sendJson(req, res, 200, readDefaultBrain());
   }
 
-  if (req.method === "GET" && url.pathname === "/api/ollama") {
+  if (isRead && url.pathname === "/api/ollama") {
     const status = await inspectLocalOllama();
-    return sendJson(res, 200, status);
+    return sendJson(req, res, 200, status);
   }
 
-  if (req.method === "GET" && url.pathname === "/api/log-file") {
-    return sendJson(res, 200, locateLogFile());
+  if (isRead && url.pathname === "/api/log-file") {
+    return sendJson(req, res, 200, locateLogFile());
   }
 
-  if (req.method === "GET" && url.pathname === "/assets/ik_agent.png") {
+  if (isRead && url.pathname === "/assets/ik_agent.png") {
     try {
       const iconBytes = fs.readFileSync(path.join(__dirname, "assets", "ik_agent.png"));
       res.writeHead(200, {
         "Content-Type": "image/png",
         "Cache-Control": "no-cache",
       });
-      return res.end(iconBytes);
+      return finishHeadOrBody(req, res, iconBytes);
     } catch {
       res.writeHead(404);
       return res.end();
     }
   }
 
-  if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+  if (isRead && (url.pathname === "/" || url.pathname === "/index.html")) {
     try {
       const html = fs.readFileSync(PREVIEW_HTML_PATH, "utf-8");
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
       });
-      return res.end(html);
+      return finishHeadOrBody(req, res, html);
     } catch {
       res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("Preview file missing.");
+      return finishHeadOrBody(req, res, "Preview file missing.");
     }
   }
 
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end("Not Found");
+  res.end(req.method === "HEAD" ? undefined : "Not Found");
 });
 
 server.listen(PORT, HOST, () => {

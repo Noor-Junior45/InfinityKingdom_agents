@@ -1348,7 +1348,7 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "adb_port": "5555",
         "use_vision": True,
-        "use_ollama_planner": False,
+        "use_ollama_planner": True,
         "embedding_model": "nomic-embed-text",
         "vision_model": "moondream",
         "autoscroll": True,
@@ -1361,7 +1361,7 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         "human_delay_enabled": True,
         "human_delay_min": 0.35,
         "human_delay_max": 1.15,
-        "stop_on_repeated_failure": True,
+        "stop_on_repeated_failure": False,
         "max_failed_recoveries": 5,
         "stuck_alert_minutes": 30,
         "planner_low_confidence_threshold": 0.65,
@@ -1396,7 +1396,7 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
         cleaned = {
             "adb_port": port,
             "use_vision": bool(raw.get("use_vision", True)),
-            "use_ollama_planner": bool(raw.get("use_ollama_planner", False)),
+            "use_ollama_planner": bool(raw.get("use_ollama_planner", True)),
             "embedding_model": sanitize_vision_model(str(raw.get("embedding_model") or "nomic-embed-text")) if raw.get("embedding_model") else "nomic-embed-text",
             "vision_model": sanitize_vision_model(str(raw.get("vision_model", "moondream"))),
             "autoscroll": bool(raw.get("autoscroll", True)),
@@ -1409,7 +1409,7 @@ def load_launcher_config(config_path: str = LAUNCHER_CONFIG) -> dict[str, Any]:
             "human_delay_enabled": bool(raw.get("human_delay_enabled", True)),
             "human_delay_min": d_min,
             "human_delay_max": d_max,
-            "stop_on_repeated_failure": bool(raw.get("stop_on_repeated_failure", True)),
+            "stop_on_repeated_failure": bool(raw.get("stop_on_repeated_failure", False)),
             "max_failed_recoveries": _clamp_int_cfg(raw.get("max_failed_recoveries", 5), 5, 1, 50),
             "stuck_alert_minutes": _clamp_int_cfg(raw.get("stuck_alert_minutes", 30), 30, 5, 720),
             "planner_low_confidence_threshold": _clamp_float_cfg(raw.get("planner_low_confidence_threshold", 0.65), 0.65, 0.1, 0.95),
@@ -1455,7 +1455,7 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
         payload = {
             "adb_port": port,
             "use_vision": bool(merged.get("use_vision", True)),
-            "use_ollama_planner": bool(merged.get("use_ollama_planner", False)),
+            "use_ollama_planner": bool(merged.get("use_ollama_planner", True)),
             "embedding_model": str(merged.get("embedding_model") or "nomic-embed-text").strip() or "nomic-embed-text",
             "vision_model": sanitize_vision_model(str(merged.get("vision_model", "moondream"))),
             "autoscroll": bool(merged.get("autoscroll", True)),
@@ -1468,7 +1468,7 @@ def save_launcher_config(prefs: dict[str, Any], config_path: str = LAUNCHER_CONF
             "human_delay_enabled": bool(merged.get("human_delay_enabled", True)),
             "human_delay_min": d_min,
             "human_delay_max": d_max,
-            "stop_on_repeated_failure": bool(merged.get("stop_on_repeated_failure", True)),
+            "stop_on_repeated_failure": bool(merged.get("stop_on_repeated_failure", False)),
             "max_failed_recoveries": _clamp_int_cfg(merged.get("max_failed_recoveries", 5), 5, 1, 50),
             "stuck_alert_minutes": _clamp_int_cfg(merged.get("stuck_alert_minutes", 30), 30, 5, 720),
             "planner_low_confidence_threshold": _clamp_float_cfg(merged.get("planner_low_confidence_threshold", 0.65), 0.65, 0.1, 0.95),
@@ -2311,6 +2311,8 @@ class IKAgentDashboard:
         self.teach_proc: subprocess.Popen | None = None
         self._closing = False
         self._starting_bot = False
+        self._bot_wanted_running = False
+        self._auto_restart_pending = False
         self._connecting_adb = False
         self._resetting_brain = False
         self._brain_loading = False
@@ -2354,7 +2356,7 @@ class IKAgentDashboard:
         self.server_reset_hour_var = tk.StringVar(value=str(prefs.get("server_reset_hour", 0)))
         self.hourly_action_cap_var = tk.StringVar(value=str(prefs.get("hourly_action_cap", 60)))
         self.human_delay_enabled_var = tk.BooleanVar(value=prefs.get("human_delay_enabled", True))
-        self.stop_on_failure_var = tk.BooleanVar(value=prefs.get("stop_on_repeated_failure", True))
+        self.stop_on_failure_var = tk.BooleanVar(value=prefs.get("stop_on_repeated_failure", False))
         self.max_failed_recoveries_var = tk.StringVar(value=str(prefs.get("max_failed_recoveries", 5)))
         self.telegram_enabled_var = tk.BooleanVar(value=prefs.get("telegram_enabled", False))
         self.telegram_token_var = tk.StringVar(value=str(prefs.get("telegram_bot_token") or ""))
@@ -2370,7 +2372,7 @@ class IKAgentDashboard:
         # Reactive Tk variables
         self.adb_port_var = tk.StringVar(value=prefs["adb_port"])
         self.use_vision_var = tk.BooleanVar(value=prefs["use_vision"])
-        self.use_ollama_planner_var = tk.BooleanVar(value=prefs.get("use_ollama_planner", False))
+        self.use_ollama_planner_var = tk.BooleanVar(value=prefs.get("use_ollama_planner", True))
         self.vision_model_var = tk.StringVar(value=prefs["vision_model"])
         self.vision_display_var = tk.StringVar(
             value=f"{format_vision_model_label(get_vision_model_spec(prefs['vision_model']))}  ▾"
@@ -4155,6 +4157,8 @@ class IKAgentDashboard:
             self.vision_model_var.set(vision_model)
 
         self._starting_bot = True
+        self._bot_wanted_running = True
+        self._auto_restart_pending = False
         self._bot_start_gen = int(getattr(self, "_bot_start_gen", 0)) + 1
         start_gen = self._bot_start_gen
         self._set_button_enabled(self.btn_start_bot, False)
@@ -4228,6 +4232,8 @@ class IKAgentDashboard:
             pass
 
     def stop_bot(self, log_message: str | None = None) -> None:
+        self._bot_wanted_running = False
+        self._auto_restart_pending = False
         self._bot_start_gen = int(getattr(self, "_bot_start_gen", 0)) + 1
         was_running = bool(self.bot_proc and self.bot_proc.poll() is None)
         if was_running and self.bot_proc is not None:
@@ -4340,8 +4346,13 @@ class IKAgentDashboard:
             current_pos = getattr(self, pos_attr)
             if file_size < current_pos:
                 current_pos = 0
+            max_initial_bytes = 256 * 1024
+            if current_pos == 0 and file_size > max_initial_bytes:
+                current_pos = file_size - max_initial_bytes
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 f.seek(current_pos)
+                if current_pos > 0 and getattr(self, pos_attr) == 0:
+                    f.readline()  # discard partial first line when seeking into tail
                 new_text = f.read()
                 setattr(self, pos_attr, f.tell())
             if new_text:
@@ -4397,13 +4408,31 @@ class IKAgentDashboard:
         if self.bot_proc and self.bot_proc.poll() is not None:
             exit_code = self.bot_proc.returncode
             self.bot_proc = None
-            self._set_bot_button_running(False)
-            self._set_badge("EXITED", THEME["warning"], THEME["warning_soft"])
-            self.append_log(f"[WARNING] Farming Bot exited with code {exit_code}.")
+            if getattr(self, "_bot_wanted_running", False) and not self._closing:
+                self._set_bot_button_running(False)
+                self._set_badge("RESTARTING...", THEME["warning"], THEME["warning_soft"])
+                self.append_log(
+                    f"[WATCHDOG] Farming Bot exited unexpectedly (code {exit_code}); 24/7 auto-restoring in 5s..."
+                )
+                if not getattr(self, "_auto_restart_pending", False):
+                    self._auto_restart_pending = True
+                    self._safe_after(5000, self._watchdog_restart_bot)
+            else:
+                self._set_bot_button_running(False)
+                self._set_badge("EXITED", THEME["warning"], THEME["warning_soft"])
+                self.append_log(f"[WARNING] Farming Bot exited with code {exit_code}.")
 
         self._sync_learner_button_state()
 
         self._safe_after(POLL_INTERVAL_MS, self._poll_status_and_logs)
+
+    def _watchdog_restart_bot(self) -> None:
+        self._auto_restart_pending = False
+        if self._closing or not getattr(self, "_bot_wanted_running", False):
+            return
+        if self._starting_bot or (self.bot_proc and self.bot_proc.poll() is None):
+            return
+        self.start_bot()
 
     # --- Setup & Diagnostics Modal ---
 
@@ -4908,6 +4937,8 @@ class IKAgentDashboard:
 
     def on_close(self) -> None:
         self._closing = True
+        self._bot_wanted_running = False
+        self._auto_restart_pending = False
         self._persist_ui_preferences()
         bot_was_running = bool(self.bot_proc and self.bot_proc.poll() is None)
         if bot_was_running and self.bot_proc is not None:

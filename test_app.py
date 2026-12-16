@@ -1,4 +1,5 @@
 import ast
+import contextlib
 import importlib.util
 import json
 import os
@@ -6079,22 +6080,116 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
                 self.assertFalse(dash._sync_learner_button_state())
                 self.assertEqual(dash.btn_learner.text, "👁  Start Learner")
 
+    def test_recover_to_city_city_early_exit_ollama_cooldown_and_offline_fallback(self):
+        import urllib.error as _uerr
 
-    def test_close_btn_blue_template_matches_and_dismisses_popup(self):
-        import cv2
-        import numpy as _np
-        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+        class _FakeFrame:
+            shape = (1080, 1920, 3)
+            size = 1080 * 1920 * 3
+
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
             import bot
+            import brain_lock
+            import reliability as rel
 
-            tpl_path = os.path.join(app.BASE_DIR, "templates", "close_btn_blue.png")
-            self.assertTrue(os.path.exists(tpl_path))
-            tpl = cv2.imread(tpl_path)
-            self.assertIsNotNone(tpl)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_brain = os.path.join(tmpdir, "agent_brain.json")
+                tmp_default = os.path.join(tmpdir, "agent_brain.default.json")
+                tmp_lock = os.path.join(tmpdir, "agent_brain.json.lock")
 
-            # Build synthetic 1920x1080 screen containing close_btn_blue in top-right popup corner
-            frame = _np.zeros((1080, 1920, 3), dtype=_np.uint8)
-            th, tw = tpl.shape[:2]
-            frame[70:70 + th, 1532:1532 + tw] = tpl
+                agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+                agent.screen_w = 1920
+                agent.screen_h = 1080
+                agent.use_vision = True
+                agent.vision_model = "qwen2.5vl:7b"
+                agent.debug = False
+                agent.template_cache = {}
+                agent._cycle_matched_templates = {}
+                agent.safety_guard = rel.SafetyGuard(hourly_action_cap=60, delay_enabled=False)
+                agent.device = mock.MagicMock()
+
+                frame = _FakeFrame()
+
+                # 1. Already on City screen -> exits immediately on attempt 0 with 0 Vision calls and 0 unknown-screen photos
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    agent, "capture_state", return_value=(frame, [])
+                ), mock.patch.object(
+                    agent, "find_and_tap", return_value=False
+                ), mock.patch.object(
+                    agent, "is_on_city_screen", return_value=True
+                ), mock.patch.object(
+                    agent, "ask_ollama_vision"
+                ) as mock_vis, mock.patch.object(
+                    bot, "capture_event_photo_async"
+                ) as mock_photo, mock.patch("time.sleep"):
+                    self.assertTrue(agent.recover_to_city())
+                    mock_vis.assert_not_called()
+                    mock_photo.assert_not_called()
+
+                # 2. Ollama connection refused activates offline cooldown so subsequent calls don't spam urlopen
+                agent._ollama_offline_until = 0.0
+                with mock.patch.object(
+                    bot.cv2, "resize", return_value=frame, create=True
+                ), mock.patch.object(
+                    bot.cv2, "imencode", return_value=(True, b"jpgbytes"), create=True
+                ), mock.patch.object(
+                    bot.urllib.request, "urlopen", side_effect=_uerr.URLError("WinError 10061")
+                ) as mock_open:
+                    self.assertIsNone(agent.ask_ollama_vision(frame, "test"))
+                    self.assertIsNone(agent.ask_ollama_vision(frame, "test again"))
+                    self.assertEqual(mock_open.call_count, 1)
+                    self.assertGreater(agent._ollama_offline_until, 0.0)
+
+                # 3. Offline recovery fallback: attempt 0 taps top margin, attempt 1 sends KEYCODE_BACK and cancels Exit dialog
+                shell_cmds = []
+                agent.device.shell.side_effect = lambda cmd: shell_cmds.append(cmd) or ""
+                capture_seq = [
+                    (frame, []),  # attempt 0 screen
+                    (frame, []),  # attempt 1 screen
+                    (frame, [("Exit game", "Exit game", 960, 480), ("Cancel", "Cancel", 700, 620)]),  # after KEYCODE_BACK
+                    (frame, []),  # attempt 2 -> now on City
+                ]
+                cap_idx = {"i": 0}
+
+                def _next_cap():
+                    idx = min(cap_idx["i"], len(capture_seq) - 1)
+                    cap_idx["i"] += 1
+                    return capture_seq[idx]
+
+                city_checks = iter([False, False, True])
+                with mock.patch.object(brain_lock, "BRAIN_FILE", tmp_brain), mock.patch.object(
+                    brain_lock, "DEFAULT_BRAIN_FILE", tmp_default
+                ), mock.patch.object(brain_lock, "LOCK_FILE", tmp_lock), mock.patch.object(
+                    agent, "capture_state", side_effect=_next_cap
+                ), mock.patch.object(
+                    agent, "find_and_tap", return_value=False
+                ), mock.patch.object(
+                    agent, "is_on_city_screen", side_effect=lambda _s: next(city_checks, True)
+                ), mock.patch.object(
+                    agent, "_try_vision_memory", return_value=None
+                ), mock.patch.object(
+                    agent, "ask_ollama_vision", return_value=None
+                ), mock.patch.object(
+                    bot, "capture_event_photo_async"
+                ), mock.patch.object(
+                    bot, "check_human_takeover"
+                ), mock.patch("time.sleep"):
+                    self.assertTrue(agent.recover_to_city())
+                    self.assertIn("input keyevent 4", shell_cmds)
+                    self.assertTrue(any(c.startswith("input tap ") for c in shell_cmds))
+
+    def test_hourly_cap_honesty_and_escape_template_bypass(self):
+        class _FakeMat:
+            def __init__(self, h, w):
+                self.shape = (h, w, 3)
+
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import reliability as rel
 
             agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
             agent.screen_w = 1920
@@ -6102,18 +6197,449 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
             agent.template_cache = {}
             agent._last_ocr_items = []
             agent.device = mock.MagicMock()
+            agent.safety_guard = rel.SafetyGuard(hourly_action_cap=1, delay_enabled=False)
+            agent.safety_guard.record_action()  # Cap is now full (1/1)
+
+            screen = _FakeMat(200, 200)
+            tpl = _FakeMat(20, 20)
+            agent.template_cache["templates/claim_all_btn.png"] = tpl
+            agent.template_cache["templates/back_arrow.png"] = tpl
+
+            with mock.patch.object(bot, "check_human_takeover"), mock.patch.object(
+                bot.cv2, "matchTemplate", return_value="res", create=True
+            ), mock.patch.object(
+                bot.cv2, "minMaxLoc", return_value=(0.0, 0.99, (0, 0), (50, 50)), create=True
+            ):
+                # Normal farming tap is blocked and returns False (no false "Tapped" success)
+                self.assertFalse(agent.tap_point(100, 100))
+                self.assertFalse(agent.find_and_tap(screen, "templates/claim_all_btn.png"))
+                self.assertFalse(agent.tap_text_ocr([("Claim", "Claim", 500, 500)], ["Claim"]))
+                agent.device.shell.assert_not_called()
+
+                # Escape template (back_arrow.png) bypasses hourly cap so bot is never trapped in menus
+                self.assertTrue(agent.find_and_tap(screen, "templates/back_arrow.png"))
+                agent.device.shell.assert_called_once()
+
+                # Hard no-gems rule is NEVER bypassed even when bypass_cap=True
+                agent._last_ocr_items = [("Spend 100 Gems", "Spend 100 Gems", 500, 500)]
+                self.assertFalse(agent.tap_point(500, 500, bypass_cap=True))
+
+    def test_city_claims_blocks_repair_help_gates_daily_and_stops_stuck_gift_loop(self):
+        extra_mods = self._runtime_stubs()
+        with mock.patch.dict(sys.modules, extra_mods):
+            import bot
+            import reliability as rel
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.template_cache = {}
+            agent._cycle_matched_templates = {}
+            agent.any_template_matched_this_cycle = False
+            agent._due_daily_tasks = ["daily_reset_claims"]
+            agent.safety_guard = rel.SafetyGuard(hourly_action_cap=60, delay_enabled=False)
+
+            mock_sched = mock.MagicMock()
+            agent.daily_scheduler = mock_sched
+
+            # 1. "Repair Help" at (1641, 119) is filtered out and daily scheduler is NOT marked complete
+            tapped_ocr = []
+            with mock.patch.object(agent, "find_and_tap", return_value=False), mock.patch.object(
+                agent, "tap_text_ocr", side_effect=lambda items, words, *_a, **_kw: tapped_ocr.append(items) or False
+            ), mock.patch.object(agent, "claim_alliance_gifts", return_value=0), mock.patch.object(
+                agent, "claim_missions_and_chests", return_value=0
+            ), mock.patch.object(agent, "claim_free_summon", return_value=0), mock.patch.object(
+                agent, "check_dragon_upgrade", return_value=0
+            ), mock.patch("time.sleep"):
+                agent.check_city_claims(None, [("Repair Help", "Repair Help", 1641, 119)])
+                self.assertEqual(tapped_ocr, [[]])
+                mock_sched.mark_all_completed.assert_not_called()
+                self.assertEqual(agent._due_daily_tasks, ["daily_reset_claims"])
+
+            # 2. Alliance gifts stops repeated claim_btn.png taps when screen/OCR is unchanged
+            static_ocr = [("Claim", "Claim", 1456, 301), ("Activity", "Activity", 409, 384)]
+            claim_taps = {"count": 0}
+
+            def _fake_gift_tap(_s, tpl, *_a, **_kw):
+                if tpl == "templates/alliance_gifts_icon.png":
+                    return True
+                if tpl == "templates/claim_btn.png":
+                    claim_taps["count"] += 1
+                    return True
+                return False
+
+            with mock.patch.object(agent, "capture_state", return_value=(None, static_ocr)), mock.patch.object(
+                agent, "find_and_tap", side_effect=_fake_gift_tap
+            ), mock.patch.object(agent, "tap_text_ocr", return_value=False), mock.patch.object(
+                agent, "is_on_city_screen", return_value=True
+            ), mock.patch("time.sleep"):
+                claimed = agent.claim_alliance_gifts(None, static_ocr)
+                # Only 1 tap per tab (Activity + Golden = 2 total) instead of 6+6 = 12 repeated taps
+                self.assertEqual(claimed, 2)
+                self.assertEqual(claim_taps["count"], 2)
+
+
+    def test_close_btn_blue_template_matches_and_dismisses_popup(self):
+        class _FakeMat:
+            def __init__(self, h, w):
+                self.shape = (h, w, 3)
+
+        tpl_path = os.path.join(app.BASE_DIR, "templates", "close_btn_blue.png")
+        self.assertTrue(os.path.exists(tpl_path))
+        with open(tpl_path, "rb") as f:
+            self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
+
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            frame = _FakeMat(1080, 1920)
+            tpl_classic = _FakeMat(40, 40)
+            tpl_blue = _FakeMat(40, 40)
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.template_cache = {
+                "templates/close_btn.png": tpl_classic,
+                "templates/close_btn_blue.png": tpl_blue,
+            }
+            agent._last_ocr_items = []
+            agent.device = mock.MagicMock()
+
+            def _fake_match(_scr, tpl, *_a):
+                return "MATCH_BLUE" if tpl is tpl_blue else "NO_MATCH"
+
+            def _fake_minmax(res):
+                if res == "MATCH_BLUE":
+                    return (0.0, 0.99, (0, 0), (1532, 70))
+                return (0.0, 0.25, (0, 0), (0, 0))
+
+            def _fake_where(cond):
+                return ([70], [1532]) if cond is True else ([], [])
 
             with mock.patch.object(bot, "check_human_takeover"), mock.patch.object(
                 bot, "record_bot_tap"
+            ), mock.patch.object(
+                bot.cv2, "matchTemplate", side_effect=_fake_match, create=True
+            ), mock.patch.object(
+                bot.cv2, "minMaxLoc", side_effect=_fake_minmax, create=True
+            ), mock.patch.object(
+                bot.np, "where", side_effect=_fake_where, create=True
             ), mock.patch("time.sleep"):
-                self.assertTrue(agent.has_any_close_button(frame))
+                with mock.patch.object(bot.cv2, "matchTemplate", side_effect=lambda _s, t, *_a: t is tpl_blue, create=True):
+                    self.assertTrue(agent.has_any_close_button(frame))
                 tapped = agent.find_and_tap(frame, "templates/close_btn.png")
             self.assertTrue(tapped)
             agent.device.shell.assert_called_once()
 
+    def test_freeze_recovery_uses_ollama_ai_even_during_cooldown_and_restarts_when_stuck(self):
+        class _FakeMat:
+            def __init__(self, h, w):
+                self.shape = (h, w, 3)
+
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            frame_a = _FakeMat(1080, 1920)
+            frame_b = _FakeMat(720, 1280)  # Different shape -> frames changed
+            ocr_stuck = [("Reconnect", "Reconnect", 960, 540)]
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.use_vision = True
+            agent.vision_model = "moondream"
+            agent.brain = {"vision_memory": {}}
+            agent.device = mock.MagicMock()
+            agent._ollama_offline_until = time.time() + 180.0
+            agent._same_screen_count = 3
+
+            # Case A: Ollama AI tap unfreezes screen (even while offline cooldown was active)
+            with mock.patch.object(agent, "_refresh_ollama_availability"), mock.patch.object(
+                agent,
+                "ask_ollama_vision",
+                return_value={"screen_state": "Frozen Banner", "action": "tap", "button_text": "Reconnect", "scaled_x": 960, "scaled_y": 540},
+            ) as m_vision, mock.patch.object(
+                agent, "_invoke_tap_text_ocr", return_value=True
+            ), mock.patch.object(
+                agent, "_remember_vision_recovery"
+            ), mock.patch.object(
+                agent, "capture_state", return_value=(frame_b, [("Castle", "Castle", 200, 200)])
+            ), mock.patch("time.sleep"):
+                self.assertTrue(agent._recover_from_freeze(frame_a, ocr_stuck))
+                self.assertEqual(agent._same_screen_count, 0)
+                self.assertTrue(m_vision.call_args.kwargs.get("force"))
+
+            # Case B: Stuck screen stays frozen after AI, templates, and KEYCODE_BACK -> restarts game
+            agent._same_screen_count = 3
+            agent._last_cycle_frame = frame_a
+            agent._last_cycle_ocr = list(ocr_stuck)
+            with mock.patch.object(agent, "_refresh_ollama_availability"), mock.patch.object(
+                agent, "ask_ollama_vision", return_value=None
+            ), mock.patch.object(
+                agent, "find_and_tap", return_value=False
+            ), mock.patch.object(
+                agent, "capture_state", return_value=(frame_a, ocr_stuck)
+            ), mock.patch.object(
+                agent, "ensure_game_foreground", return_value=True
+            ) as m_fg, mock.patch.object(
+                bot, "record_bot_tap"
+            ), mock.patch.object(
+                bot, "diary"
+            ), mock.patch("time.sleep"):
+                self.assertTrue(agent._recover_from_freeze(frame_a, ocr_stuck))
+                agent.device.shell.assert_any_call("input keyevent 4")
+                agent.device.shell.assert_any_call(f"am force-stop {bot.GAME_PACKAGE}")
+                m_fg.assert_called_once()
+                self.assertEqual(agent._same_screen_count, 0)
+
+    def test_24_7_mode_defaults_never_stop_and_watchdog_auto_restarts(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+            import planner as pl
+            import reliability as rel
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = os.path.join(tmpdir, "launcher_config.json")
+                self.assertFalse(rel.read_reliability_config(cfg_path)["stop_on_repeated_failure"])
+                self.assertFalse(app.load_launcher_config(cfg_path)["stop_on_repeated_failure"])
+                self.assertTrue(pl.read_planner_config(cfg_path)["use_ollama_planner"])
+                self.assertTrue(app.load_launcher_config(cfg_path)["use_ollama_planner"])
+
+            # Verify bot.run() escalates to freeze restart under 24/7 (cb.enabled=False) instead of stopping
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.brain = {"stats": {"cycles": 0}, "telemetry": {}}
+            agent.use_vision = True
+            agent.use_ollama_planner = True
+            agent.any_template_matched_this_cycle = False
+            agent.consecutive_idle_cycles = 0
+            agent._last_progress_ts = time.time()
+            agent._same_screen_count = 0
+            agent._last_full_task_restore_ts = time.time()
+            agent._stopped_by_circuit_breaker = False
+            agent._cycle_matched_templates = {}
+
+            cb = rel.CircuitBreaker(max_failed_recoveries=2, enabled=False)
+            cycle_counter = {"n": 0}
+
+            def _fake_sleep(sec):
+                cycle_counter["n"] += 1
+                if cycle_counter["n"] >= 3:
+                    raise KeyboardInterrupt()
+
+            class _FakeMat:
+                shape = (1080, 1920, 3)
+
+            def _fake_recover():
+                cycle_counter["n"] += 1
+                if cycle_counter["n"] >= 3:
+                    raise KeyboardInterrupt()
+                return False
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(agent, "_sync_reliability_settings", return_value={"stuck_alert_minutes": 30}))
+                stack.enter_context(mock.patch.object(bot, "load_brain", return_value={"stats": {"cycles": 0}, "telemetry": {}}))
+                stack.enter_context(mock.patch.object(bot, "save_brain", return_value={"stats": {"cycles": 1}, "telemetry": {}}))
+                stack.enter_context(mock.patch.object(bot, "should_pause_for_human_play", return_value=(False, "")))
+                m_guard = stack.enter_context(mock.patch.object(agent, "_get_safety_guard"))
+                stack.enter_context(mock.patch.object(agent, "ensure_game_foreground", return_value=True))
+                stack.enter_context(mock.patch.object(agent, "_refresh_ollama_availability"))
+                m_sched = stack.enter_context(mock.patch.object(agent, "_get_daily_scheduler"))
+                stack.enter_context(mock.patch.object(agent, "capture_state", return_value=(_FakeMat(), [("Unknown", "Unknown", 500, 500)])))
+                stack.enter_context(mock.patch.object(agent, "clear_popups"))
+                stack.enter_context(mock.patch.object(bot, "build_game_state", return_value=mock.MagicMock(screen_type="unknown")))
+                stack.enter_context(mock.patch.object(agent, "_telemetry_log_state", return_value=1))
+                stack.enter_context(mock.patch.object(agent, "select_planner_stage_order", return_value=([], None)))
+                stack.enter_context(mock.patch.object(agent, "_probe_screen_hud_templates", return_value=False))
+                stack.enter_context(mock.patch.object(agent, "_get_circuit_breaker", return_value=cb))
+                stack.enter_context(mock.patch.object(agent, "_get_alert_manager", return_value=mock.MagicMock()))
+                stack.enter_context(mock.patch.object(agent, "recover_to_city", side_effect=_fake_recover))
+                m_freeze = stack.enter_context(mock.patch.object(agent, "_recover_from_freeze", return_value=True))
+                stack.enter_context(mock.patch.object(bot, "capture_event_photo_async"))
+                stack.enter_context(mock.patch.object(bot, "log_learned"))
+                stack.enter_context(mock.patch.object(bot, "diary"))
+                stack.enter_context(mock.patch.object(bot, "append_diary_summary"))
+                stack.enter_context(mock.patch("time.sleep", side_effect=_fake_sleep))
+                m_guard.return_value.can_perform_action.return_value = (True, 0, 60)
+                m_guard.return_value.check_tap_safe.return_value = (True, "")
+                m_sched.return_value.refresh_schedule.return_value = {"reset_key": "2026-01-01", "due_tasks": [], "reset_occurred": False}
+                agent.run()
+
+            self.assertFalse(agent._stopped_by_circuit_breaker)
+            m_freeze.assert_called_with(mock.ANY, mock.ANY, force_restart=True)
+
+        # Verify app.IKAgentDashboard watchdog restarts unexpected exits, but not manual stop_bot()
+        dash = app.IKAgentDashboard.__new__(app.IKAgentDashboard)
+        dash._closing = False
+        dash._poll_tick = 1
+        dash._env_ready = False
+        dash._current_debug_log_path = os.path.join(app.BASE_DIR, "ik_agent.log")
+        dash.log_pos = 0
+        dash.teach_log_pos = 0
+        dash._bot_wanted_running = True
+        dash._auto_restart_pending = False
+        dash._starting_bot = False
+        dash.root = mock.MagicMock()
+        dash.teach_proc = None
+        dash.adb_ready = True
+        dash.status_logs = []
+        exited_proc = mock.MagicMock()
+        exited_proc.poll.return_value = 1
+        exited_proc.returncode = 1
+        dash.bot_proc = exited_proc
+
+        scheduled = []
+        with mock.patch.object(dash, "_resolve_debug_log_path", return_value=dash._current_debug_log_path), mock.patch.object(
+            dash, "_tail_log_file"
+        ), mock.patch.object(
+            dash, "_has_active_cooldowns", return_value=False
+        ), mock.patch.object(
+            dash, "_set_bot_button_running"
+        ), mock.patch.object(
+            dash, "_set_badge"
+        ), mock.patch.object(
+            dash, "append_log", side_effect=lambda msg: dash.status_logs.append(msg)
+        ), mock.patch.object(
+            dash, "_sync_learner_button_state"
+        ), mock.patch.object(
+            dash, "_safe_after", side_effect=lambda ms, fn: scheduled.append((ms, fn))
+        ):
+            dash._poll_status_and_logs()
+
+        self.assertTrue(any("[WATCHDOG]" in msg for msg in dash.status_logs))
+        self.assertIn((5000, dash._watchdog_restart_bot), scheduled)
+        with mock.patch.object(dash, "start_bot") as m_start, mock.patch.object(
+            dash, "_set_badge"
+        ), mock.patch.object(
+            dash, "_set_bot_button_running"
+        ), mock.patch.object(
+            dash, "append_log"
+        ):
+            dash._watchdog_restart_bot()
+            m_start.assert_called_once()
+            dash.stop_bot()
+            self.assertFalse(dash._bot_wanted_running)
+            dash._watchdog_restart_bot()
+            m_start.assert_called_once()
+
+    def test_interruptible_sleep_60s_restore_and_5min_full_task_restore(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+
+            self.assertEqual(bot.HUMAN_PAUSE_WINDOW_SECONDS, 60.0)
+            self.assertEqual(bot.TASK_RESTORE_INTERVAL_SECONDS, 300)
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent._was_paused_for_human = False
+
+            with mock.patch.object(
+                bot, "should_pause_for_human_play", return_value=(True, "Human tap")
+            ), mock.patch("time.sleep") as m_sleep:
+                self.assertTrue(agent._interruptible_sleep(300))
+                self.assertTrue(agent._was_paused_for_human)
+                m_sleep.assert_called_once_with(5.0)
+
+            # Verify 5-minute full task restore runs all 5 stages and caps sleep to 300s
+            agent2 = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent2.screen_w = 1920
+            agent2.screen_h = 1080
+            agent2.brain = {"stats": {"cycles": 0}, "telemetry": {}}
+            agent2.use_vision = True
+            agent2.use_ollama_planner = True
+            agent2.any_template_matched_this_cycle = True
+            agent2.consecutive_idle_cycles = 0
+            agent2._last_progress_ts = time.time()
+            agent2._last_full_task_restore_ts = 0.0
+            agent2._cycle_matched_templates = {}
+
+            ran_stages = []
+            sleep_kwargs = {}
+
+            def _stop_after_sleep(sec):
+                raise KeyboardInterrupt()
+
+            def _fake_wakeup(**kwargs):
+                sleep_kwargs.update(kwargs)
+                return 300.0, None, "none"
+
+            def _mark_stage(name):
+                agent2.any_template_matched_this_cycle = True
+                ran_stages.append(name)
+                return None
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(agent2, "_sync_reliability_settings", return_value={"stuck_alert_minutes": 30}))
+                stack.enter_context(mock.patch.object(bot, "load_brain", return_value={"stats": {"cycles": 0}, "telemetry": {}}))
+                stack.enter_context(mock.patch.object(bot, "save_brain", return_value={"stats": {"cycles": 1}, "telemetry": {}}))
+                stack.enter_context(mock.patch.object(bot, "should_pause_for_human_play", return_value=(False, "")))
+                m_guard = stack.enter_context(mock.patch.object(agent2, "_get_safety_guard"))
+                stack.enter_context(mock.patch.object(agent2, "ensure_game_foreground", return_value=True))
+                stack.enter_context(mock.patch.object(agent2, "_refresh_ollama_availability"))
+                m_sched = stack.enter_context(mock.patch.object(agent2, "_get_daily_scheduler"))
+                stack.enter_context(mock.patch.object(agent2, "capture_state", return_value=(None, [("Castle", "Castle", 200, 200)])))
+                stack.enter_context(mock.patch.object(agent2, "clear_popups"))
+                stack.enter_context(mock.patch.object(bot, "build_game_state", return_value=mock.MagicMock(screen_type="city")))
+                stack.enter_context(mock.patch.object(agent2, "_telemetry_log_state", return_value=1))
+                stack.enter_context(mock.patch.object(agent2, "select_planner_stage_order", return_value=(["city_claims"], None)))
+                stack.enter_context(mock.patch.object(agent2, "check_city_claims", side_effect=lambda *_a: _mark_stage("city_claims")))
+                stack.enter_context(mock.patch.object(agent2, "check_buildings", side_effect=lambda *_a: _mark_stage("buildings")))
+                stack.enter_context(mock.patch.object(agent2, "check_military_and_hospital", side_effect=lambda *_a: _mark_stage("military")))
+                stack.enter_context(mock.patch.object(agent2, "check_academy_research", side_effect=lambda *_a: _mark_stage("research")))
+                stack.enter_context(mock.patch.object(agent2, "farm_world_and_gnomes", side_effect=lambda *_a: _mark_stage("world")))
+                stack.enter_context(mock.patch.object(agent2, "_probe_screen_hud_templates", return_value=True))
+                stack.enter_context(mock.patch.object(agent2, "_get_circuit_breaker", return_value=mock.MagicMock()))
+                stack.enter_context(mock.patch.object(agent2, "_get_alert_manager", return_value=mock.MagicMock()))
+                stack.enter_context(mock.patch.object(bot, "compute_wakeup_sleep", side_effect=_fake_wakeup))
+                stack.enter_context(mock.patch.object(agent2, "_interruptible_sleep", side_effect=_stop_after_sleep))
+                stack.enter_context(mock.patch.object(bot, "detect_and_store_skills_from_history"))
+                stack.enter_context(mock.patch.object(bot, "reflect_daily"))
+                stack.enter_context(mock.patch.object(bot, "diary"))
+                stack.enter_context(mock.patch.object(bot, "append_diary_summary"))
+                m_guard.return_value.can_perform_action.return_value = (True, 0, 60)
+                m_guard.return_value.check_tap_safe.return_value = (True, "")
+                m_sched.return_value.refresh_schedule.return_value = {"reset_key": "2026-01-01", "due_tasks": [], "reset_occurred": False}
+                agent2.run()
+
+            self.assertEqual(ran_stages, ["city_claims", "buildings", "military", "research", "world"])
+            self.assertEqual(sleep_kwargs.get("max_sleep"), 300)
+            self.assertEqual(sleep_kwargs.get("fallback_sleep"), 300)
+
+    def test_ollama_default_enabled_and_model_discovery(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+            import planner as pl
+
+            fake_tags = json.dumps({"models": [{"name": "llava:latest"}, {"name": "qwen2.5:7b"}]}).encode("utf-8")
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def read(self):
+                    return fake_tags
+
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+                online, best, all_models = pl.discover_installed_ollama_model("moondream", prefer_vision=True)
+                self.assertTrue(online)
+                self.assertEqual(best, "llava:latest")
+                self.assertEqual(all_models, ["llava:latest", "qwen2.5:7b"])
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.use_ollama_planner = None
+            with mock.patch.object(bot, "read_planner_config", return_value={"use_ollama_planner": True, "model": "moondream"}):
+                self.assertTrue(agent.is_ollama_planner_enabled())
+            agent.use_ollama_planner = False
+            self.assertFalse(agent.is_ollama_planner_enabled())
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

@@ -53,7 +53,7 @@ DEFAULT_RELIABILITY_CONFIG: dict[str, Any] = {
     "human_delay_enabled": True,
     "human_delay_min": DEFAULT_HUMAN_DELAY_MIN,
     "human_delay_max": DEFAULT_HUMAN_DELAY_MAX,
-    "stop_on_repeated_failure": True,
+    "stop_on_repeated_failure": False,
     "max_failed_recoveries": DEFAULT_MAX_FAILED_RECOVERIES,
     "stuck_alert_minutes": 30,
     "planner_low_confidence_threshold": DEFAULT_PLANNER_LOW_CONF_THRESHOLD,
@@ -195,7 +195,7 @@ def read_reliability_config(config_path: str | None = None) -> dict[str, Any]:
     cfg["human_delay_min"] = round(dmin, 3)
     cfg["human_delay_max"] = round(min(10.0, dmax), 3)
 
-    cfg["stop_on_repeated_failure"] = bool(raw.get("stop_on_repeated_failure", True))
+    cfg["stop_on_repeated_failure"] = bool(raw.get("stop_on_repeated_failure", False))
     try:
         n_fail = int(raw.get("max_failed_recoveries", DEFAULT_MAX_FAILED_RECOVERIES))
         cfg["max_failed_recoveries"] = max(1, min(50, n_fail))

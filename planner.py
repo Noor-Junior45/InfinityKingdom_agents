@@ -1,4 +1,4 @@
-﻿import json
+import json
 import logging
 import math
 import os
@@ -67,11 +67,47 @@ def _sanitize_model_name(raw: str | None, default: str = "moondream") -> str:
     return default
 
 
+def discover_installed_ollama_model(
+    preferred: str | None = None,
+    *,
+    prefer_vision: bool = False,
+    tags_url: str = "http://127.0.0.1:11434/api/tags",
+    timeout: float = 1.5,
+) -> tuple[bool, str | None, list[str]]:
+    """Checks local Ollama /api/tags and returns (online, best_model, installed_models)."""
+    pref = _sanitize_model_name(preferred, default="moondream")
+    try:
+        req = urllib.request.Request(tags_url, method="GET")
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+        data = json.loads(raw) if raw else {}
+        models = [
+            str(m.get("name") or "").strip()
+            for m in (data.get("models") or [])
+            if isinstance(m, dict) and str(m.get("name") or "").strip()
+        ]
+        if not models:
+            return True, pref, []
+        pref_base = pref.split(":")[0].lower()
+        for m in models:
+            if m == pref or m.split(":")[0].lower() == pref_base:
+                return True, m, models
+        if prefer_vision:
+            vision_hints = ("moondream", "qwen2.5vl", "qwen3-vl", "llama3.2-vision", "minicpm-v", "llava", "bakllava")
+            for hint in vision_hints:
+                for m in models:
+                    if hint in m.lower():
+                        return True, m, models
+        return True, models[0], models
+    except Exception:
+        return False, None, []
+
+
 def read_planner_config(config_path: str | None = None) -> dict[str, Any]:
     """Reads planner settings (use_ollama_planner + model) from launcher_config.json."""
     cfg_dir = DATA_DIR if DATA_DIR != _DEFAULT_DATA_DIR else get_data_dir()
     cfg = config_path or os.path.join(cfg_dir, "launcher_config.json")
-    defaults = {"use_ollama_planner": False, "model": "moondream"}
+    defaults = {"use_ollama_planner": True, "model": "moondream"}
     if not os.path.exists(cfg):
         return defaults
     try:
@@ -79,7 +115,7 @@ def read_planner_config(config_path: str | None = None) -> dict[str, Any]:
         if not isinstance(raw, dict):
             return defaults
         return {
-            "use_ollama_planner": bool(raw.get("use_ollama_planner", False)),
+            "use_ollama_planner": bool(raw.get("use_ollama_planner", True)),
             "model": _sanitize_model_name(raw.get("planner_model") or raw.get("vision_model"), default="moondream"),
         }
     except Exception:
