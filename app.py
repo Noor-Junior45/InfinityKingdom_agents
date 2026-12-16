@@ -227,13 +227,16 @@ def _read_running_pid_from_file(
         try:
             import psutil  # type: ignore
 
-            cmdline = psutil.Process(pid).cmdline() or []
-            if cmdline:
-                joined = " ".join(str(part) for part in cmdline).lower()
-                if not any(tok in joined for tok in expected_tokens):
-                    return None
-        except Exception:
-            pass
+            proc = psutil.Process(pid)
+            cmdline = proc.cmdline() or []
+            if not cmdline:
+                return None
+            joined = " ".join(str(part) for part in cmdline).lower()
+            if not any(tok in joined for tok in expected_tokens):
+                return None
+        except Exception as exc:
+            if exc.__class__.__name__ == "AccessDenied" or isinstance(exc, PermissionError):
+                return None
     return pid
 
 
@@ -287,7 +290,7 @@ def get_running_learner_pid(
     return _read_running_pid_from_file(
         target,
         pid_exists_fn=pid_exists_fn,
-        expected_tokens=("teach_agent.py", "--worker-learner", "ik-agent"),
+        expected_tokens=("teach_agent.py", "--worker-learner"),
     )
 
 
@@ -307,7 +310,7 @@ def get_running_bot_pid(
     return _read_running_pid_from_file(
         target,
         pid_exists_fn=pid_exists_fn,
-        expected_tokens=("bot.py", "--worker-bot", "ik-agent"),
+        expected_tokens=("bot.py", "--worker-bot"),
     )
 
 
@@ -2559,7 +2562,7 @@ class IKAgentDashboard:
         self._apply_window_icon()
         self._configure_ttk_styles()
         self._build_ui()
-        self._sync_bot_button_state()
+        self._set_bot_button_running(False)
         self._sync_learner_button_state()
         self._update_vision_summary()
         self._apply_medium_window_geometry()
@@ -4372,7 +4375,7 @@ class IKAgentDashboard:
             if proc.poll() is None:
                 return True
             self.bot_proc = None
-        if getattr(self, "_check_external_bot_pid", True):
+        if getattr(self, "_check_external_bot_pid", True) and getattr(self, "_bot_wanted_running", False):
             return get_running_bot_pid(getattr(self, "_bot_pid_file", None)) is not None
         return False
 

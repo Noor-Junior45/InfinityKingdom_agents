@@ -96,6 +96,7 @@ BLOCKED_COOLDOWN_SECONDS = 30 * 60
 TASK_RESTORE_INTERVAL_SECONDS = 300
 OLLAMA_OFFLINE_COOLDOWN_SECONDS = 180.0
 FREEZE_THRESHOLD_CYCLES = 2
+PAGE_STALL_TIMEOUT_SECONDS = 60.0
 MAX_BUILDERS_PER_CYCLE = 4
 CLOSE_BUTTON_TEMPLATES: tuple[str, ...] = ("templates/close_btn.png", "templates/close_btn_blue.png")
 MAX_PATTERN_TIEBREAKER_BONUS = 0.5
@@ -274,6 +275,7 @@ REGIONS = {
     "popup_modal": (0.15, 0.85, 0.18, 0.82),
     "confirm_dialog": (0.33, 0.67, 0.50, 0.80),
     "right_action_btns": (0.62, 0.97, 0.0, 1.0),
+    "left_sidebar_tabs": (0.0, 0.32, 0.12, 0.92),
     "heal_tab_left": (0.02, 0.19, 0.0, 1.0),
     "world_city_toggle": (0.01, 0.14, 0.78, 0.98),
     "world_search_panel": (0.0, 1.0, 0.55, 0.98),
@@ -726,7 +728,7 @@ class IKAutomationAgent:
     _NON_CITY_OCR_BLOCKLIST = re.compile(
         r"\b(?:"
         r"condition|prerequisite|requires|claim\s*all|activity\s*gifts|golden\s*gifts|"
-        r"growth\s*mission|exit\s*game|reconnect|logged\s*out"
+        r"growth\s*mission|alliance\s*missions|building\s*management|exit\s*game|reconnect|logged\s*out"
         r")\b",
         re.IGNORECASE,
     )
@@ -780,6 +782,9 @@ class IKAutomationAgent:
         self._last_cycle_ocr: list[tuple[str, str, int, int]] = []
         self._same_screen_count: int = 0
         self._last_full_task_restore_ts: float = 0.0
+        self._active_page_sig: str | None = None
+        self._page_entered_at: float | None = None
+        self._last_task_progress_at: float | None = None
         self._sync_reliability_settings()
         try:
             check_photos_folder_size_warning(logger)
@@ -1539,6 +1544,7 @@ class IKAutomationAgent:
         action = "tap" if raw_action == "tap" else "none"
         raw_btn = parsed.get("button_text")
         btn_text = None if self._is_placeholder_text(raw_btn) else str(raw_btn).strip()[:48]
+        has_task_flag = isinstance(parsed.get("task_performing"), bool)
 
         rx, ry = parsed.get("x"), parsed.get("y")
         scaled_x = scaled_y = None
@@ -1547,14 +1553,16 @@ class IKAutomationAgent:
                 scaled_x = int((float(rx) / 960.0) * self.screen_w)
                 scaled_y = int((float(ry) / 540.0) * self.screen_h)
 
-        if not btn_text and (scaled_x is None or scaled_y is None):
+        if not btn_text and (scaled_x is None or scaled_y is None) and not (has_task_flag and clean_state):
             return None
 
-        out = {
+        out: dict[str, Any] = {
             "screen_state": clean_state or "Unknown popup",
             "action": "tap" if (action == "tap" or btn_text or scaled_x is not None) else "none",
             "button_text": btn_text,
         }
+        if has_task_flag:
+            out["task_performing"] = bool(parsed["task_performing"])
         if scaled_x is not None and scaled_y is not None:
             out["scaled_x"] = scaled_x
             out["scaled_y"] = scaled_y
@@ -2400,13 +2408,187 @@ class IKAutomationAgent:
             return getattr(img_a, "shape", None) == getattr(img_b, "shape", None)
         return False
 
+    @staticmethod
+    def _is_back_arrow_screen_ocr(ocr_items: list[tuple[str, str, int, int]] | None) -> bool:
+        """True for full-screen menus using the top-left '<' back arrow (e.g. Mission / Alliance Missions)."""
+        for clean, raw, _, _ in (ocr_items or []):
+            if re.search(
+                r"\b(?:mission|alliance\s*missions|growth\s*mission|building\s*management|level\s*\d+\s*alliance\s*gift)\b",
+                f"{clean} {raw}",
+                re.IGNORECASE,
+            ):
+                return True
+        return False
+
     def _exit_overlay_to_city(self) -> None:
         """Closes any open overlay menu (Gifts/Missions/Summon/etc.) back toward City view."""
-        exit_screen, _ = self.capture_state()
-        if not self.find_and_tap(exit_screen, "templates/close_btn.png"):
-            if not self.find_and_tap(exit_screen, "templates/back_arrow.png"):
-                self.find_and_tap(exit_screen, "templates/city_btn.png")
-        time.sleep(0.7)
+        exit_screen, exit_ocr = self.capture_state()
+        if exit_screen is None:
+            if not self.find_and_tap(exit_screen, "templates/close_btn.png"):
+                if not self.find_and_tap(exit_screen, "templates/back_arrow.png"):
+                    self.find_and_tap(exit_screen, "templates/city_btn.png")
+            time.sleep(0.7)
+            return
+
+        for attempt in range(3):
+            if self._check_on_city_screen(exit_screen, exit_ocr):
+                return
+
+            prefer_back = self._is_back_arrow_screen_ocr(exit_ocr)
+            order = (
+                ("templates/back_arrow.png", "templates/close_btn.png", "templates/city_btn.png")
+                if prefer_back
+                else ("templates/close_btn.png", "templates/back_arrow.png", "templates/city_btn.png")
+            )
+            moved = False
+            for tpl_path in order:
+                if self.find_and_tap(exit_screen, tpl_path):
+                    time.sleep(0.7)
+                    after_s, after_o = self.capture_state()
+                    if self._check_on_city_screen(after_s, after_o):
+                        return
+                    if not self._frames_unchanged(exit_screen, after_s, exit_ocr, after_o):
+                        exit_screen, exit_ocr = after_s, after_o
+                        moved = True
+                        break
+            if moved:
+                continue
+
+            dev = getattr(self, "device", None)
+            if dev is not None:
+                try:
+                    record_bot_tap()
+                    dev.shell("input keyevent 4")
+                    time.sleep(0.8)
+                    after_s, after_o = self.capture_state()
+                    if any(re.search(r"\b(exit|quit)\b", f"{cl} {rw}", re.IGNORECASE) for cl, rw, _, _ in (after_o or [])):
+                        self._invoke_tap_text_ocr(after_o or [], ["Cancel"], bypass_cap=True)
+                        time.sleep(0.6)
+                    elif self._check_on_city_screen(after_s, after_o):
+                        return
+                    elif not self._frames_unchanged(exit_screen, after_s, exit_ocr, after_o):
+                        exit_screen, exit_ocr = after_s, after_o
+                        continue
+                except Exception as exc:
+                    logger.debug(f"[OVERLAY EXIT] KEYCODE_BACK skipped (attempt {attempt + 1}): {exc}")
+            break
+
+    def mark_step_progress(self, page_sig: str | None = None, *, now: float | None = None) -> None:
+        """Records verified progress so the 60s Ollama page-inactivity watchdog resets cleanly."""
+        cur_now = float(now if now is not None else time.monotonic())
+        self._last_task_progress_at = cur_now
+        if page_sig is not None:
+            self._active_page_sig = page_sig
+            self._page_entered_at = cur_now
+
+    def _compute_page_watchdog_sig(
+        self, screen: Any, ocr_items: list[tuple[str, str, int, int]] | None, step_name: str = ""
+    ) -> str:
+        ocr_sig = self._ocr_screen_signature(ocr_items or [])
+        if ocr_sig:
+            return f"{step_name}:{ocr_sig}" if step_name else ocr_sig
+        if screen is not None and self._check_on_city_screen(screen, ocr_items):
+            return f"{step_name}:home" if step_name else "home"
+        return step_name or "unknown"
+
+    def _return_to_home_screen(
+        self,
+        screen: Any = None,
+        ocr_items: list[tuple[str, str, int, int]] | None = None,
+        vision: dict[str, Any] | None = None,
+    ) -> bool:
+        """Navigates out of any stalled overlay/sub-page cleanly back to the City home screen."""
+        if isinstance(vision, dict):
+            btn_txt = vision.get("button_text")
+            if btn_txt and self._invoke_tap_text_ocr(ocr_items or [], [str(btn_txt)], bypass_cap=True):
+                time.sleep(0.9)
+            elif vision.get("action") == "tap" and "scaled_x" in vision and "scaled_y" in vision:
+                sx, sy = int(vision["scaled_x"]), int(vision["scaled_y"])
+                if 0 <= sx < self.screen_w and 0 <= sy < self.screen_h:
+                    self._invoke_tap_point(sx, sy, bypass_cap=True)
+                    time.sleep(0.9)
+
+        cur_s, cur_o = self.capture_state()
+        if self._check_on_city_screen(cur_s, cur_o):
+            return True
+
+        self._exit_overlay_to_city()
+        cur_s, cur_o = self.capture_state()
+        if self._check_on_city_screen(cur_s, cur_o):
+            return True
+
+        if bool(self.recover_to_city()):
+            return True
+
+        cur_s, cur_o = self.capture_state()
+        if cur_s is not None and not self._check_on_city_screen(cur_s, cur_o):
+            return bool(self._recover_from_freeze(cur_s, cur_o))
+        return False
+
+    def verify_page_progress_or_return_home(
+        self,
+        screen: Any = None,
+        ocr_items: list[tuple[str, str, int, int]] | None = None,
+        *,
+        step_name: str = "",
+        now: float | None = None,
+        allow_on_city_sleep: bool = False,
+    ) -> bool:
+        """
+        Verifies via Ollama Vision whenever the bot has remained on a page/step for >= 60s
+        without performing an active task. Returns True if healthy/active, or returns False
+        after returning the game to the City home screen.
+        """
+        cur_now = float(now if now is not None else time.monotonic())
+        if getattr(self, "_last_task_progress_at", None) is None:
+            self._last_task_progress_at = cur_now
+        if getattr(self, "_page_entered_at", None) is None:
+            self._page_entered_at = cur_now
+
+        sig = self._compute_page_watchdog_sig(screen, ocr_items, step_name=step_name)
+        if sig != getattr(self, "_active_page_sig", None):
+            self._active_page_sig = sig
+            self._page_entered_at = cur_now
+
+        idle_elapsed = cur_now - float(self._last_task_progress_at)
+        if idle_elapsed < PAGE_STALL_TIMEOUT_SECONDS:
+            return True
+
+        if screen is None and ocr_items is None:
+            screen, ocr_items = self.capture_state()
+        on_city = self._check_on_city_screen(screen, ocr_items)
+        if allow_on_city_sleep and on_city:
+            self.mark_step_progress(page_sig="home", now=cur_now)
+            return True
+
+        try:
+            self._refresh_ollama_availability(force=False)
+        except Exception:
+            pass
+
+        vision = self.ask_ollama_vision(
+            screen,
+            f"The bot has been on step '{step_name or sig}' for {int(idle_elapsed)} seconds without finishing a task. "
+            "Verify whether the game is sleeping, frozen, or idle on this page with no task performing "
+            "(set task_performing=false), or actively performing a valid task (set task_performing=true). "
+            "Also suggest any safe back arrow, X close button, or City icon to return to the home screen.",
+            force=True,
+        )
+
+        if isinstance(vision, dict) and vision.get("task_performing") is True and vision.get("action") == "none":
+            logger.info(
+                f"[OLLAMA WATCHDOG] Verified task is actively performing on '{vision.get('screen_state')}' — continuing."
+            )
+            self.mark_step_progress(page_sig=sig, now=cur_now)
+            return True
+
+        logger.warning(
+            f"[OLLAMA WATCHDOG] No active task performing on '{step_name or sig}' for {int(idle_elapsed)}s — returning to City home screen."
+        )
+        diary(f"60s page inactivity on '{step_name or sig}' — returned to home screen")
+        self._return_to_home_screen(screen=screen, ocr_items=ocr_items, vision=vision)
+        self.mark_step_progress(page_sig="home", now=cur_now)
+        return False
 
     def _filter_safe_city_claim_ocr(
         self, ocr_items: list[tuple[str, str, int, int]] | None
@@ -2726,33 +2908,50 @@ class IKAutomationAgent:
             ("Golden Gifts", "templates/tab_golden_gifts.png", ["Golden Gifts", "Golden"]),
         )
         for tab_label, tab_tpl, tab_ocr in tabs:
+            if not self.verify_page_progress_or_return_home(step_name=f"gifts:{tab_label}"):
+                return claimed
             tab_screen, tab_ocr_items = self.capture_state()
             if not self.find_and_tap(tab_screen, tab_tpl):
-                self.tap_text_ocr(tab_ocr_items, tab_ocr)
+                self.tap_text_ocr(tab_ocr_items, tab_ocr, "left_sidebar_tabs")
             time.sleep(0.8)
 
-            # Prefer Claim All button when active, then claim individual gift rows
+            # Prefer Claim All button once per tab when present, then claim individual gift rows
             g_screen, g_ocr = self.capture_state()
-            if self.find_and_tap(g_screen, "templates/claim_all_btn.png"):
+            if self.find_and_tap(g_screen, "templates/claim_all_btn.png") or self.tap_text_ocr(
+                g_ocr, ["Claim All"], "right_action_btns"
+            ):
                 claimed += 1
+                self.mark_step_progress(page_sig=f"gifts:{tab_label}")
                 logger.info(f"[GIFTS] Claimed All in {tab_label}.")
                 time.sleep(0.9)
                 self.tap(self.screen_w // 2, int(self.screen_h * 0.18))
                 time.sleep(0.5)
             else:
+                claim_all_y_cutoff = int(0.80 * self.screen_h)
                 for _ in range(6):
+                    if not self.verify_page_progress_or_return_home(step_name=f"gifts:{tab_label}"):
+                        return claimed
                     row_screen, row_ocr = self.capture_state()
+                    # Individual row 'Claim' OCR must never match the bottom 'Claim All' button
+                    single_row_ocr = [
+                        item
+                        for item in (row_ocr or [])
+                        if "all" not in f"{item[0]} {item[1]}".lower() and int(item[3]) < claim_all_y_cutoff
+                    ]
                     tapped = self.find_and_tap(row_screen, "templates/claim_btn.png") or self.tap_text_ocr(
-                        row_ocr, ["Claim"], "right_action_btns"
+                        single_row_ocr, ["Claim"], "right_action_btns"
                     )
                     if not tapped:
                         break
                     claimed += 1
                     time.sleep(0.6)
                     after_screen, after_ocr = self.capture_state()
-                    if self._frames_unchanged(row_screen, after_screen, row_ocr, after_ocr):
+                    if self._frames_unchanged(row_screen, after_screen, row_ocr, after_ocr) or (
+                        row_ocr and after_ocr == row_ocr
+                    ):
                         logger.info(f"[GIFTS] Screen unchanged in {tab_label} — stopping repeated Claim taps.")
                         break
+                    self.mark_step_progress(page_sig=f"gifts:{tab_label}")
 
         self._exit_overlay_to_city()
         if claimed:
@@ -2770,13 +2969,16 @@ class IKAutomationAgent:
         time.sleep(1.0)
 
         # 1. Growth Mission & Daily tabs: Claim All + Claim rows
+        claim_all_y_cutoff = int(0.80 * self.screen_h)
         for tab_label, tab_tpl, tab_ocr in (
             ("Growth Mission", "templates/tab_growth_mission.png", ["Growth Mission", "Growth"]),
             ("Daily", "templates/tab_daily_mission.png", ["Daily"]),
         ):
+            if not self.verify_page_progress_or_return_home(step_name=f"missions:{tab_label}"):
+                return claimed
             m_screen, m_ocr = self.capture_state()
             if not self.find_and_tap(m_screen, tab_tpl):
-                self.tap_text_ocr(m_ocr, tab_ocr)
+                self.tap_text_ocr(m_ocr, tab_ocr, "left_sidebar_tabs")
             time.sleep(0.8)
 
             cur_screen, cur_ocr = self.capture_state()
@@ -2784,29 +2986,42 @@ class IKAutomationAgent:
                 cur_ocr, ["Claim All"]
             ):
                 claimed += 1
+                self.mark_step_progress(page_sig=f"missions:{tab_label}")
                 logger.info(f"[MISSIONS] Claimed All in {tab_label}.")
                 time.sleep(0.8)
                 self.tap(self.screen_w // 2, int(self.screen_h * 0.15))
                 time.sleep(0.5)
             else:
                 for _ in range(5):
+                    if not self.verify_page_progress_or_return_home(step_name=f"missions:{tab_label}"):
+                        return claimed
                     row_screen, row_ocr = self.capture_state()
+                    single_row_ocr = [
+                        item
+                        for item in (row_ocr or [])
+                        if "all" not in f"{item[0]} {item[1]}".lower() and int(item[3]) < claim_all_y_cutoff
+                    ]
                     tapped = self.find_and_tap(row_screen, "templates/claim_btn.png") or self.tap_text_ocr(
-                        row_ocr, ["Claim"], "right_action_btns"
+                        single_row_ocr, ["Claim"], "right_action_btns"
                     )
                     if not tapped:
                         break
                     claimed += 1
                     time.sleep(0.6)
                     after_screen, after_ocr = self.capture_state()
-                    if self._frames_unchanged(row_screen, after_screen, row_ocr, after_ocr):
+                    if self._frames_unchanged(row_screen, after_screen, row_ocr, after_ocr) or (
+                        row_ocr and after_ocr == row_ocr
+                    ):
                         logger.info(f"[MISSIONS] Screen unchanged in {tab_label} — stopping repeated Claim taps.")
                         break
+                    self.mark_step_progress(page_sig=f"missions:{tab_label}")
 
         # 2. Alliance Missions tab: Claim Alliance Gift big chest + milestone chests
+        if not self.verify_page_progress_or_return_home(step_name="missions:alliance_missions"):
+            return claimed
         am_screen, am_ocr = self.capture_state()
         if self.find_and_tap(am_screen, "templates/tab_alliance_missions.png") or self.tap_text_ocr(
-            am_ocr, ["Alliance Missions", "Alliance"]
+            am_ocr, ["Alliance Missions", "Alliance"], "left_sidebar_tabs"
         ):
             time.sleep(0.8)
             chest_templates = (
@@ -2816,6 +3031,8 @@ class IKAutomationAgent:
                 "templates/alliance_chest_purple.png",
             )
             for chest_tpl in chest_templates:
+                if not self.verify_page_progress_or_return_home(step_name="missions:alliance_chests"):
+                    return claimed
                 c_screen, _ = self.capture_state()
                 matches = self.find_all_matches(c_screen, chest_tpl, threshold=0.80)
                 if not matches:
@@ -2823,6 +3040,7 @@ class IKAutomationAgent:
                 for cx, cy in matches[:4]:
                     self.tap(cx, cy)
                     claimed += 1
+                    self.mark_step_progress(page_sig="missions:alliance_chests")
                     time.sleep(0.7)
                     # Dismiss reward confirmation popup if opened
                     self.tap(self.screen_w // 2, int(self.screen_h * 0.15))
@@ -3092,6 +3310,7 @@ class IKAutomationAgent:
             detected_timers.update(help_timers)
             self.find_and_tap(help_screen, "templates/alliance_help.png")
             time.sleep(0.8)
+            self.mark_step_progress(page_sig="buildings")
             upgrades_this_cycle += 1
 
         elif outcome == "blocked_popup":
@@ -3234,6 +3453,8 @@ class IKAutomationAgent:
             while page_iters < 8:
                 page_iters += 1
                 screen, ocr_items = self.capture_state()
+                if not self.verify_page_progress_or_return_home(screen, ocr_items, step_name="buildings"):
+                    return shortest_timer
                 if page == 0 and page_iters == 1:
                     self._capture_first_seen_screen(screen, "builder_menu", ocr_items)
                 upgrade_buttons = self.find_building_upgrade_buttons(screen, ocr_items)
@@ -3535,6 +3756,7 @@ class IKAutomationAgent:
                     task_deltas={"Train Troops": 0.5},
                     stat_deltas={"troops_trained": 1},
                 )
+                self.mark_step_progress(page_sig="military:train")
                 logger.info("Started new troop training queue!")
                 diary("Troops trained")
                 time.sleep(1.2)
@@ -3649,6 +3871,8 @@ class IKAutomationAgent:
 
         for page_idx in range(max_scrolls + 1):
             tree_screen, tree_ocr = self.capture_state()
+            if not self.verify_page_progress_or_return_home(tree_screen, tree_ocr, step_name="research_tree"):
+                return False, None
 
             # If a research is ALREADY running on this tree, tap Help bubble & record live timer
             running_timer = extract_research_tree_timer(tree_ocr)
@@ -3751,6 +3975,7 @@ class IKAutomationAgent:
                         task_deltas={"Academy Research": 0.5},
                         stat_deltas={"research_started": 1},
                     )
+                    self.mark_step_progress(page_sig="research_tree")
                     logger.info(f"[RESEARCH] Started Academy research: '{cname}'!")
                     diary(f"Research started: {cname}")
 
@@ -4214,10 +4439,17 @@ class IKAutomationAgent:
                         self._same_screen_count = int(getattr(self, "_same_screen_count", 0)) + 1
                     else:
                         self._same_screen_count = 0
+                        self.mark_step_progress(page_sig="cycle_frame")
                     self._last_cycle_frame = city_screen
                     self._last_cycle_ocr = list(city_ocr) if isinstance(city_ocr, list) else []
 
                     self.clear_popups(city_screen, city_ocr)
+                    self.verify_page_progress_or_return_home(
+                        city_screen,
+                        city_ocr,
+                        step_name="cycle_start",
+                        allow_on_city_sleep=(self._same_screen_count < FREEZE_THRESHOLD_CYCLES),
+                    )
 
                     game_state = build_game_state(
                         ocr_items=city_ocr,
@@ -4383,7 +4615,30 @@ class IKAutomationAgent:
                             f"[WAKEUP] No active timers; sleeping {int(sleep_seconds)}s (max {TASK_RESTORE_INTERVAL_SECONDS}s).\n"
                         )
 
+                    # Never sleep on a lingering overlay (e.g. Mission / Alliance Gifts); return to City home first
+                    pre_sleep_screen, pre_sleep_ocr = self.capture_state()
+                    if pre_sleep_screen is not None and not self._check_on_city_screen(pre_sleep_screen, pre_sleep_ocr):
+                        healthy_pre_sleep = self.verify_page_progress_or_return_home(
+                            pre_sleep_screen,
+                            pre_sleep_ocr,
+                            step_name="pre_sleep_home_check",
+                            allow_on_city_sleep=True,
+                        )
+                        if healthy_pre_sleep:
+                            has_overlay_signal = (
+                                self._is_back_arrow_screen_ocr(pre_sleep_ocr)
+                                or any(
+                                    self._NON_CITY_OCR_BLOCKLIST.search(f"{cl} {rw}")
+                                    for cl, rw, _, _ in (pre_sleep_ocr or [])
+                                )
+                                or bool(self.find_all_matches(pre_sleep_screen, "templates/back_arrow.png"))
+                                or self.has_any_close_button(pre_sleep_screen)
+                            )
+                            if has_overlay_signal:
+                                self._exit_overlay_to_city()
+
                     self._interruptible_sleep(sleep_seconds)
+                    self.mark_step_progress(page_sig="home")
 
                 except UserTookOver:
                     self._was_paused_for_human = True

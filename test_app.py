@@ -7306,6 +7306,235 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
             brain_lock.release_single_instance(bot_pid_file)
             self.assertFalse(os.path.exists(bot_pid_file))
 
+    def test_start_bot_never_auto_starts_on_launch_and_tight_pid_matching(self):
+        import brain_lock
+
+        class _FakeBtn:
+            def __init__(self, text="▶  Start Bot"):
+                self.text = text
+                self.palette = None
+                self.state = "normal"
+
+            def configure(self, **kw):
+                if "text" in kw:
+                    self.text = kw["text"]
+                if "state" in kw:
+                    self.state = kw["state"]
+
+            def cget(self, key):
+                return self.text if key == "text" else self.state
+
+            def set_palette(self, bg, hover_bg, press_bg, border_color):
+                self.palette = (bg, hover_bg, press_bg, border_color)
+
+        class _FakeBadge:
+            def __init__(self):
+                self.config = {"text": "READY"}
+
+            def configure(self, **kw):
+                self.config.update(kw)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_pid_file = os.path.join(tmpdir, "bot.pid")
+            with open(bot_pid_file, "w", encoding="utf-8") as fh:
+                fh.write("991122")
+
+            # 1. GUI/unrelated cmdline ('IK-Agent.exe' without --worker-bot, or empty/AccessDenied) NEVER matches bot.pid
+            fake_gui_proc = mock.MagicMock()
+            fake_gui_proc.status.return_value = "running"
+            fake_gui_proc.cmdline.return_value = [r"C:\IK-Agent\IK-Agent.exe"]
+
+            fake_psutil = mock.MagicMock()
+            fake_psutil.STATUS_ZOMBIE = "zombie"
+            fake_psutil.pid_exists.return_value = True
+            fake_psutil.Process.return_value = fake_gui_proc
+
+            with mock.patch.dict(sys.modules, {"psutil": fake_psutil}), mock.patch.object(
+                brain_lock, "psutil", fake_psutil
+            ):
+                self.assertIsNone(app.get_running_bot_pid(bot_pid_file))
+                self.assertFalse(brain_lock._pid_matches_script(991122, bot_pid_file))
+
+                # AccessDenied also returns None / False
+                class AccessDenied(Exception):
+                    pass
+
+                fake_psutil.Process.side_effect = AccessDenied("denied")
+                self.assertIsNone(app.get_running_bot_pid(bot_pid_file))
+                self.assertFalse(brain_lock._pid_matches_script(991122, bot_pid_file))
+
+                # Real bot.py / --worker-bot DOES match
+                fake_psutil.Process.side_effect = None
+                fake_bot_proc = mock.MagicMock()
+                fake_bot_proc.status.return_value = "running"
+                fake_bot_proc.cmdline.return_value = [r"C:\IK-Agent\IK-Agent.exe", "--worker-bot"]
+                fake_psutil.Process.return_value = fake_bot_proc
+                self.assertEqual(app.get_running_bot_pid(bot_pid_file), 991122)
+                self.assertTrue(brain_lock._pid_matches_script(991122, bot_pid_file))
+
+            # 2. Dashboard with _bot_wanted_running = False (opening software) NEVER flips button to Stop Bot
+            dash = app.IKAgentDashboard.__new__(app.IKAgentDashboard)
+            dash._closing = False
+            dash._starting_bot = False
+            dash._bot_wanted_running = False
+            dash._auto_restart_pending = False
+            dash._bot_start_gen = 0
+            dash._poll_tick = 1
+            dash._env_ready = False
+            dash._bot_pid_file = bot_pid_file
+            dash._check_external_learner_pid = False
+            dash._current_debug_log_path = os.path.join(tmpdir, "debug.log")
+            dash.log_pos = 0
+            dash.teach_log_pos = 0
+            dash.bot_proc = None
+            dash.teach_proc = None
+            dash.btn_start_bot = _FakeBtn()
+            dash.btn_learner = _FakeBtn("👁  Start Learner")
+            dash.status_badge = _FakeBadge()
+            dash.append_log = lambda *_a, **_kw: None
+            dash._has_active_cooldowns = lambda: False
+            dash._safe_after = lambda _ms, _fn: None
+
+            with mock.patch.object(app, "get_running_bot_pid", return_value=991122), mock.patch.object(
+                dash, "_resolve_debug_log_path", return_value=dash._current_debug_log_path
+            ), mock.patch.object(dash, "_tail_log_file"):
+                self.assertFalse(dash._is_bot_running())
+                dash._poll_status_and_logs()
+                self.assertEqual(dash.btn_start_bot.text, "▶  Start Bot")
+                self.assertNotEqual(dash.status_badge.config.get("text"), "FARMING ACTIVE")
+                self.assertFalse(dash._bot_wanted_running)
+
+    def test_ollama_60s_page_watchdog_and_mission_gifts_stall_fixes(self):
+        with mock.patch.dict(sys.modules, self._runtime_stubs()):
+            import bot
+            import reliability as rel
+
+            class _Frame:
+                def __init__(self, tag):
+                    self.tag = tag
+                    self.shape = (1080, 1920, 3)
+
+            mission_frame = _Frame("mission")
+            city_frame = _Frame("city")
+            mission_ocr = [
+                ("Mission", "Mission", 280, 42),
+                ("Alliance Missions", "Alliance Missions", 95, 780),
+                ("Level 3 Alliance Gift", "Level 3 Alliance Gift", 460, 185),
+            ]
+            city_ocr = [("Castle", "Castle", 960, 500)]
+
+            agent = bot.IKAutomationAgent.__new__(bot.IKAutomationAgent)
+            agent.screen_w = 1920
+            agent.screen_h = 1080
+            agent.debug = False
+            agent.use_vision = True
+            agent.template_cache = {}
+            agent.device = mock.MagicMock()
+            agent.safety_guard = rel.SafetyGuard(hourly_action_cap=0, delay_enabled=False)
+            agent._last_ocr_items = list(mission_ocr)
+            agent._last_task_progress_at = 100.0
+            agent._page_entered_at = 100.0
+            agent._active_page_sig = "missions:mission"
+
+            # 1. Before 60s elapsed -> healthy, Ollama NOT queried
+            with mock.patch.object(agent, "ask_ollama_vision") as m_vis:
+                self.assertTrue(
+                    agent.verify_page_progress_or_return_home(
+                        mission_frame, mission_ocr, step_name="missions", now=145.0
+                    )
+                )
+                m_vis.assert_not_called()
+
+            # 2. At >= 60s with Ollama verifying task_performing=True -> continues cleanly & resets timer
+            with mock.patch.object(
+                agent,
+                "ask_ollama_vision",
+                return_value={"screen_state": "Combat", "action": "none", "button_text": None, "task_performing": True},
+            ) as m_vis, mock.patch.object(agent, "is_on_city_screen", return_value=False):
+                self.assertTrue(
+                    agent.verify_page_progress_or_return_home(
+                        mission_frame, mission_ocr, step_name="combat", now=165.0
+                    )
+                )
+                m_vis.assert_called_once()
+                self.assertEqual(agent._last_task_progress_at, 165.0)
+
+            # 3. At >= 60s with no task performing -> returns game to City home screen via back_arrow.png
+            agent._last_task_progress_at = 100.0
+            taps = []
+            state_seq = [
+                (mission_frame, mission_ocr),
+                (mission_frame, mission_ocr),
+                (city_frame, city_ocr),
+                (city_frame, city_ocr),
+            ]
+
+            def _fake_cap():
+                return state_seq.pop(0) if state_seq else (city_frame, city_ocr)
+
+            def _fake_find_tap(scr, tpl, *_a, **_kw):
+                taps.append(tpl)
+                # Simulate close_btn_blue false match NOT working, back_arrow working!
+                return tpl == "templates/back_arrow.png"
+
+            with mock.patch.object(
+                agent,
+                "ask_ollama_vision",
+                return_value={"screen_state": "Alliance Missions", "action": "none", "button_text": None, "task_performing": False},
+            ), mock.patch.object(agent, "capture_state", side_effect=_fake_cap), mock.patch.object(
+                agent, "find_and_tap", side_effect=_fake_find_tap
+            ), mock.patch.object(
+                agent, "is_on_city_screen", side_effect=lambda s, _o=None: getattr(s, "tag", "") == "city"
+            ), mock.patch("time.sleep"):
+                res = agent.verify_page_progress_or_return_home(
+                    mission_frame, mission_ocr, step_name="missions", now=170.0
+                )
+                self.assertFalse(res)
+                self.assertIn("templates/back_arrow.png", taps)
+                self.assertEqual(agent._active_page_sig, "home")
+
+            # 4. claim_alliance_gifts ignores 'Rileybg ... Activity Chest' chest row & stops instead of hammering 'Claim All' 5x
+            gifts_ocr = [
+                ("Activity", "Activity", 409, 384),
+                ("Golden", "Golden", 410, 724),
+                ("Rileybg presentsyoua Rare Alliance Activity Chest", "Rileybg presentsyoua Rare Alliance Activity Chest", 1067, 236),
+                ("Claim All", "Claim All", 1456, 880),
+            ]
+            ocr_tap_calls = []
+
+            def _record_ocr_tap(items, words, region_key=None, **_kw):
+                ocr_tap_calls.append((list(words), region_key, [it[1] for it in items]))
+                # Only succeed when Claim All is requested explicitly, or left tab Golden is clicked
+                if "Claim All" in words:
+                    return True
+                if "Golden" in words and region_key == "left_sidebar_tabs":
+                    return True
+                return False
+
+            with mock.patch.object(
+                agent, "capture_state", return_value=(mission_frame, gifts_ocr)
+            ), mock.patch.object(
+                agent,
+                "find_and_tap",
+                side_effect=lambda _s, tpl, *_a, **_kw: tpl in ("templates/alliance_gifts_icon.png", "templates/back_arrow.png"),
+            ), mock.patch.object(
+                agent, "tap_text_ocr", side_effect=_record_ocr_tap
+            ), mock.patch.object(
+                agent, "tap", return_value=True
+            ), mock.patch.object(
+                agent, "verify_page_progress_or_return_home", return_value=True
+            ), mock.patch.object(
+                agent, "is_on_city_screen", return_value=True
+            ), mock.patch("time.sleep"):
+                claimed = agent.claim_alliance_gifts(city_frame, [])
+                # Claimed All once per tab (Activity + Golden = 2), zero individual-loop repeats!
+                self.assertEqual(claimed, 2)
+                claim_all_count = sum(1 for words, _, _ in ocr_tap_calls if words == ["Claim All"])
+                self.assertEqual(claim_all_count, 2)
+                # Tab selection used left_sidebar_tabs so 'Rileybg ... Activity Chest' at x=1067 could never be tapped
+                tab_calls = [rk for words, rk, _ in ocr_tap_calls if "Activity" in words or "Golden" in words]
+                self.assertTrue(all(rk == "left_sidebar_tabs" for rk in tab_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

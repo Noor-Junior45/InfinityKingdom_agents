@@ -221,7 +221,7 @@ DECISION_TYPES = ("builders", "troops", "research", "world")
 
 
 def _pid_matches_script(pid: int, pid_file: str) -> bool:
-    """Returns True if pid is likely the matching IK-Agent script/worker (or cannot be inspected)."""
+    """Returns True if pid is the matching IK-Agent bot/learner process."""
     if not _pid_exists(pid):
         return False
     if psutil is None:
@@ -232,16 +232,16 @@ def _pid_matches_script(pid: int, pid_file: str) -> bool:
             return False
         cmdline = proc.cmdline() or []
         if not cmdline:
-            return True
+            return False
         joined = " ".join(str(part) for part in cmdline).lower()
         base = os.path.basename(pid_file).lower()
         if "bot" in base:
-            return any(tok in joined for tok in ("bot.py", "--worker-bot", "ik-agent"))
+            return any(tok in joined for tok in ("bot.py", "--worker-bot"))
         if "teach" in base:
-            return any(tok in joined for tok in ("teach_agent.py", "--worker-learner", "ik-agent"))
+            return any(tok in joined for tok in ("teach_agent.py", "--worker-learner"))
         return True
     except Exception:
-        return _pid_exists(pid)
+        return False
 
 
 def enforce_single_instance(pid_file: str) -> None:
