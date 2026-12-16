@@ -7203,6 +7203,109 @@ class TestAlwaysAutonomousHumanTakeoverAndCleanup(unittest.TestCase):
                     m_tap.assert_not_called()
                     self.assertEqual(brain_lock.load_brain()["building_scores"]["Castle"], castle_before)
 
+    def test_bot_button_no_flicker_when_external_bot_pid_running_and_stale_pid_cleanup(self):
+        import brain_lock
+
+        class _FakeBtn:
+            def __init__(self, text="▶  Start Bot"):
+                self.text = text
+                self.palette = None
+                self.state = "normal"
+
+            def configure(self, **kw):
+                if "text" in kw:
+                    self.text = kw["text"]
+                if "state" in kw:
+                    self.state = kw["state"]
+
+            def cget(self, key):
+                return self.text if key == "text" else self.state
+
+            def set_palette(self, bg, hover_bg, press_bg, border_color):
+                self.palette = (bg, hover_bg, press_bg, border_color)
+
+        class _FakeBadge:
+            def __init__(self):
+                self.config = {}
+
+            def configure(self, **kw):
+                self.config.update(kw)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_pid_file = os.path.join(tmpdir, "bot.pid")
+            with open(bot_pid_file, "w", encoding="utf-8") as fh:
+                fh.write("888888")
+
+            dash = app.IKAgentDashboard.__new__(app.IKAgentDashboard)
+            dash._closing = False
+            dash._starting_bot = False
+            dash._bot_wanted_running = True
+            dash._auto_restart_pending = False
+            dash._bot_start_gen = 0
+            dash._poll_tick = 1
+            dash._env_ready = False
+            dash._bot_pid_file = bot_pid_file
+            dash._check_external_learner_pid = False
+            dash._current_debug_log_path = os.path.join(tmpdir, "debug.log")
+            dash.log_pos = 0
+            dash.teach_log_pos = 0
+            dash.bot_proc = None
+            dash.teach_proc = None
+            dash.btn_start_bot = _FakeBtn()
+            dash.btn_learner = _FakeBtn("👁  Start Learner")
+            dash.status_badge = _FakeBadge()
+            dash.logs = []
+            dash.append_log = lambda msg, source="bot": dash.logs.append(msg)
+            dash._has_active_cooldowns = lambda: False
+            dash._safe_after = lambda _ms, _fn: None
+            dash._record_stop_diary_summary = lambda _lbl: None
+
+            dup_proc = mock.MagicMock()
+            dup_proc.poll.return_value = 0
+            dup_proc.returncode = 0
+            dash.bot_proc = dup_proc
+
+            with mock.patch.object(app, "_pid_is_alive", return_value=True), mock.patch.object(
+                app, "_resolve_debug_log_path", create=True
+            ), mock.patch.object(dash, "_resolve_debug_log_path", return_value=dash._current_debug_log_path), mock.patch.object(
+                dash, "_tail_log_file"
+            ), mock.patch("subprocess.Popen") as m_popen:
+                dash._poll_status_and_logs()
+                # Must stay on Stop Bot / FARMING ACTIVE and NEVER log code-0 watchdog loop or spawn duplicate
+                self.assertEqual(dash.btn_start_bot.text, "■  Stop Bot")
+                self.assertEqual(dash.status_badge.config.get("text"), "FARMING ACTIVE")
+                self.assertFalse(dash._auto_restart_pending)
+                self.assertFalse(any("exited unexpectedly" in ln for ln in dash.logs))
+
+                dash.start_bot()
+                dash._watchdog_restart_bot()
+                m_popen.assert_not_called()
+                self.assertEqual(dash.btn_start_bot.text, "■  Stop Bot")
+
+                # Clicking Stop Bot stops the attached external bot PID cleanly
+                with mock.patch.object(app, "terminate_bot_pid", return_value=True) as m_term:
+                    dash.toggle_bot()
+                    m_term.assert_called_once_with(888888, bot_pid_file)
+                self.assertEqual(dash.btn_start_bot.text, "▶  Start Bot")
+                self.assertEqual(dash.status_badge.config.get("text"), "OFFLINE")
+
+            # Verify enforce_single_instance reclaims bot.pid if Windows recycled the PID onto an unrelated process
+            with open(bot_pid_file, "w", encoding="utf-8") as fh:
+                fh.write("777777")
+            fake_proc = mock.MagicMock()
+            fake_proc.status.return_value = "running"
+            fake_proc.cmdline.return_value = [r"C:\Windows\System32\notepad.exe"]
+            fake_psutil = mock.MagicMock()
+            fake_psutil.STATUS_ZOMBIE = "zombie"
+            fake_psutil.pid_exists.return_value = True
+            fake_psutil.Process.return_value = fake_proc
+            with mock.patch.object(brain_lock, "psutil", fake_psutil):
+                brain_lock.enforce_single_instance(bot_pid_file)
+            with open(bot_pid_file, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), str(os.getpid()))
+            brain_lock.release_single_instance(bot_pid_file)
+            self.assertFalse(os.path.exists(bot_pid_file))
+
 
 if __name__ == "__main__":
     unittest.main()

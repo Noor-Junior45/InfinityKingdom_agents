@@ -167,6 +167,7 @@ def open_log_file_on_system(
 
 TEACH_LOG = os.path.join(DATA_DIR, "teach_agent.log")
 TEACH_PID_FILE = os.path.join(DATA_DIR, "teach_agent.pid")
+BOT_PID_FILE = os.path.join(DATA_DIR, "bot.pid")
 BRAIN_FILE_PATH = os.path.join(DATA_DIR, "agent_brain.json")
 
 
@@ -200,13 +201,12 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def get_running_learner_pid(
-    pid_file: str | None = None,
+def _read_running_pid_from_file(
+    target: str,
     *,
     pid_exists_fn: Any = None,
+    expected_tokens: tuple[str, ...] = (),
 ) -> int | None:
-    """Returns the live PID from teach_agent.pid if an active Learner process is running."""
-    target = pid_file if pid_file is not None else TEACH_PID_FILE
     if not target or not os.path.isfile(target):
         return None
     try:
@@ -219,13 +219,25 @@ def get_running_learner_pid(
         return None
     checker = pid_exists_fn if pid_exists_fn is not None else _pid_is_alive
     try:
-        return pid if checker(pid) else None
+        if not checker(pid):
+            return None
     except Exception:
         return None
+    if pid_exists_fn is None and expected_tokens:
+        try:
+            import psutil  # type: ignore
+
+            cmdline = psutil.Process(pid).cmdline() or []
+            if cmdline:
+                joined = " ".join(str(part) for part in cmdline).lower()
+                if not any(tok in joined for tok in expected_tokens):
+                    return None
+        except Exception:
+            pass
+    return pid
 
 
-def terminate_learner_pid(pid: int, pid_file: str | None = None) -> bool:
-    """Terminates a background Learner PID cleanly and cleans up its PID file."""
+def _terminate_pid_with_file(pid: int, target: str) -> bool:
     if pid <= 0 or pid == os.getpid():
         return False
     stopped = False
@@ -255,7 +267,6 @@ def terminate_learner_pid(pid: int, pid_file: str | None = None) -> bool:
         except Exception:
             stopped = False
 
-    target = pid_file if pid_file is not None else TEACH_PID_FILE
     if target and os.path.isfile(target):
         try:
             with open(target, "r", encoding="utf-8") as fh:
@@ -264,6 +275,46 @@ def terminate_learner_pid(pid: int, pid_file: str | None = None) -> bool:
         except OSError:
             pass
     return stopped
+
+
+def get_running_learner_pid(
+    pid_file: str | None = None,
+    *,
+    pid_exists_fn: Any = None,
+) -> int | None:
+    """Returns the live PID from teach_agent.pid if an active Learner process is running."""
+    target = pid_file if pid_file is not None else TEACH_PID_FILE
+    return _read_running_pid_from_file(
+        target,
+        pid_exists_fn=pid_exists_fn,
+        expected_tokens=("teach_agent.py", "--worker-learner", "ik-agent"),
+    )
+
+
+def terminate_learner_pid(pid: int, pid_file: str | None = None) -> bool:
+    """Terminates a background Learner PID cleanly and cleans up its PID file."""
+    target = pid_file if pid_file is not None else TEACH_PID_FILE
+    return _terminate_pid_with_file(pid, target)
+
+
+def get_running_bot_pid(
+    pid_file: str | None = None,
+    *,
+    pid_exists_fn: Any = None,
+) -> int | None:
+    """Returns the live PID from bot.pid if an active Farming Bot process is running."""
+    target = pid_file if pid_file is not None else BOT_PID_FILE
+    return _read_running_pid_from_file(
+        target,
+        pid_exists_fn=pid_exists_fn,
+        expected_tokens=("bot.py", "--worker-bot", "ik-agent"),
+    )
+
+
+def terminate_bot_pid(pid: int, pid_file: str | None = None) -> bool:
+    """Terminates an attached Farming Bot PID cleanly and cleans up its PID file."""
+    target = pid_file if pid_file is not None else BOT_PID_FILE
+    return _terminate_pid_with_file(pid, target)
 
 MAX_LOG_LINES = 2000
 POLL_INTERVAL_MS = 1500
@@ -2508,6 +2559,7 @@ class IKAgentDashboard:
         self._apply_window_icon()
         self._configure_ttk_styles()
         self._build_ui()
+        self._sync_bot_button_state()
         self._sync_learner_button_state()
         self._update_vision_summary()
         self._apply_medium_window_geometry()
@@ -2734,7 +2786,15 @@ class IKAgentDashboard:
         return btn
 
     def _set_button_enabled(self, btn: Any, enabled: bool) -> None:
-        btn.configure(state=tk.NORMAL if enabled else tk.DISABLED)
+        normal_val = tk.NORMAL if tk is not None else "normal"
+        disabled_val = tk.DISABLED if tk is not None else "disabled"
+        target_state = normal_val if enabled else disabled_val
+        try:
+            if btn.cget("state") == target_state:
+                return
+        except Exception:
+            pass
+        btn.configure(state=target_state)
 
     def _build_ui(self) -> None:
         self._build_header()
@@ -4089,6 +4149,10 @@ class IKAgentDashboard:
     # --- Environment Bootstrap & Brain Sync ---
 
     def _set_badge(self, text: str, fg: str, bg: str) -> None:
+        state = (text, fg, bg)
+        if getattr(self, "_badge_state", None) == state:
+            return
+        self._badge_state = state
         self.status_badge.configure(text=text, fg=fg, bg=bg)
 
     def _bootstrap_async(self) -> None:
@@ -4104,10 +4168,13 @@ class IKAgentDashboard:
                 port, _ = sanitize_adb_port(self.adb_port_var.get())
                 adb_msg = try_auto_connect_adb(port)
                 self._safe_after(0, lambda m=adb_msg: self._apply_adb_feedback(m))
-                self._safe_after(
-                    0,
-                    lambda: self._set_badge("READY", THEME["success"], THEME["success_soft"]),
-                )
+                def _apply_ready_badge() -> None:
+                    if self._is_bot_running():
+                        self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
+                    elif not getattr(self, "_starting_bot", False):
+                        self._set_badge("READY", THEME["success"], THEME["success_soft"])
+
+                self._safe_after(0, _apply_ready_badge)
                 try:
                     import data_store as _ds  # type: ignore
 
@@ -4299,25 +4366,58 @@ class IKAgentDashboard:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _is_bot_running(self) -> bool:
+        proc = getattr(self, "bot_proc", None)
+        if proc is not None:
+            if proc.poll() is None:
+                return True
+            self.bot_proc = None
+        if getattr(self, "_check_external_bot_pid", True):
+            return get_running_bot_pid(getattr(self, "_bot_pid_file", None)) is not None
+        return False
+
     def _set_bot_button_running(self, running: bool) -> None:
         if not hasattr(self, "btn_start_bot"):
             return
-        if running:
-            self.btn_start_bot.set_palette(
-                THEME["red"], THEME["red_hover"], THEME["red_press"], THEME["red_border"]
-            )
-            self.btn_start_bot.configure(text="■  Stop Bot")
-        else:
-            self.btn_start_bot.set_palette(
-                THEME["green"], THEME["green_hover"], THEME["green_press"], THEME["green_border"]
-            )
-            self.btn_start_bot.configure(text="▶  Start Bot")
+        running_flag = bool(running)
+        target_text = "■  Stop Bot" if running_flag else "▶  Start Bot"
+        prev = getattr(self, "_bot_btn_running_state", None)
+        cur_text = None
+        try:
+            cur_text = self.btn_start_bot.cget("text")
+        except Exception:
+            cur_text = getattr(self.btn_start_bot, "text", None)
+        if prev is not running_flag or cur_text != target_text:
+            self._bot_btn_running_state = running_flag
+            if running_flag:
+                self.btn_start_bot.set_palette(
+                    THEME["red"], THEME["red_hover"], THEME["red_press"], THEME["red_border"]
+                )
+                self.btn_start_bot.configure(text=target_text)
+            else:
+                self.btn_start_bot.set_palette(
+                    THEME["green"], THEME["green_hover"], THEME["green_press"], THEME["green_border"]
+                )
+                self.btn_start_bot.configure(text=target_text)
         self._set_button_enabled(self.btn_start_bot, True)
+
+    def _sync_bot_button_state(self) -> bool:
+        if getattr(self, "_starting_bot", False):
+            return False
+        running = self._is_bot_running()
+        if running:
+            self._bot_wanted_running = True
+            self._auto_restart_pending = False
+            self._set_bot_button_running(True)
+            self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
+            return True
+        self._set_bot_button_running(False)
+        return False
 
     def toggle_bot(self) -> None:
         if self._starting_bot:
             return
-        if self.bot_proc and self.bot_proc.poll() is None:
+        if self._is_bot_running():
             self.stop_bot()
         else:
             self.start_bot()
@@ -4389,7 +4489,13 @@ class IKAgentDashboard:
             return False
 
     def start_bot(self, reset_first: bool = False) -> None:
-        if self._starting_bot or (self.bot_proc and self.bot_proc.poll() is None):
+        if self._starting_bot:
+            return
+        if self._is_bot_running():
+            self._bot_wanted_running = True
+            self._auto_restart_pending = False
+            self._set_bot_button_running(True)
+            self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
             return
 
         port, valid = sanitize_adb_port(self.adb_port_var.get())
@@ -4416,6 +4522,25 @@ class IKAgentDashboard:
                 self._safe_after(0, lambda m=adb_msg: self._apply_adb_feedback(m))
 
                 if self._closing or start_gen != int(getattr(self, "_bot_start_gen", start_gen)):
+                    return
+
+                ext_pid = (
+                    get_running_bot_pid(getattr(self, "_bot_pid_file", None))
+                    if getattr(self, "_check_external_bot_pid", True)
+                    else None
+                )
+                if ext_pid is not None and not reset_first:
+                    def on_attached() -> None:
+                        if self._closing or start_gen != int(getattr(self, "_bot_start_gen", start_gen)):
+                            return
+                        self._starting_bot = False
+                        self._auto_restart_pending = False
+                        self._set_bot_button_running(True)
+                        self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
+                        if self._is_learner_running():
+                            self._set_learner_button_running(True)
+
+                    self._safe_after(0, on_attached)
                     return
 
                 py_exe = (
@@ -4489,6 +4614,11 @@ class IKAgentDashboard:
             except subprocess.TimeoutExpired:
                 self.bot_proc.kill()
         self.bot_proc = None
+        if getattr(self, "_check_external_bot_pid", True):
+            ext_pid = get_running_bot_pid(getattr(self, "_bot_pid_file", None))
+            if ext_pid is not None:
+                if terminate_bot_pid(ext_pid, getattr(self, "_bot_pid_file", None)):
+                    was_running = True
         self._starting_bot = False
         self._set_bot_button_running(False)
         self._set_badge("OFFLINE", THEME["danger"], THEME["danger_soft"])
@@ -4654,7 +4784,17 @@ class IKAgentDashboard:
         if self.bot_proc and self.bot_proc.poll() is not None:
             exit_code = self.bot_proc.returncode
             self.bot_proc = None
-            if getattr(self, "_bot_wanted_running", False) and not self._closing:
+            ext_pid = (
+                get_running_bot_pid(getattr(self, "_bot_pid_file", None))
+                if getattr(self, "_check_external_bot_pid", True)
+                else None
+            )
+            if ext_pid is not None:
+                self._bot_wanted_running = True
+                self._auto_restart_pending = False
+                self._set_bot_button_running(True)
+                self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
+            elif getattr(self, "_bot_wanted_running", False) and not self._closing:
                 self._set_bot_button_running(False)
                 self._set_badge("RESTARTING...", THEME["warning"], THEME["warning_soft"])
                 self.append_log(
@@ -4667,6 +4807,23 @@ class IKAgentDashboard:
                 self._set_bot_button_running(False)
                 self._set_badge("EXITED", THEME["warning"], THEME["warning_soft"])
                 self.append_log(f"[WARNING] Farming Bot exited with code {exit_code}.")
+        elif not getattr(self, "_starting_bot", False) and not getattr(self, "_auto_restart_pending", False):
+            if self._is_bot_running():
+                self._bot_wanted_running = True
+                self._set_bot_button_running(True)
+                self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
+            elif getattr(self, "_bot_btn_running_state", False):
+                if getattr(self, "_bot_wanted_running", False) and not self._closing:
+                    self._set_bot_button_running(False)
+                    self._set_badge("RESTARTING...", THEME["warning"], THEME["warning_soft"])
+                    self.append_log(
+                        "[WATCHDOG] Attached Farming Bot exited unexpectedly; 24/7 auto-restoring in 5s..."
+                    )
+                    self._auto_restart_pending = True
+                    self._safe_after(5000, self._watchdog_restart_bot)
+                else:
+                    self._set_bot_button_running(False)
+                    self._set_badge("OFFLINE", THEME["danger"], THEME["danger_soft"])
 
         self._sync_learner_button_state()
 
@@ -4676,7 +4833,10 @@ class IKAgentDashboard:
         self._auto_restart_pending = False
         if self._closing or not getattr(self, "_bot_wanted_running", False):
             return
-        if self._starting_bot or (self.bot_proc and self.bot_proc.poll() is None):
+        if self._starting_bot or self._is_bot_running():
+            if self._is_bot_running():
+                self._set_bot_button_running(True)
+                self._set_badge("FARMING ACTIVE", THEME["success"], THEME["success_soft"])
             return
         self.start_bot()
 
@@ -5193,6 +5353,10 @@ class IKAgentDashboard:
             except subprocess.TimeoutExpired:
                 self.bot_proc.kill()
         self.bot_proc = None
+        if getattr(self, "_check_external_bot_pid", True):
+            ext_bot = get_running_bot_pid(getattr(self, "_bot_pid_file", None))
+            if ext_bot is not None and terminate_bot_pid(ext_bot, getattr(self, "_bot_pid_file", None)):
+                bot_was_running = True
         if bot_was_running:
             self._record_stop_diary_summary("Bot")
 

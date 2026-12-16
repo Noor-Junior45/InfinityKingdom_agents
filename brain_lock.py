@@ -220,6 +220,30 @@ MAX_VISION_MEMORY = 30
 DECISION_TYPES = ("builders", "troops", "research", "world")
 
 
+def _pid_matches_script(pid: int, pid_file: str) -> bool:
+    """Returns True if pid is likely the matching IK-Agent script/worker (or cannot be inspected)."""
+    if not _pid_exists(pid):
+        return False
+    if psutil is None:
+        return True
+    try:
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        cmdline = proc.cmdline() or []
+        if not cmdline:
+            return True
+        joined = " ".join(str(part) for part in cmdline).lower()
+        base = os.path.basename(pid_file).lower()
+        if "bot" in base:
+            return any(tok in joined for tok in ("bot.py", "--worker-bot", "ik-agent"))
+        if "teach" in base:
+            return any(tok in joined for tok in ("teach_agent.py", "--worker-learner", "ik-agent"))
+        return True
+    except Exception:
+        return _pid_exists(pid)
+
+
 def enforce_single_instance(pid_file: str) -> None:
     """Atomic O_CREAT | O_EXCL PID lock with psutil.pid_exists stale recovery."""
     pid_parent = os.path.dirname(os.path.abspath(pid_file))
@@ -237,7 +261,7 @@ def enforce_single_instance(pid_file: str) -> None:
                 with open(pid_file, "r", encoding="utf-8") as f:
                     old_pid_str = f.read().strip()
                 old_pid = int(old_pid_str)
-                if old_pid != os.getpid() and _pid_exists(old_pid):
+                if old_pid != os.getpid() and _pid_matches_script(old_pid, pid_file):
                     sys.exit(0)  # Active instance already running
             except (ValueError, OSError):
                 pass
@@ -248,6 +272,19 @@ def enforce_single_instance(pid_file: str) -> None:
                 time.sleep(0.05)
 
     sys.exit(0)
+
+
+def release_single_instance(pid_file: str) -> None:
+    """Removes pid_file on clean exit if it still belongs to the current process."""
+    if not pid_file or not os.path.isfile(pid_file):
+        return
+    try:
+        with open(pid_file, "r", encoding="utf-8") as f:
+            owner = f.read().strip()
+        if owner == str(os.getpid()):
+            os.remove(pid_file)
+    except OSError:
+        pass
 
 
 def clamp_score(score: float) -> float:

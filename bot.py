@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import base64
 import json
 import logging
@@ -25,6 +26,7 @@ from brain_lock import (
     load_brain,
     normalize_building_name,
     normalize_extra_building_name,
+    release_single_instance,
     reset_brain,
     save_brain,
     select_epsilon_greedy,
@@ -4406,37 +4408,40 @@ class IKAutomationAgent:
 
 if __name__ == "__main__":
     enforce_single_instance(BOT_PID_FILE)
+    atexit.register(release_single_instance, BOT_PID_FILE)
+    try:
+        parser = argparse.ArgumentParser(description="Infinity Kingdom Autonomous RL/OCR/Vision Bot")
+        parser.add_argument(
+            "--reset-brain",
+            action="store_true",
+            help="Reset agent_brain.json from agent_brain.default.json before starting.",
+        )
+        parser.add_argument(
+            "--vision-model",
+            default="moondream",
+            help="Local Ollama vision model name for recovery/eyes (default: moondream).",
+        )
+        parser.add_argument(
+            "--no-vision",
+            action="store_true",
+            help="Disable Ollama Vision fallback.",
+        )
+        parser.add_argument(
+            "--debug",
+            action="store_true",
+            help="Enable verbose debug logging and diagnostic screen captures.",
+        )
+        args = parser.parse_args()
 
-    parser = argparse.ArgumentParser(description="Infinity Kingdom Autonomous RL/OCR/Vision Bot")
-    parser.add_argument(
-        "--reset-brain",
-        action="store_true",
-        help="Reset agent_brain.json from agent_brain.default.json before starting.",
-    )
-    parser.add_argument(
-        "--vision-model",
-        default="moondream",
-        help="Local Ollama vision model name for recovery/eyes (default: moondream).",
-    )
-    parser.add_argument(
-        "--no-vision",
-        action="store_true",
-        help="Disable Ollama Vision fallback.",
-    )
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        help="Enable verbose debug logging and diagnostic screen captures.",
-    )
-    args = parser.parse_args()
+        if args.reset_brain:
+            reset_brain()
+            logger.info("Reset agent_brain.json to default priorities.")
 
-    if args.reset_brain:
-        reset_brain()
-        logger.info("Reset agent_brain.json to default priorities.")
-
-    agent = IKAutomationAgent(
-        vision_model=args.vision_model,
-        use_vision=not args.no_vision,
-        debug=args.debug,
-    )
-    agent.run()
+        agent = IKAutomationAgent(
+            vision_model=args.vision_model,
+            use_vision=not args.no_vision,
+            debug=args.debug,
+        )
+        agent.run()
+    finally:
+        release_single_instance(BOT_PID_FILE)
